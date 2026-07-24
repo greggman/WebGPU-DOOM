@@ -10,7 +10,7 @@ Ported by Claude
 
 [WebGL2 With Post Processing](https://greggman.github.io/WebGPU-DOOM/index-postprocess-webgl2.html?pp=matrix)
 
-[WebGL2 Base Version](https://greggman.github.io/WebGPU-DOOM/index-webgl2.html?pp=blueprint) [See below](#webgl2)
+[WebGL2 Base Version](https://greggman.github.io/WebGPU-DOOM/index-webgl2.html) [See below](#webgl2)
 
 
 ## Why?

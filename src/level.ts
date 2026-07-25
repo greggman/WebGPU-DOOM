@@ -288,8 +288,24 @@ export function buildLevelGeometry(
       continue;
     }
 
-    // Upper: front ceiling above back ceiling.
-    if (frontSec.ceilingHeight > backSec.ceilingHeight && front.topTexture !== '-') {
+    // Upper: front ceiling above back ceiling — unless BOTH ceilings are the sky.
+    //
+    // r_segs.c R_StoreWallRange, "hack to allow height changes in outdoor areas":
+    //
+    //   if (frontsector->ceilingpic == skyflatnum
+    //    && backsector->ceilingpic == skyflatnum)
+    //       worldtop = worldhigh;
+    //
+    // which makes the `worldhigh < worldtop` test below it false, so vanilla
+    // never draws the top texture there. It lets a mapper step the ceiling down
+    // across an outdoor line without the drop becoming a visible wall: the sky
+    // is a backdrop, not a surface, so there is nothing for the wall to sit
+    // under. Skip the quad and the sky pass fills those pixels instead.
+    //
+    // Six lines on E1M1 alone rely on it, including the 192-unit STARTAN3 slab
+    // that otherwise hangs over the hallway at (2488,-3648).
+    const skyBothSides = frontSec.ceilingPic === 'F_SKY1' && backSec.ceilingPic === 'F_SKY1';
+    if (!skyBothSides && frontSec.ceilingHeight > backSec.ceilingHeight && front.topTexture !== '-') {
       const t = wallTex.get(front.topTexture);
       if (t) {
         const top = ld.flags & ML_DONTPEGTOP

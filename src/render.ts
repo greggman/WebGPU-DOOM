@@ -7,6 +7,8 @@
 // per-material state, no sorting, no bind group churn. One pipeline, one bind
 // group, one draw for the whole level.
 
+import { vertexStride } from './level.js';
+
 const shader = (gb: boolean): string => /* wgsl */ `
 struct Globals {
   mvp        : mat4x4f,
@@ -36,6 +38,7 @@ struct VsIn {
   @location(1) uv       : vec2f,
   @location(2) sector   : f32,   // sector index — light is resolved in the FS
   @location(3) layer    : f32,   // texture array layer
+  ${gb ? '@location(4) surface : f32,  // packed surface kind|flags (surfaceid.ts)' : ''}
 };
 
 struct VsOut {
@@ -45,9 +48,11 @@ struct VsOut {
   @location(2) viewDepth  : f32,
   @location(3) @interpolate(flat) layer    : u32,
   ${gb ? '@location(4) worldPos : vec3f,' : ''}
+  ${gb ? '@location(5) @interpolate(flat) surface : u32,' : ''}
 };
 
-// meta target (rgba16uint): .rg = uv*65535, .b = type (0 for world), .a = category.
+// meta target (rgba16uint): .rg = uv*65535, .b = surface kind|flags<<8
+// (surfaceid.ts; the sprite passes put the mobj type here), .a = category.
 ${gb ? 'struct FsOut { @location(0) color : vec4f, @location(1) nd : vec4f, @location(2) mval : vec4u, };' : ''}
 
 @vertex
@@ -60,6 +65,7 @@ fn vs(in : VsIn) -> VsOut {
   out.viewDepth = clip.w;   // perspective w == view-space depth
   out.layer = u32(in.layer);
   ${gb ? 'out.worldPos = in.pos;' : ''}
+  ${gb ? 'out.surface = u32(in.surface);' : ''}
   return out;
 }
 
@@ -96,13 +102,13 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
 
   let remap = textureLoad(colormap, vec2i(i32(idx.r), row), 0).r;
   let rgb = textureLoad(palette, vec2i(i32(remap), i32(g.paletteRow)), 0).rgb;
-  // meta: per-surface uv (wrapped to a tile), no type, category = SID_WORLD (1).
-  ${gb ? 'var o : FsOut; o.color = vec4f(rgb, 1.0); o.nd = vec4f(normal, in.viewDepth); let uvw = fract(in.uv); o.mval = vec4u(u32(uvw.x * 65535.0), u32(uvw.y * 65535.0), 0u, 1u); return o;' : 'return vec4f(rgb, 1.0);'}
+  // meta: per-surface uv (wrapped to a tile), the packed surface kind|flags,
+  // category = SID_WORLD (1).
+  ${gb ? 'var o : FsOut; o.color = vec4f(rgb, 1.0); o.nd = vec4f(normal, in.viewDepth); let uvw = fract(in.uv); o.mval = vec4u(u32(uvw.x * 65535.0), u32(uvw.y * 65535.0), in.surface, 1u); return o;' : 'return vec4f(rgb, 1.0);'}
 }
 `;
 
 export const GLOBALS_SIZE = 96;
-export const VERTEX_STRIDE = 28; // pos(12) + uv(8) + light(4) + layer(4)
 
 export interface Pass {
   pipeline: GPURenderPipeline;
@@ -111,7 +117,8 @@ export interface Pass {
 }
 
 export function createPass(device: GPUDevice, format: GPUTextureFormat, gbufferFormat?: GPUTextureFormat): Pass {
-  const module = device.createShaderModule({ label: 'doom-indexed', code: shader(!!gbufferFormat) });
+  const gb = !!gbufferFormat;
+  const module = device.createShaderModule({ label: 'doom-indexed', code: shader(gb) });
 
   const layout = device.createBindGroupLayout({
     entries: [
@@ -132,12 +139,13 @@ export function createPass(device: GPUDevice, format: GPUTextureFormat, gbufferF
       module,
       entryPoint: 'vs',
       buffers: [{
-        arrayStride: VERTEX_STRIDE,
+        arrayStride: vertexStride(gb),
         attributes: [
           { shaderLocation: 0, offset: 0,  format: 'float32x3' },
           { shaderLocation: 1, offset: 12, format: 'float32x2' },
           { shaderLocation: 2, offset: 20, format: 'float32'   },
           { shaderLocation: 3, offset: 24, format: 'float32'   },
+          ...(gb ? [{ shaderLocation: 4, offset: 28, format: 'float32' } as const] : []),
         ],
       }],
     },

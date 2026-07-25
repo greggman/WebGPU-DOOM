@@ -31,7 +31,7 @@ struct Uniforms {
 @group(0) @binding(4) var iChannels : texture_2d_array<f32>;   // built-in noise/pattern library
 @group(0) @binding(5) var iChannelsSampler : sampler;          // repeat + mipmap
 @group(0) @binding(6) var iChannelSampler : sampler;           // repeat + mipmap, for iChannel1..N
-@group(0) @binding(7) var iChannelMeta : texture_2d<u32>;      // integer meta: uv*65535, type, category|flip<<3|rot<<4
+@group(0) @binding(7) var iChannelMeta : texture_2d<u32>;      // integer meta: uv*65535, type-or-surface, category|flip<<3|rot<<4
 
 const iNoiseRGBA : i32 = 0;   // uncorrelated per-texel rgba white noise
 const iNoiseValue : i32 = 1;  // smooth grey value noise
@@ -50,15 +50,46 @@ fn iDepth0(uv: vec2f) -> f32 { return textureSampleLevel(iChannelND, iSampler, u
 // silhouettes. iUV0 decodes uv; the rest expose the packed per-sprite fields.
 fn iMeta(uv: vec2f) -> vec4u { return textureLoad(iChannelMeta, vec2i(uv * U.iResolution.xy), 0); }
 fn iUV0(uv: vec2f) -> vec2f { let m = iMeta(uv); return vec2f(f32(m.x), f32(m.y)) / 65535.0; }
-// mobj type (MT_*, e.g. 11 = imp, 1 = former human; 0 = world / HUD / sky).
-fn iSpriteType(uv: vec2f) -> f32 { return f32(iMeta(uv).z); }
 // category 1..7 (see src/spriteid.ts): 1 world, 2 enemy, 3 powerup, 4 effect,
 // 5 HUD, 6 HUD number, 7 weapon (0 = sky). Point-sampled, so crisp at edges.
 fn iSpriteCategory(uv: vec2f) -> f32 { return f32(iMeta(uv).w & 7u); }
+// mobj type (MT_*, e.g. 11 = imp, 1 = former human; 0 = world / HUD / sky).
+fn iSpriteType(uv: vec2f) -> f32 { let m = iMeta(uv); if ((m.w & 7u) == 1u) { return 0.0; } return f32(m.z); }
 // 1 if the sprite graphic is horizontally mirrored for this facing, else 0.
 fn iSpriteFlip(uv: vec2f) -> f32 { return f32((iMeta(uv).w >> 3u) & 1u); }
 // which of the 8 view rotations (0..7) is shown for this sprite.
 fn iSpriteRotation(uv: vec2f) -> f32 { return f32((iMeta(uv).w >> 4u) & 7u); }
+
+// ---- world surfaces (see src/surfaceid.ts) --------------------------------
+// Walls, floors and ceilings share one category, so these say what a surface IS
+// and what it DOES — enough to shade a door, a lift front or a slime pool
+// differently from the plain wall next to it. Both return 0 off world geometry
+// (sprites, HUD, sky), so they need no separate iSpriteCategory guard.
+const kSurfFloor      : f32 = 1.0;
+const kSurfCeiling    : f32 = 2.0;
+const kSurfWallUpper  : f32 = 3.0;  // above a lower back ceiling — door faces
+const kSurfWallMiddle : f32 = 4.0;  // two-sided middle: grates, fences
+const kSurfWallLower  : f32 = 5.0;  // below a higher back floor — lift/step fronts
+const kSurfWallSolid  : f32 = 6.0;  // one-sided wall, floor to ceiling
+fn iSurfaceKind(uv: vec2f) -> f32 { let m = iMeta(uv); if ((m.w & 7u) != 1u) { return 0.0; } return f32(m.z & 7u); }
+
+// What the surface DOES. A MASK, not an enum — the exit switch is both, and a
+// slime floor in a lift sector is both. Test with iSurfaceHas(uv, kSpcDoor).
+// kSpcDamage/kSpcSecret describe the plane you STAND ON, so only a floor ever
+// carries them — the wall retaining a nukage pit and the ceiling above it are
+// not slime. Walls carry the line's own special (door/teleport/exit/switch)
+// plus the moving flags of the sectors either side; a ceiling still moves with
+// its door or crusher, so it keeps those too.
+const kSpcDoor     : f32 = 1.0;
+const kSpcSwitch   : f32 = 2.0;    // wall wearing an SW1/SW2 switch graphic
+const kSpcLift     : f32 = 4.0;
+const kSpcDamage   : f32 = 8.0;    // nukage / slime / hellslime — FLOORS only
+const kSpcSecret   : f32 = 16.0;   // FLOORS only
+const kSpcTeleport : f32 = 32.0;
+const kSpcExit     : f32 = 64.0;
+const kSpcMover    : f32 = 128.0;  // any other moving floor/ceiling: stairs, crushers
+fn iSurfaceFlags(uv: vec2f) -> f32 { let m = iMeta(uv); if ((m.w & 7u) != 1u) { return 0.0; } return f32((m.z >> 8u) & 255u); }
+fn iSurfaceHas(uv: vec2f, flag: f32) -> bool { return (u32(iSurfaceFlags(uv)) & u32(flag)) != 0u; }
 fn iDepth01(uv: vec2f) -> f32 { return clamp(iDepth0(uv) / 20000.0, 0.0, 1.0); }                 // 0 = eye, 1 = far clip
 // World-space position of the surface at uv, reconstructed from linear depth +
 // the camera basis. Y is up. Meaningless where there is no geometry (sky) or on

@@ -9,6 +9,11 @@ import { buildSubsectorPolys, subsectorSector } from './geometry.js';
 import { loadTextures, type Texture } from './textures.js';
 import { ML_DONTPEGTOP, ML_DONTPEGBOTTOM } from './map.js';
 import { resolveAnims, type LayerAnim } from './p_anim.js';
+import {
+  classifySurfaces, switchTextures, packSurface, SPC_MOVING, SPC_SWITCH, SPC_FLOOR_ONLY,
+  SURF_FLOOR, SURF_CEILING, SURF_WALL_UPPER, SURF_WALL_MIDDLE, SURF_WALL_LOWER, SURF_WALL_SOLID,
+  type SurfaceClass,
+} from './surfaceid.js';
 
 /**
  * DOOM's map is X-east / Y-north with Z up; the renderer is Y-up. Mapping
@@ -22,8 +27,16 @@ import { resolveAnims, type LayerAnim } from './p_anim.js';
  */
 export const mapYToWorldZ = (y: number): number => -y;
 
+/**
+ * Bytes per world vertex: pos.xyz, uv.xy, sector, layer — plus the packed
+ * surface meta (surfaceid.ts) in G-buffer builds, which is the only consumer.
+ * Both backends build their vertex layout from this, so the layout is described
+ * in exactly one place.
+ */
+export const vertexStride = (surfaceMeta: boolean): number => (surfaceMeta ? 32 : 28);
+
 export interface LevelGeometry {
-  /** pos.xyz, uv.xy, light, layer — render.ts VERTEX_STRIDE (28 bytes). */
+  /** pos.xyz, uv.xy, sector, layer [, surface meta] — vertexStride() bytes. */
   vertices: Float32Array<ArrayBuffer>;
   count: number;
   /** Every texture referenced, in layer order. */
@@ -69,6 +82,11 @@ interface GeoCache {
   skyLayer: number;
   anims: LayerAnim[];
   scratch: Float32Array;
+  /** Per-sector/per-line SPC_* masks. Static for the level (see classifySurfaces),
+   *  so a door/lift rebuild reuses them. Null when the build wants no meta. */
+  surfaces: SurfaceClass | null;
+  /** Wall texture names that are one half of an SW1/SW2 switch pair. */
+  switches: Set<string>;
 }
 
 // Per-map cache of everything that does NOT change when a sector's height moves:
@@ -79,7 +97,7 @@ interface GeoCache {
 // with the level, so the entry clears on a level swap.
 const geoCache = new WeakMap<DoomMap, GeoCache>();
 
-function buildGeoCache(wad: Wad, map: DoomMap, wallTex: Map<string, Texture>): GeoCache {
+function buildGeoCache(wad: Wad, map: DoomMap, wallTex: Map<string, Texture>, surfaceMeta: boolean): GeoCache {
   const textures: Texture[] = [];
   const layerOf = new Map<string, number>();
   const layerFor = (t: Texture): number => {
@@ -130,6 +148,8 @@ function buildGeoCache(wad: Wad, map: DoomMap, wallTex: Map<string, Texture>): G
   const cache: GeoCache = {
     textures, layerOf, cells: buildSubsectorPolys(map), skyLayer, anims,
     scratch: new Float32Array(1 << 17),
+    surfaces: surfaceMeta ? classifySurfaces(map) : null,
+    switches: surfaceMeta ? switchTextures(wallTex.keys()) : new Set(),
   };
   geoCache.set(map, cache);
   return cache;
@@ -140,21 +160,29 @@ function buildGeoCache(wad: Wad, map: DoomMap, wallTex: Map<string, Texture>): G
  * sector height is cached per map (buildGeoCache); a rebuild after a door or
  * lift moves only re-reads heights and re-fills a reused buffer.
  */
-export function buildLevelGeometry(wad: Wad, map: DoomMap, wallTex: Map<string, Texture>): LevelGeometry {
-  const cache = geoCache.get(map) ?? buildGeoCache(wad, map, wallTex);
-  const { textures, layerOf, cells, skyLayer, anims } = cache;
+export function buildLevelGeometry(
+  wad: Wad,
+  map: DoomMap,
+  wallTex: Map<string, Texture>,
+  surfaceMeta = false,
+): LevelGeometry {
+  const cache = geoCache.get(map) ?? buildGeoCache(wad, map, wallTex, surfaceMeta);
+  const { textures, layerOf, cells, skyLayer, anims, surfaces, switches } = cache;
 
+  // 7 floats, or 8 with the packed surface meta the G-buffer builds consume.
+  const F = vertexStride(surfaceMeta) / 4;
   let scratch = cache.scratch;
   let n = 0;
-  const vert = (x: number, y: number, z: number, u: number, v: number, light: number, layer: number): void => {
-    if (n + 7 > scratch.length) {
+  const vert = (x: number, y: number, z: number, u: number, v: number, light: number, layer: number, meta: number): void => {
+    if (n + F > scratch.length) {
       const grown = new Float32Array(scratch.length * 2);
       grown.set(scratch);
       scratch = cache.scratch = grown;
     }
     scratch[n] = x; scratch[n + 1] = y; scratch[n + 2] = z;
     scratch[n + 3] = u; scratch[n + 4] = v; scratch[n + 5] = light; scratch[n + 6] = layer;
-    n += 7;
+    if (surfaceMeta) scratch[n + 7] = meta;
+    n += F;
   };
 
   // ---- floors and ceilings ------------------------------------------------
@@ -166,12 +194,17 @@ export function buildLevelGeometry(wad: Wad, map: DoomMap, wallTex: Map<string, 
     if (!sec) continue;
     const light = secNum; // sector index; shader resolves live light
 
-    for (const [pic, height, flip] of [
-      [sec.floorPic, sec.floorHeight, false],
-      [sec.ceilingPic, sec.ceilingHeight, true],
+    const secFlags = surfaces ? surfaces.sector[secNum] : 0;
+
+    for (const [pic, height, flip, kind, flags] of [
+      [sec.floorPic, sec.floorHeight, false, SURF_FLOOR, secFlags],
+      // The ceiling still MOVES with a door or crusher, but it is not the plane
+      // you stand on, so it drops damage/secret (see SPC_FLOOR_ONLY).
+      [sec.ceilingPic, sec.ceilingHeight, true, SURF_CEILING, secFlags & ~SPC_FLOOR_ONLY],
     ] as const) {
       if (pic === 'F_SKY1' || wad.checkNumForName(pic) < 0) continue;
       const layer = layerOf.get(pic)!; // pre-registered by buildGeoCache
+      const meta = packSurface(kind, flags);
 
       // The cell is convex by construction, so a fan needs no triangulator.
       for (let k = 1; k < poly.length - 1; k++) {
@@ -179,7 +212,7 @@ export function buildLevelGeometry(wad: Wad, map: DoomMap, wallTex: Map<string, 
         // UVs stay in MAP space — flats are aligned to the map grid, not the
         // world axes, so the negation must not reach them.
         for (const p of tri) {
-          vert(p.x, height, mapYToWorldZ(p.y), p.x / 64, p.y / 64, light, layer);
+          vert(p.x, height, mapYToWorldZ(p.y), p.x / 64, p.y / 64, light, layer, meta);
         }
       }
     }
@@ -195,7 +228,8 @@ export function buildLevelGeometry(wad: Wad, map: DoomMap, wallTex: Map<string, 
     if (!frontSec) continue;
 
     const backSideNum = ld.sideNum[seg.side ^ 1];
-    const backSec = backSideNum >= 0 ? map.sectors[map.sideDefs[backSideNum]?.sector] : undefined;
+    const backSecNum = backSideNum >= 0 ? map.sideDefs[backSideNum]?.sector ?? -1 : -1;
+    const backSec = backSecNum >= 0 ? map.sectors[backSecNum] : undefined;
 
     const a = map.vertexes[seg.v1], b = map.vertexes[seg.v2];
     if (!a || !b) continue;
@@ -207,23 +241,38 @@ export function buildLevelGeometry(wad: Wad, map: DoomMap, wallTex: Map<string, 
     // its linedef, then advances by world distance across the seg.
     const u0 = front.textureOffset + seg.offset;
 
-    const quad = (name: string, topH: number, botH: number, textureTop: number): void => {
+    // What this wall DOES: the line's own special, plus only the MOVING flags of
+    // the sectors on either side — behind it is the door closet or lift shaft
+    // you are looking AT (where the door face and lift front are), in front is
+    // the one you are standing in (a door's own track walls).
+    //
+    // Deliberately NOT the sector's DAMAGE/SECRET — see SPC_FLOOR_ONLY.
+    const wallFlags = surfaces
+      ? surfaces.line[seg.lineDef]
+        | (surfaces.sector[front.sector] & SPC_MOVING)
+        | (backSec ? surfaces.sector[backSecNum] & SPC_MOVING : 0)
+      : 0;
+
+    const quad = (name: string, topH: number, botH: number, textureTop: number, kind: number): void => {
       if (topH <= botH) return;
       const t = wallTex.get(name);
       if (!t) return;
       const layer = layerOf.get(t.name)!; // pre-registered by buildGeoCache
+      // A switch is per-QUAD, not per-line: only whichever of the three texture
+      // slots wears the SW1/SW2 graphic is the thing you press.
+      const meta = packSurface(kind, wallFlags | (switches.has(name) ? SPC_SWITCH : 0));
 
       const uL = u0 / t.width, uR = (u0 + segLen) / t.width;
       const vT = (textureTop - topH) / t.height, vB = (textureTop - botH) / t.height;
 
       const az = mapYToWorldZ(a.y);
       const bz = mapYToWorldZ(b.y);
-      vert(a.x, topH, az, uL, vT, light, layer);
-      vert(b.x, topH, bz, uR, vT, light, layer);
-      vert(b.x, botH, bz, uR, vB, light, layer);
-      vert(a.x, topH, az, uL, vT, light, layer);
-      vert(b.x, botH, bz, uR, vB, light, layer);
-      vert(a.x, botH, az, uL, vB, light, layer);
+      vert(a.x, topH, az, uL, vT, light, layer, meta);
+      vert(b.x, topH, bz, uR, vT, light, layer, meta);
+      vert(b.x, botH, bz, uR, vB, light, layer, meta);
+      vert(a.x, topH, az, uL, vT, light, layer, meta);
+      vert(b.x, botH, bz, uR, vB, light, layer, meta);
+      vert(a.x, botH, az, uL, vB, light, layer, meta);
     };
 
     if (!backSec) {
@@ -234,7 +283,7 @@ export function buildLevelGeometry(wad: Wad, map: DoomMap, wallTex: Map<string, 
         const top = ld.flags & ML_DONTPEGBOTTOM
           ? frontSec.floorHeight + t.height
           : frontSec.ceilingHeight;
-        quad(front.midTexture, frontSec.ceilingHeight, frontSec.floorHeight, top + front.rowOffset);
+        quad(front.midTexture, frontSec.ceilingHeight, frontSec.floorHeight, top + front.rowOffset, SURF_WALL_SOLID);
       }
       continue;
     }
@@ -246,7 +295,7 @@ export function buildLevelGeometry(wad: Wad, map: DoomMap, wallTex: Map<string, 
         const top = ld.flags & ML_DONTPEGTOP
           ? frontSec.ceilingHeight
           : backSec.ceilingHeight + t.height;
-        quad(front.topTexture, frontSec.ceilingHeight, backSec.ceilingHeight, top + front.rowOffset);
+        quad(front.topTexture, frontSec.ceilingHeight, backSec.ceilingHeight, top + front.rowOffset, SURF_WALL_UPPER);
       }
     }
 
@@ -255,7 +304,7 @@ export function buildLevelGeometry(wad: Wad, map: DoomMap, wallTex: Map<string, 
       const t = wallTex.get(front.bottomTexture);
       if (t) {
         const top = ld.flags & ML_DONTPEGBOTTOM ? frontSec.ceilingHeight : backSec.floorHeight;
-        quad(front.bottomTexture, backSec.floorHeight, frontSec.floorHeight, top + front.rowOffset);
+        quad(front.bottomTexture, backSec.floorHeight, frontSec.floorHeight, top + front.rowOffset, SURF_WALL_LOWER);
       }
     }
 
@@ -268,14 +317,14 @@ export function buildLevelGeometry(wad: Wad, map: DoomMap, wallTex: Map<string, 
         const openBot = Math.max(frontSec.floorHeight, backSec.floorHeight);
         const top = ld.flags & ML_DONTPEGBOTTOM ? openBot + t.height : openTop;
         quad(front.midTexture, Math.min(openTop, top), Math.max(openBot, top - t.height),
-             top + front.rowOffset);
+             top + front.rowOffset, SURF_WALL_MIDDLE);
       }
     }
   }
 
   return {
     vertices: scratch.subarray(0, n) as Float32Array<ArrayBuffer>,
-    count: n / 7, textures, skyLayer, anims,
+    count: n / F, textures, skyLayer, anims,
   };
 }
 

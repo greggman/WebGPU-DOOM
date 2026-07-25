@@ -98,6 +98,11 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   const MAX_SPRITES = 1024;
   const instances = new Float32Array(MAX_SPRITES * SPRITE_FLOATS);
 
+  // Per-surface metadata (surfaceid.ts) costs a vertex float and a classification
+  // pass, and only the G-buffer exposes it — so only the post-process builds,
+  // which are exactly the ones with a postProcess control, ask for it.
+  const surfaceMeta = !!renderer.postProcess;
+
   // --- per-level resources, rebuilt on every level change ------------------
   interface LevelState {
     level: ReturnType<typeof G_LoadLevel>;
@@ -127,7 +132,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       if (p.mo) p.mo.health = carry.health;
     }
 
-    const geo = buildLevelGeometry(wad, level.map, wallTex);
+    const geo = buildLevelGeometry(wad, level.map, wallTex, surfaceMeta);
     // Switch textures use the WAD's SW1/SW2 pairs; they mutate these sidedefs.
     P_InitSwitchList(new Set(wallTex.keys()), level.map.sideDefs);
     renderer.setLevel(geo, level.sim.sectors.length);
@@ -496,7 +501,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   }
 
   function rebuildGeometry(): void {
-    cur.geo = buildLevelGeometry(wad, cur.level.map, wallTex);
+    cur.geo = buildLevelGeometry(wad, cur.level.map, wallTex, surfaceMeta);
     // The texture->layer assignment is stable across rebuilds (buildLevelGeometry
     // pre-registers every texture in fixed sidedef/sector order), so the atlas
     // uploaded at load stays valid — only the vertices change.

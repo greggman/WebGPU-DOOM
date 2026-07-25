@@ -29,7 +29,7 @@ uniform float iFrame;
 uniform vec4 iMouse;
 uniform sampler2D iChannel0;    // scene colour
 uniform sampler2D iChannelND;   // normal.xyz + linear depth.w
-uniform highp usampler2D iChannelMeta;   // integer meta: uv*65535, type, category|flip<<3|rot<<4
+uniform highp usampler2D iChannelMeta;   // integer meta: uv*65535, type-or-surface, category|flip<<3|rot<<4
 uniform vec3 iCamPos;
 uniform vec3 iCamRight;
 uniform vec3 iCamUp;
@@ -52,11 +52,40 @@ float iDepth0(vec2 uv){ return texture(iChannelND, uv).w; }    // map units
 // Integer meta target, point-sampled (texelFetch) so ids never blend at edges.
 uvec4 iMeta(vec2 uv){ return texelFetch(iChannelMeta, ivec2(uv * iResolution.xy), 0); }
 vec2 iUV0(vec2 uv){ uvec4 m = iMeta(uv); return vec2(m.xy) / 65535.0; }
-float iSpriteType(vec2 uv){ return float(iMeta(uv).z); }        // MT_* (0 = world/HUD/sky)
 // category 1..7: 1 world, 2 enemy, 3 powerup, 4 effect, 5 HUD, 6 HUD num, 7 weapon (0 = sky).
 float iSpriteCategory(vec2 uv){ return float(iMeta(uv).w & 7u); }
+float iSpriteType(vec2 uv){ uvec4 m = iMeta(uv); return (m.w & 7u) == 1u ? 0.0 : float(m.z); }  // MT_* (0 = world/HUD/sky)
 float iSpriteFlip(vec2 uv){ return float((iMeta(uv).w >> 3u) & 1u); }
 float iSpriteRotation(vec2 uv){ return float((iMeta(uv).w >> 4u) & 7u); }
+// ---- world surfaces (see src/surfaceid.ts) --------------------------------
+// Walls, floors and ceilings share one category, so these say what a surface IS
+// and what it DOES — enough to shade a door, a lift front or a slime pool
+// differently from the plain wall next to it. Both return 0 off world geometry
+// (sprites, HUD, sky), so they need no separate iSpriteCategory guard.
+const float kSurfFloor      = 1.0;
+const float kSurfCeiling    = 2.0;
+const float kSurfWallUpper  = 3.0;  // above a lower back ceiling — door faces
+const float kSurfWallMiddle = 4.0;  // two-sided middle: grates, fences
+const float kSurfWallLower  = 5.0;  // below a higher back floor — lift/step fronts
+const float kSurfWallSolid  = 6.0;  // one-sided wall, floor to ceiling
+float iSurfaceKind(vec2 uv){ uvec4 m = iMeta(uv); return (m.w & 7u) != 1u ? 0.0 : float(m.z & 7u); }
+// What the surface DOES. A MASK, not an enum — the exit switch is both, and a
+// slime floor in a lift sector is both. Test with iSurfaceHas(uv, kSpcDoor).
+// kSpcDamage/kSpcSecret describe the plane you STAND ON, so only a floor ever
+// carries them — the wall retaining a nukage pit and the ceiling above it are
+// not slime. Walls carry the line's own special (door/teleport/exit/switch)
+// plus the moving flags of the sectors either side; a ceiling still moves with
+// its door or crusher, so it keeps those too.
+const float kSpcDoor     = 1.0;
+const float kSpcSwitch   = 2.0;    // wall wearing an SW1/SW2 switch graphic
+const float kSpcLift     = 4.0;
+const float kSpcDamage   = 8.0;    // nukage / slime / hellslime — FLOORS only
+const float kSpcSecret   = 16.0;   // FLOORS only
+const float kSpcTeleport = 32.0;
+const float kSpcExit     = 64.0;
+const float kSpcMover    = 128.0;  // any other moving floor/ceiling: stairs, crushers
+float iSurfaceFlags(vec2 uv){ uvec4 m = iMeta(uv); return (m.w & 7u) != 1u ? 0.0 : float((m.z >> 8u) & 255u); }
+bool iSurfaceHas(vec2 uv, float flag){ return (uint(iSurfaceFlags(uv)) & uint(flag)) != 0u; }
 float iDepth01(vec2 uv){ return clamp(iDepth0(uv) / 20000.0, 0.0, 1.0); }   // 0 = eye, 1 = far clip
 // World-space position of the surface at uv, reconstructed from linear depth +
 // the camera basis (Y up). Meaningless on sky (no geometry) or UI (depth ~0).

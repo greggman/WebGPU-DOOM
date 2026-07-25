@@ -18,7 +18,7 @@ import { menuLumps } from '../m_menu.js';
 import { wiLumps } from '../wi_stuff.js';
 import type { Wad } from '../wad.js';
 import type { Texture } from '../textures.js';
-import type { LevelGeometry } from '../level.js';
+import { vertexStride, type LevelGeometry } from '../level.js';
 import type { Renderer } from '../renderer.js';
 import type { Quad } from '../hud2d.js';
 import { SID_HUD } from '../spriteid.js';
@@ -34,10 +34,11 @@ const gbDecl = (gb: boolean): string =>
 const WORLD_VS = (gb: boolean): string => `#version 300 es
 layout(location=0) in vec3 a_pos; layout(location=1) in vec2 a_uv;
 layout(location=2) in float a_sector; layout(location=3) in float a_layer;
+${gb ? 'layout(location=4) in float a_surface;' : ''}   // packed surface kind|flags<<8 (surfaceid.ts)
 uniform mat4 u_mvp;
 out vec2 v_uv; flat out int v_sector; out float v_depth; flat out int v_layer;
-${gb ? 'out vec3 v_wpos;' : ''}
-void main(){ vec4 c=u_mvp*vec4(a_pos,1.0); gl_Position=c; v_uv=a_uv; v_sector=int(a_sector); v_depth=c.w; v_layer=int(a_layer); ${gb ? 'v_wpos=a_pos;' : ''} }`;
+${gb ? 'out vec3 v_wpos; flat out int v_surface;' : ''}
+void main(){ vec4 c=u_mvp*vec4(a_pos,1.0); gl_Position=c; v_uv=a_uv; v_sector=int(a_sector); v_depth=c.w; v_layer=int(a_layer); ${gb ? 'v_wpos=a_pos; v_surface=int(a_surface);' : ''} }`;
 
 const WORLD_FS = (gb: boolean): string => `#version 300 es
 precision highp float; precision highp int; precision highp usampler2DArray; precision highp usampler2D;
@@ -45,7 +46,7 @@ uniform highp usampler2DArray u_atlas; uniform sampler2D u_texInfo; uniform high
 uniform sampler2D u_sectorLight; uniform highp usampler2D u_colormap; uniform sampler2D u_palette;
 uniform int u_fixedMap; uniform int u_paletteRow; uniform float u_extralight;
 in vec2 v_uv; flat in int v_sector; in float v_depth; flat in int v_layer; ${gbDecl(gb)}
-${gb ? 'in vec3 v_wpos;' : ''}
+${gb ? 'in vec3 v_wpos; flat in int v_surface;' : ''}
 void main(){
   ${gb ? 'vec3 nrm = normalize(cross(dFdx(v_wpos), dFdy(v_wpos)));' : ''}
   int L=int(texelFetch(u_texTrans,ivec2(v_layer,0),0).r);
@@ -60,7 +61,7 @@ void main(){
     row=int(clamp((15.0-li)*4.0 + clamp(v_depth*(12.0/1024.0),0.0,12.0) - 12.0 - u_extralight*8.0,0.0,31.0)); }
   uint remap=texelFetch(u_colormap,ivec2(int(idx.r),row),0).r;
   fragColor=vec4(texelFetch(u_palette,ivec2(int(remap),u_paletteRow),0).rgb,1.0);
-  ${gb ? 'o_nd = vec4(nrm, v_depth); o_meta = uvec4(uvec2(fract(v_uv) * 65535.0), 0u, 1u);' : ''}
+  ${gb ? 'o_nd = vec4(nrm, v_depth); o_meta = uvec4(uvec2(fract(v_uv) * 65535.0), uint(v_surface), 1u);' : ''}
 }`;
 
 const SKY_VS = `#version 300 es
@@ -335,10 +336,12 @@ export function createWebGL2Backend(
       if (!worldVao) { worldVao = gl.createVertexArray(); worldVbo = gl.createBuffer(); }
       gl.bindVertexArray(worldVao); gl.bindBuffer(gl.ARRAY_BUFFER, worldVbo);
       gl.bufferData(gl.ARRAY_BUFFER, geo.vertices, gl.STATIC_DRAW);
-      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0);
-      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 28, 12);
-      gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 28, 20);
-      gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 28, 24);
+      const stride = vertexStride(gb);
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
+      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, stride, 12);
+      gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 1, gl.FLOAT, false, stride, 20);
+      gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 1, gl.FLOAT, false, stride, 24);
+      if (gb) { gl.enableVertexAttribArray(4); gl.vertexAttribPointer(4, 1, gl.FLOAT, false, stride, 28); }
       gl.bindVertexArray(null);
       const trans = new Uint32Array(layerCount); for (let i = 0; i < layerCount; i++) trans[i] = i;
       if (texTransTex) gl.deleteTexture(texTransTex);

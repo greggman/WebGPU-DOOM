@@ -56,6 +56,24 @@ Sample these with a 0..1 UV:
 | `iSpriteType(uv)`     | `f32` | mobj type (`MT_*`, e.g. `11` = imp); `0` on world/HUD/sky |
 | `iSpriteFlip(uv)`     | `f32` | `1` if the sprite graphic is mirrored for this facing, else `0` |
 | `iSpriteRotation(uv)` | `f32` | which of the 8 view rotations (0..7) the sprite shows |
+| `iSurfaceKind(uv)`    | `f32` | what a world surface **is** — see the table below (`0` off world geometry) |
+| `iSurfaceFlags(uv)`   | `f32` | bit mask of what it **does** (`0` off world geometry) |
+| `iSurfaceHas(uv, k)`  | `bool`| whether that mask contains flag `k` |
+
+World surfaces (walls, floors and ceilings) all share `iSpriteCategory(uv) == 1`,
+so these two split them apart — enough to shade a door, a lift front or a slime
+pool differently from the plain wall beside it.
+
+| `iSurfaceKind` | | `iSurfaceHas` flag | |
+| --- | --- | --- | --- |
+| `kSurfFloor` | `1` | `kSpcDoor` | `1` |
+| `kSurfCeiling` | `2` | `kSpcSwitch` | `2` — wall wearing an `SW1`/`SW2` graphic |
+| `kSurfWallUpper` | `3` — above a lower back ceiling; door faces | `kSpcLift` | `4` |
+| `kSurfWallMiddle` | `4` — two-sided middle: grates, fences | `kSpcDamage` | `8` — nukage/slime, **floors only** |
+| `kSurfWallLower` | `5` — below a higher back floor; lift/step fronts | `kSpcSecret` | `16` — **floors only** |
+| `kSurfWallSolid` | `6` — one-sided wall, floor to ceiling | `kSpcTeleport` | `32` |
+| | | `kSpcExit` | `64` |
+| | | `kSpcMover` | `128` — other moving floors/ceilings: stairs, crushers |
 
 Notes on the G-buffer:
 
@@ -72,6 +90,14 @@ Notes on the G-buffer:
   point-sampled integer meta target, so they're exact (no blending at silhouettes).
   Category ≥ 2 means a billboard sprite (whose normal is camera-facing/fake) — use
   it to shade sprites differently, or `iSpriteType` for per-monster/-item effects.
+- **`iSurfaceKind` / `iSurfaceFlags`** share that target and are equally exact.
+  The flags are a **mask**, not an enum, because they genuinely overlap: E1M1's
+  exit is `kSpcSwitch | kSpcExit`, and a nukage floor inside a lift sector is
+  `kSpcDamage | kSpcLift`. `kSpcDamage`/`kSpcSecret` describe the plane you stand
+  on, so **only floors** carry them — the wall retaining a slime pit and the
+  ceiling above it are not slime. Everything else reaches whichever surfaces
+  actually move or activate, so a door marks its own ceiling, the wall you view
+  it through, and its track. See `src/surfaceid.ts` and the `Surface ID` effect.
 - **Depth is linear.** `iDepth0` is the real distance from the eye in map units —
   use it for anything range-based (DOF focus, fog), where a world distance is the
   natural unit. `iDepth01` is that value divided by the far clip (`20000`) and

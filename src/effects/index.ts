@@ -18,6 +18,7 @@ import { matrix } from './matrix.js';
 import { crosshatch } from './crosshatch.js';
 import { chtest } from './chtest.js';
 import { spriteId } from './spriteid.js';
+import { surfaceId } from './surfaceid.js';
 import { envmap } from './envmap.js';
 import { ssao } from './ssao.js';
 import { oneBit } from './1bit.js';
@@ -51,6 +52,7 @@ export const EFFECTS: PostEffect[] = [
   matrix,
   crosshatch,
   spriteId,
+  surfaceId,
   envmap,
   ssao,
   oneBit,

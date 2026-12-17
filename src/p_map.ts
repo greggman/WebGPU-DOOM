@@ -9,10 +9,11 @@
 // and with it the game.
 
 import { FixedMul, FixedDiv, FRACUNIT } from './m_fixed.js';
-import { blockLines, MAPBLOCKSHIFT, type DoomMap } from './map.js';
+import { MAPBLOCKSHIFT, type DoomMap } from './map.js';
 import {
   P_BoxOnLineSide, P_LineOpening, P_PointOnLineSide, P_AproxDistance,
   P_PathTraverse, PT_ADDLINES, PT_ADDTHINGS, P_SetTraceLevel,
+  P_BlockLinesIterator, nextValidCount,
   BOXTOP, BOXBOTTOM, BOXLEFT, BOXRIGHT,
   type Intercept,
 } from './p_maputl.js';
@@ -55,9 +56,6 @@ export let floatOk = false;
 const specHit: PLine[] = [];
 let numSpecHit = 0;
 
-/** Bumped per check so each line is only visited once across blockmap cells. */
-let validCount = 0;
-
 let level: PlaysimMap;
 let map: DoomMap;
 
@@ -76,7 +74,6 @@ export function P_SetMapLevel(l: PlaysimMap, e: MapEnv): void {
   level = l;
   map = l.source;
   mapEnv = e;
-  validCount = 0;
   P_SetTraceLevel(l);
 }
 
@@ -188,19 +185,6 @@ function PIT_CheckThing(thing: PMobj): boolean {
   return !(thing.flags & MF.MF_SOLID);
 }
 
-/** p_maputl.c P_BlockLinesIterator, with validcount dedup. */
-function blockLinesIterator(bx: number, by: number, fn: (l: PLine) => boolean): boolean {
-  for (const li of blockLines(map, bx, by)) {
-    const ld = level.lines[li];
-    if (!ld) continue;
-    // A line spans several cells; validcount stops it being tested twice.
-    if (ld.validCount === validCount) continue;
-    ld.validCount = validCount;
-    if (!fn(ld)) return false;
-  }
-  return true;
-}
-
 /**
  * P_CheckPosition. Answers "could thing stand at (x,y)" AND leaves tmFloorZ /
  * tmCeilingZ / tmDropoffZ describing the space there.
@@ -223,7 +207,7 @@ export function P_CheckPosition(thing: PMobj, x: number, y: number): boolean {
   tmFloorZ = tmDropoffZ = sec.floorHeight;
   tmCeilingZ = sec.ceilingHeight;
 
-  validCount++;
+  const vc = nextValidCount();
   numSpecHit = 0;
 
   if (tmFlags & MF.MF_NOCLIP) return true;
@@ -255,7 +239,7 @@ export function P_CheckPosition(thing: PMobj, x: number, y: number): boolean {
 
   for (let bx = xl; bx <= xh; bx++) {
     for (let by = yl; by <= yh; by++) {
-      if (!blockLinesIterator(bx, by, PIT_CheckLine)) return false;
+      if (!P_BlockLinesIterator(bx, by, PIT_CheckLine, vc)) return false;
     }
   }
 
@@ -571,7 +555,7 @@ export function P_TeleportMove(thing: PMobj, x: number, y: number): boolean {
   tmFloorZ = tmDropoffZ = sec.floorHeight;
   tmCeilingZ = sec.ceilingHeight;
 
-  validCount++;
+  nextValidCount();
   numSpecHit = 0;
 
   const bm = map.blockMap;

@@ -41,7 +41,7 @@ export interface PSector {
   soundTarget: PMobj | null;
   /** How many sound-blocking lines the flood crossed to reach here. */
   soundTraversed: number;
-  /** Flood-fill visited marker, compared against p_enemy's sound validcount. */
+  /** Shared playsim traversal marker (r_defs.h sector_t.validcount). */
   validCount: number;
   /**
    * Blockmap cells this sector spans, [top, bottom, left, right], widened by
@@ -74,8 +74,11 @@ export interface PLine {
   slopeType: SlopeType;
   frontSector: PSector | null;
   backSector: PSector | null;
-  /** Bumped when a line is activated, so once-only specials stay once-only. */
+  /** Shared playsim traversal marker (r_defs.h line_t.validcount). */
   validCount: number;
+  /** Separate display-only traversal marker for AM_Reveal so automap raycasting
+   *  never perturbs playsim validCount. */
+  amValidCount: number;
   /** Automap: set once the player has had line-of-sight to this line. */
   seen: boolean;
 }

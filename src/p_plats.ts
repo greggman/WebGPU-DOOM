@@ -7,7 +7,7 @@ import { FRACUNIT } from './m_fixed.js';
 import { P_AddThinker, P_RemoveThinker, type Thinker } from './p_tick.js';
 import { T_MovePlane, MoveResult, FLOOR } from './p_floor.js';
 import { P_FindLowestFloorSurrounding, P_FindNextHighestFloor } from './p_sectors.js';
-import { S_StartSoundAt } from './s_sound.js';
+import { S_StartSound } from './s_sound.js';
 import type { PLine, PSector } from './p_local.js';
 import type { PlaysimMap } from './p_setup.js';
 
@@ -49,6 +49,11 @@ export function P_SetPlatLevel(l: PlaysimMap): void {
   activePlats.length = 0;
 }
 
+let platLevelTimeFn: () => number = () => 0;
+export function P_SetPlatLevelTime(fn: () => number): void {
+  platLevelTimeFn = fn;
+}
+
 /**
  * p_plats.c activeplats[MAXPLATS]. A fixed array, and vanilla I_Errors when it
  * overflows — but a stopped plat leaves a NULL hole that gets reused. We use a
@@ -62,14 +67,19 @@ export function T_PlatRaise(plat: Plat): void {
     case PlatStatus.Up: {
       const res = T_MovePlane(plat.sector, plat.speed, plat.high, plat.crush, FLOOR, 1);
 
+      if (plat.type === PlatType.RaiseAndChange || plat.type === PlatType.RaiseToNearestAndChange) {
+        if (!(platLevelTimeFn() & 7)) S_StartSound(plat.sector.soundOrg, 'sfx_stnmov');
+      }
+
       if (res === MoveResult.Crushed && !plat.crush) {
         // Something's in the way and we're not a crusher: go back down.
         plat.count = plat.wait;
         plat.status = PlatStatus.Down;
+        S_StartSound(plat.sector.soundOrg, 'sfx_pstart');
       } else if (res === MoveResult.PastDest) {
         plat.count = plat.wait;
         plat.status = PlatStatus.Waiting;
-        S_StartSoundAt(plat.sector.soundX, plat.sector.soundY, 'sfx_pstop');
+        S_StartSound(plat.sector.soundOrg, 'sfx_pstop');
 
         switch (plat.type) {
           case PlatType.BlazeDWUS:
@@ -90,7 +100,7 @@ export function T_PlatRaise(plat: Plat): void {
       if (res === MoveResult.PastDest) {
         plat.count = plat.wait;
         plat.status = PlatStatus.Waiting;
-        S_StartSoundAt(plat.sector.soundX, plat.sector.soundY, 'sfx_pstop');
+        S_StartSound(plat.sector.soundOrg, 'sfx_pstop');
       }
       break;
     }
@@ -99,7 +109,7 @@ export function T_PlatRaise(plat: Plat): void {
       if (!--plat.count) {
         // Which way to go is decided by where we ARE, not where we came from.
         plat.status = plat.sector.floorHeight === plat.low ? PlatStatus.Up : PlatStatus.Down;
-        S_StartSoundAt(plat.sector.soundX, plat.sector.soundY, 'sfx_pstart');
+        S_StartSound(plat.sector.soundOrg, 'sfx_pstart');
       }
       break;
 
@@ -223,9 +233,12 @@ export function EV_DoPlat(line: PLine, type: PlatType, amount: number): boolean 
       default:
         break;
     }
-    // The lift lurching into motion (close enough to vanilla's per-type mix of
-    // pstart/stnmov for a first pass).
-    S_StartSoundAt(plat.sector.soundX, plat.sector.soundY, 'sfx_pstart');
+    // Raise-and-change floors grind with sfx_stnmov; regular lifts start with sfx_pstart.
+    const startSfx =
+      type === PlatType.RaiseAndChange || type === PlatType.RaiseToNearestAndChange
+        ? 'sfx_stnmov'
+        : 'sfx_pstart';
+    S_StartSound(plat.sector.soundOrg, startSfx);
     P_AddActivePlat(plat);
   }
   return rtn;

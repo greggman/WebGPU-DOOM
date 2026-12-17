@@ -7,7 +7,7 @@ import { ANG45, R_PointToAngle2 } from './r_point.js';
 import { finesine, finecosine, FINEMASK, ANGLETOFINESHIFT } from './tables.js';
 import { P_AddThinker, P_RemoveThinker, type Thinker } from './p_tick.js';
 import { P_AproxDistance } from './p_maputl.js';
-import { S_StartSound } from './s_sound.js';
+import { S_StartSound, S_StopSound } from './s_sound.js';
 import { P_SetThingPosition, P_UnsetThingPosition } from './p_blockmap.js';
 import { P_CallAction } from './p_action.js';
 import { DI_EAST, MAXPLAYERS } from './p_enemy.js';
@@ -183,6 +183,7 @@ export function P_RemoveMobj(mo: PMobj): void {
   // Unlink before flagging: a removed mobj must leave no dangling links in the
   // sector or blockmap lists.
   P_UnsetThingPosition(mo);
+  S_StopSound(mo);
   mo.removed = true;
   const t = thinkerOf.get(mo);
   if (t) P_RemoveThinker(t);

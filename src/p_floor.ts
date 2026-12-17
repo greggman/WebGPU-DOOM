@@ -5,6 +5,7 @@
 // arrived, was blocked by something it would crush, or is still going.
 
 import { P_AddThinker, P_RemoveThinker, type Thinker } from './p_tick.js';
+import { S_StartSound } from './s_sound.js';
 import {
   getNextSector,
   P_FindLowestFloorSurrounding, P_FindHighestFloorSurrounding,
@@ -177,10 +178,19 @@ export function P_SetFloorLevel(l: PlaysimMap): void {
   level = l;
 }
 
+let floorLevelTimeFn: () => number = () => 0;
+export function P_SetFloorLevelTime(fn: () => number): void {
+  floorLevelTimeFn = fn;
+}
+
 /** T_MoveFloor. */
 export function T_MoveFloor(floor: FloorMove): void {
   const res = T_MovePlane(floor.sector, floor.speed, floor.floorDestHeight,
                           floor.crush, FLOOR, floor.direction);
+
+  if (!(floorLevelTimeFn() & 7)) {
+    S_StartSound(floor.sector.soundOrg, 'sfx_stnmov');
+  }
 
   if (res === MoveResult.PastDest) {
     floor.sector.specialData = null;
@@ -196,6 +206,7 @@ export function T_MoveFloor(floor: FloorMove): void {
     }
 
     P_RemoveThinker(floor.thinker);
+    S_StartSound(floor.sector.soundOrg, 'sfx_pstop');
   }
 }
 

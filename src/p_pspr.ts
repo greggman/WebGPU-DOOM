@@ -327,10 +327,12 @@ export function A_Punch(player: PPlayer, _psp: PSprite): void {
   const slope = env.aimLineAttack(mo, angle, MELEERANGE);
   env.lineAttack(mo, angle, MELEERANGE, slope, damage);
 
-  S_StartSound(mo, 'sfx_punch');
-  // Snap to face whatever you hit.
+  // Snap to face whatever you hit — and only play the punch thud on contact.
   const t = env.lineTarget();
-  if (t) mo.angle = R_PointToAngle2(mo.x, mo.y, t.x, t.y);
+  if (t) {
+    S_StartSound(mo, 'sfx_punch');
+    mo.angle = R_PointToAngle2(mo.x, mo.y, t.x, t.y);
+  }
 }
 
 /** A_FirePistol. */

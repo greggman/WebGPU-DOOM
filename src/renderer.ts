@@ -60,13 +60,29 @@ export interface PostProcessControl {
   setCustomSource(source: string): Promise<ShaderError[]>;
 }
 
-/** The overhead automap. State/logic is trivial; prepare/draw touch the GPU. */
+/** The overhead automap. Core state/logic lives in am_map.ts; prepare/draw touch the GPU. */
 export interface AutomapControl {
   readonly active: boolean;
+  readonly followMode: boolean;
   toggle(): void;
-  key(code: string): boolean;
-  cheatCycle(): void;
-  prepare(lines: PLine[], player: PMobj, things: Iterable<PMobj>, aspect: number, allmap: boolean): void;
+  stop(): void;
+  resetLevel(): void;
+  key(code: string, down?: boolean, repeat?: boolean): boolean;
+  clearHeldKeys(): void;
+  tick(): void;
+  cheatCycle(): boolean;
+  consumeMessage(): string;
+  prepare(
+    lines: PLine[],
+    player: PMobj,
+    things: Iterable<PMobj>,
+    aspect: number,
+    allmap: boolean,
+    statusBarVisible?: boolean,
+    gridOriginX?: number,
+    gridOriginY?: number,
+  ): void;
+  hudQuads(patchOf: Map<string, IndexedImage>, mapName: string, statusBarVisible?: boolean): Quad[];
 }
 
 export interface Renderer {

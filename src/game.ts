@@ -170,7 +170,8 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   statusBar.reset(cur.level.player);
 
   /** Switch levels. The renderer already released the old level's GPU resources
-   *  when the new one's setLevel ran; here we just point at it and cue music. */
+   *  when the new one's setLevel ran; here we just point at it, close/reset the
+   *  automap (AM_Stop / AM_LevelInit), and cue music. */
   function swap(next: LevelState): void {
     levelGen++;
     cur = next;
@@ -178,6 +179,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     interAdvance = false;
     deadAdvance = false;
     statusBar.reset(next.level.player);
+    renderer.automap.resetLevel();
     // Reset active SFX channels & update E1M8 boss-map attenuation rule.
     S_Start(next.level.map.name);
     if (next.level.player.mo) S_UpdateSounds(next.level.player.mo);
@@ -213,6 +215,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   let demoTic = 0;
 
   function showPage(name: string, tics: number): void {
+    renderer.automap.stop();
     pageName = name;
     pageTic = tics;
     mode = 'title';
@@ -248,6 +251,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   const levelIndex = (name: string): number => (parseInt(name.slice(3), 10) || 1) - 1;
 
   function enterIntermission(secret: boolean): void {
+    renderer.automap.stop();
     const p = cur.level.player;
     const finished = cur.level.map.name;
     if (/^E\dM9$/i.test(finished)) didSecret = true;
@@ -504,6 +508,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     input.clearHeld();
     pendingWeaponSlot = null;
     freeCam.clearKeys();
+    renderer.automap.clearHeldKeys();
   }
 
   function releasePointerLock(): void {
@@ -619,13 +624,25 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       e.preventDefault();
       return;
     }
-    // Automap: Tab toggles it (ignore auto-repeat); +/- zoom while it's open.
+    // Automap: Tab toggles it (ignore auto-repeat); +/-/0/F/G/M/C/arrows control it while open.
     if (mode === 'play' && e.code === 'Tab') {
       if (!e.repeat) renderer.automap.toggle();
       e.preventDefault();
       return;
     }
-    if (renderer.automap.key(e.code)) { e.preventDefault(); return; }
+    // Cheat codes are watched only in live play (ignore auto-repeat and Alt/Ctrl chords).
+    // Run before automap.key() so cheats containing F/M/C (idfa, idkfa, idclip, idclev, idmypos)
+    // still match while the automap is open (matching vanilla ST_Responder before AM_Responder).
+    if (mode === 'play' && !e.repeat && !freeCam.active && !e.altKey && !e.ctrlKey && !e.metaKey) {
+      const ch = cheatCharFromKeyEvent(e.key, e.code);
+      if (ch) M_CheatKey(ch, cur.level.player, cheatEnv);
+    }
+    if (renderer.automap.key(e.code, true, e.repeat)) {
+      const msg = renderer.automap.consumeMessage();
+      if (msg) cur.level.player.message = msg;
+      e.preventDefault();
+      return;
+    }
     // Screen size hotkeys (- / =) during gameplay (when automap is closed).
     if (mode === 'play' && (e.code === 'Minus' || e.code === 'NumpadSubtract')) {
       menu.adjustScreenSize(-1); e.preventDefault(); return;
@@ -638,11 +655,6 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       if (lastHudMsg) { hudMsg = lastHudMsg; hudMsgTimer = HUD_MSG_MS; }
       e.preventDefault();
       return;
-    }
-    // Cheat codes are watched only in live play (ignore auto-repeat and Alt/Ctrl chords).
-    if (mode === 'play' && !e.repeat && !freeCam.active && !e.altKey && !e.ctrlKey && !e.metaKey) {
-      const ch = cheatCharFromKeyEvent(e.key, e.code);
-      if (ch) M_CheatKey(ch, cur.level.player, cheatEnv);
     }
     const weaponSlot = weaponSlotForGameplay(e, {
       mode,
@@ -665,6 +677,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       clearInput();
       return;
     }
+    renderer.automap.key(e.code, false);
     freeCam.key(e.code, false);
     input.keyUp(e.code);
     if (!isTextInputTarget(e.target) && shouldPreventGameKeyDefault(e, 'keyup')) e.preventDefault();
@@ -981,8 +994,10 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
         statusBar.tick(player);
         // Reveal is a side effect of drawing the 3D view (as in DOOM, where the
         // renderer flags each wall it draws). With the automap up the world isn't
-        // rendered, so nothing fills in while you walk it — matching vanilla.
-        if (player.mo && !renderer.automap.active) AM_Reveal(player.mo);
+        // rendered, so nothing fills in while you walk it — matching vanilla;
+        // instead advance smooth automap zoom/pan at 35Hz (AM_Ticker).
+        if (renderer.automap.active) renderer.automap.tick();
+        else if (player.mo) AM_Reveal(player.mo);
         pause.clock.consumeTic();
 
         // Death: USE (space / E / RMB) restarts the level pistol-start. Not fire — so a
@@ -1064,7 +1079,8 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     if (renderer.automap.active) {
       renderer.automap.prepare(sim.lines, mo, (function* () {
         for (const sec of sim.sectors) { let m = sec.thingList; while (m) { yield m; m = m.snext; } }
-      })(), aspect, player.powers[4 /* pw_allmap */] > 0);
+      })(), aspect, player.powers[4 /* pw_allmap */] > 0, statusBarVisible,
+        sim.source.blockMap.originX, sim.source.blockMap.originY);
     }
 
     // A melt on every screen change: entering/leaving a level (including same-map
@@ -1118,6 +1134,12 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
 
       // Status bar over the world (and under the automap), with the damage tint.
       if (statusBarVisible) renderer.drawHud(statusBar.build(player), paletteRow(player));
+
+      // Automap HUD overlays: numbered marks (AMMNUM0..9) + level title above STBAR.
+      if (renderer.automap.active) {
+        const amQuads = renderer.automap.hudQuads(renderer.patchOf, cur.level.map.name, statusBarVisible);
+        if (amQuads.length) renderer.drawHud(amQuads, 0);
+      }
 
       // Dev overlay: live player X/Y/angle so you can read off a spot to warp to.
       if (devPlayerPos && player.mo) {

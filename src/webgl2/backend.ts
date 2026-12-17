@@ -9,6 +9,7 @@
 import { createProgram, dataTexture2D } from './glutil.js';
 import { createWebGL2Wipe } from './wipe.js';
 import { createAutomap } from './automap.js';
+import { automapLumps } from '../am_map.js';
 import type { WebGL2PostProcessFactory } from './postprocess.js';
 import { decodePatch, decodeFlat, type IndexedImage } from '../patch.js';
 import { buildPaletteRGBA } from '../palette.js';
@@ -207,7 +208,7 @@ export function createWebGL2Backend(
   const U = (p: WebGLProgram, n: string): WebGLUniformLocation | null => gl.getUniformLocation(p, n);
 
   const wipe = createWebGL2Wipe(gl);
-  const automapCtl = createAutomap(gl);
+  const automapCtl = createAutomap(gl, gb);
   const postprocess = opts.postProcessFactory ? opts.postProcessFactory(gl) : null;
 
   // Sprites: shared for every level, decode once (same as the WebGPU backend).
@@ -223,7 +224,7 @@ export function createWebGL2Backend(
   const hudPatchCandidates = [
     'TITLEPIC', 'CREDIT', 'HELP1', 'HELP2', 'HELP',
     ...statusBarLumps(), ...weaponSpriteLumps(), ...menuLumps(),
-    ...fontLumps(), ...wiLumps(), ...finaleLumps(), ...borderLumps(),
+    ...fontLumps(), ...wiLumps(), ...finaleLumps(), ...borderLumps(), ...automapLumps(),
   ];
   const hudFlatCandidates = [...finaleFlats(), ...borderFlats()];
   const patchOf = new Map<string, IndexedImage>();

@@ -83,6 +83,22 @@ export interface PLine {
   seen: boolean;
 }
 
+/** doomdef.h skill_t. */
+export const SK_BABY = 0;      // I'm Too Young To Die
+export const SK_EASY = 1;      // Hey, Not Too Rough
+export const SK_MEDIUM = 2;    // Hurt Me Plenty
+export const SK_HARD = 3;      // Ultra-Violence
+export const SK_NIGHTMARE = 4; // Nightmare!
+
+/** doomdata.h mapthing_t — stored on each mobj for Nightmare! respawning. */
+export interface MapThingSpawn {
+  x: number;
+  y: number;
+  angle: number;
+  type: number;
+  options: number;
+}
+
 /** p_mobj.h mobj_t — the fields the sim actually touches. */
 export interface PMobj {
   /** fixed_t position. */
@@ -131,6 +147,8 @@ export interface PMobj {
   moveDir: number;
   /** Tics until it reconsiders direction. */
   moveCount: number;
+  /** Original mapthing_t record (map units) for Nightmare! monster respawning. */
+  spawnPoint: MapThingSpawn;
 
   // Blockmap and sector links. Vanilla threads mobjs through intrusive doubly
   // linked lists; the ORDER matters (new things are prepended, and iteration

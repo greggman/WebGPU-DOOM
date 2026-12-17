@@ -237,7 +237,7 @@ describe('Original DOOM run/walk movement (g_input)', () => {
 });
 
 describe('Restored vanilla in-game Options menu', () => {
-  it('renders only the 5 vanilla Options items with no Always Run entry', () => {
+  it('renders only the 6 vanilla Options items (including End Game) with no Always Run entry', () => {
     const menu = new Menu({ newGame: () => {} });
     menu.open();
     menu.key('ArrowDown'); // Options
@@ -245,15 +245,15 @@ describe('Restored vanilla in-game Options menu', () => {
 
     const quads = menu.build();
     const names = quads.map((q) => q.name);
-    for (const expected of ['M_OPTTTL', 'M_MESSG', 'M_DETAIL', 'M_SCRNSZ', 'M_MSENS', 'M_SVOL']) {
+    for (const expected of ['M_OPTTTL', 'M_ENDGAM', 'M_MESSG', 'M_DETAIL', 'M_SCRNSZ', 'M_MSENS', 'M_SVOL']) {
       assert.ok(names.includes(expected), `Options menu should include ${expected}`);
     }
     assert.equal(names.some((n) => n.startsWith('STCFN')), false, 'Options menu must not draw custom STCFN text');
     assert.equal(names.filter((n) => n === 'M_MSGON').length, 1);
     assert.equal(names.filter((n) => n === 'M_MSGOFF').length, 0);
 
-    // Stepping down 5 times wraps back to item 0 (5 items total: 0..4)
-    for (let i = 0; i < 5; i++) menu.key('ArrowDown');
+    // Stepping down 6 times wraps back to item 0 (6 items total: 0..5)
+    for (let i = 0; i < 6; i++) menu.key('ArrowDown');
     const skull = quads.find((q) => q.name.startsWith('M_SKULL'))!;
     const wrappedSkull = menu.build().find((q) => q.name.startsWith('M_SKULL'))!;
     assert.equal(wrappedSkull.y, skull.y);

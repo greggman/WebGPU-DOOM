@@ -33,7 +33,7 @@ function measureTextWidth(patchOf: Map<string, IndexedImage>, text: string): num
 /** Every menu graphic lump — handed to the HUD atlas builder. */
 export function menuLumps(): string[] {
   return [
-    'M_DOOM', 'M_NEWG', 'M_SKILL',
+    'M_DOOM', 'M_NEWG', 'M_SKILL', 'M_PAUSE',
     'M_NGAME', 'M_OPTION', 'M_LOADG', 'M_SAVEG', 'M_RDTHIS', 'M_QUITG',
     'M_JKILL', 'M_ROUGH', 'M_HURT', 'M_ULTRA', 'M_NMARE',
     'M_SKULL1', 'M_SKULL2',
@@ -64,6 +64,8 @@ interface MenuDef {
 export interface MenuHooks {
   /** Start a new game at the given skill (0..4) on E1M1. */
   newGame: (skill: number) => void;
+  /** Called whenever the menu transitions between open and closed. */
+  onActiveChange?: (active: boolean) => void;
   /** Sound/music gain, 0..1. */
   setSfxVolume?: (v01: number) => void;
   setMusicVolume?: (v01: number) => void;
@@ -160,19 +162,23 @@ export class Menu {
 
   /** Open the top-level menu (Esc from gameplay, or the title screen). */
   open(): void {
+    const wasActive = this.active;
     this.active = true;
     this.message = null;
     this.messageRoutine = null;
     this.stack = [this.mainDef];
     this.itemOn = 0;
     S_StartSound(null, 'sfx_swtchn');
+    if (!wasActive) this.hooks.onActiveChange?.(true);
   }
 
   close(): void {
+    const wasActive = this.active;
     this.active = false;
     this.message = null;
     this.messageRoutine = null;
     this.stack = [];
+    if (wasActive) this.hooks.onActiveChange?.(false);
   }
 
   /** Active modal message text (e.g. Nightmare! Y/N prompt), or null. */

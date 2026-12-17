@@ -17,11 +17,11 @@ import {
   P_SpawnMobj, P_SetMobjEnv, P_SetMissileEnv, P_SpawnMissile,
   P_SpawnPlayerMissile, P_SpawnPuff, P_ExplodeMissile,
 } from './p_mobj.js';
-import { P_SetThingPosition, P_UnsetThingPosition } from './p_blockmap.js';
+import { P_SetThingPosition, P_UnsetThingPosition, P_BlockThingsIterator } from './p_blockmap.js';
 import {
-  P_SetMapLevel, P_TryMove, P_SlideMove, P_ChangeSector, P_TakeSpecHits,
+  P_SetMapLevel, P_CheckPosition, P_TryMove, P_SlideMove, P_ChangeSector, P_TakeSpecHits,
   P_AimLineAttack, P_LineAttack, P_SetShootEnv, P_RadiusAttack, P_TeleportMove,
-  lineTarget,
+  lineTarget, ceilingLine, floatOk, tmFloorZ,
 } from './p_map.js';
 import { P_SetTeleportEnv, EV_Teleport } from './p_telept.js';
 import {
@@ -45,7 +45,7 @@ import { P_InitSwitchList } from './p_switch.js';
 import { P_ResetLevelTime } from './p_ticker.js';
 import { M_ClearRandom, P_Random } from './m_random.js';
 import { ANG45 } from './r_point.js';
-import { PST_LIVE } from './p_user.js';
+import { PST_LIVE, PST_DEAD } from './p_user.js';
 import { byDoomedNum, mobjInfo, maxAmmo, ACTION_NAMES, MF, MT, WP } from './info.js';
 import { ONFLOORZ, ONCEILINGZ, VIEWHEIGHT, type PSector, type PPlayer, type PMobj, type PLine } from './p_local.js';
 
@@ -164,7 +164,7 @@ function makeSectorOfSubSector(map: DoomMap): (ss: number) => number {
  * Every P_SpawnMobj draws P_Random, so the RNG state after load is a pure
  * function of spawn order — get it wrong and nothing else can be right.
  */
-export function G_LoadLevel(wad: Wad, mapName: string, skill = 2): Level {
+export function G_LoadLevel(wad: Wad, mapName: string, skill = 2, carry?: PPlayer): Level {
   // Forward-declared: the enemy env needs a players() getter before the player
   // object exists.
   let playerRef: PPlayer | null = null;
@@ -186,6 +186,7 @@ export function G_LoadLevel(wad: Wad, mapName: string, skill = 2): Level {
     tryMove: P_TryMove,
     slideMove: P_SlideMove,
     explodeMissile: P_ExplodeMissile,
+    ceilingLine: () => ceilingLine,
   });
   P_SetMapLevel(sim, {
     sectorAt,
@@ -231,6 +232,20 @@ export function G_LoadLevel(wad: Wad, mapName: string, skill = 2): Level {
     unsetThingPosition: P_UnsetThingPosition,
     gameTic: P_LevelTime,
     lines: () => sim.lines,
+    floatOk: () => floatOk,
+    tmFloorZ: () => tmFloorZ,
+    checkPosition: P_CheckPosition,
+    blockMapOrigin: () => ({ x: map.blockMap.originX << 16, y: map.blockMap.originY << 16 }),
+    blockThingsIterator: P_BlockThingsIterator,
+    painShootSkull: (actor, angle) => E.A_PainShootSkull(actor, angle, () => {
+      let count = 0;
+      for (const sec of sim.sectors) {
+        for (let m = sec.thingList; m; m = m.snext) {
+          if (m.type === MT.MT_SKULL) count++;
+        }
+      }
+      return count;
+    }),
     // A_BossDeath (p_enemy.c): full vanilla DOOM / DOOM II boss death triggers
     // (E1M8, E2M8, E3M8, E4M6, E4M8, MAP07 tag 666/667). Only fires when a
     // player is alive and all bosses of `mo.type` on the level are dead.
@@ -456,7 +471,26 @@ export function G_LoadLevel(wad: Wad, mapName: string, skill = 2): Level {
   // frozen for the screen melt renders from viewZ 0, under the floor.
   player.viewZ = (mo.z + player.viewHeight) | 0;
 
-  // Raise the starting weapon. Must come after the player exists.
+  // Carry player inventory across normal level transitions (g_game.c
+  // G_PlayerFinishLevel). A death-exit (PST_DEAD or <= 0 HP) falls back to a
+  // fresh pistol-start (G_PlayerReborn).
+  if (carry && carry.state !== PST_DEAD && carry.health > 0) {
+    player.health = carry.health;
+    player.armorPoints = carry.armorPoints;
+    player.armorType = carry.armorType;
+    player.ammo = [...carry.ammo];
+    player.maxAmmo = [...carry.maxAmmo];
+    player.weaponOwned = [...carry.weaponOwned];
+    player.readyWeapon = carry.readyWeapon;
+    player.backpack = carry.backpack;
+    player.cheatGod = carry.cheatGod;
+    player.cheatNoClip = carry.cheatNoClip;
+    mo.health = carry.health;
+    if (player.cheatNoClip) mo.flags |= MF.MF_NOCLIP;
+  }
+
+  // Raise the starting (or carried) weapon. Must come after carry is applied so
+  // the carried weapon rises directly (and chainsaw plays sfx_sawup).
   P_SetupPsprites(player);
 
   // P_SpawnSpecials: light-effect sectors become thinkers. This draws P_Random

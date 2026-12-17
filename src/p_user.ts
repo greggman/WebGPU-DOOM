@@ -154,11 +154,20 @@ export function P_DeathThink(player: PPlayer, levelTime: number): void {
 
 /** P_PlayerThink. */
 export function P_PlayerThink(player: PPlayer, levelTime: number): void {
+  const mo = player.mo!;
+  // Chainsaw hit pulls the player forward into the victim (p_user.c).
+  if (mo.flags & MF.MF_JUSTATTACKED) {
+    player.cmd.angleTurn = 0;
+    player.cmd.forwardMove = (0xc800 / 512) | 0;
+    player.cmd.sideMove = 0;
+    mo.flags &= ~MF.MF_JUSTATTACKED;
+  }
+
   if (player.state === PST_DEAD) { P_DeathThink(player, levelTime); return; }
 
   // reactiontime freezes the player briefly after a teleport — they arrive
   // stunned. Without this you can walk straight back into the teleporter.
-  if (player.mo!.reactionTime) player.mo!.reactionTime--;
+  if (mo.reactionTime) mo.reactionTime--;
   else P_MovePlayer(player);
 
   P_CalcHeight(player, levelTime);

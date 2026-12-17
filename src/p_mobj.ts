@@ -11,7 +11,7 @@ import { S_StartSound } from './s_sound.js';
 import { P_SetThingPosition, P_UnsetThingPosition } from './p_blockmap.js';
 import { P_CallAction } from './p_action.js';
 import { DI_EAST, MAXPLAYERS } from './p_enemy.js';
-import { ONFLOORZ, ONCEILINGZ, VIEWHEIGHT, type PMobj, type PSector } from './p_local.js';
+import { ONFLOORZ, ONCEILINGZ, VIEWHEIGHT, FLOATSPEED, type PMobj, type PSector, type PLine } from './p_local.js';
 
 /** p_local.h / p_mobj.c. */
 export const GRAVITY = FRACUNIT;
@@ -37,6 +37,8 @@ export interface MobjEnv {
   slideMove: (mo: PMobj) => void;
   /** p_inter.c P_ExplodeMissile. */
   explodeMissile: (mo: PMobj) => void;
+  /** p_map.c ceilingline — last line that narrowed tmCeilingZ in P_CheckPosition. */
+  ceilingLine?: () => PLine | null;
 }
 
 let env: MobjEnv;
@@ -170,7 +172,15 @@ export function P_RemoveMobj(mo: PMobj): void {
  * split so collision can't be tunnelled through at speed.
  */
 export function P_XYMovement(mo: PMobj): void {
-  if (mo.momx === 0 && mo.momy === 0) return;
+  if (mo.momx === 0 && mo.momy === 0) {
+    if (mo.flags & MF.MF_SKULLFLY) {
+      // The skull slammed into something — drop out of its charge back to idle.
+      mo.flags &= ~MF.MF_SKULLFLY;
+      mo.momx = mo.momy = mo.momz = 0;
+      P_SetMobjState(mo, mobjInfo[mo.type].spawnState);
+    }
+    return;
+  }
 
   const player = mo.player;
 
@@ -207,6 +217,12 @@ export function P_XYMovement(mo: PMobj): void {
       if (mo.player) {
         env.slideMove(mo);
       } else if (mo.flags & MF.MF_MISSILE) {
+        const cl = env.ceilingLine?.();
+        if (cl?.backSector?.ceilingPic === 'F_SKY1') {
+          // Hack to prevent missiles exploding against outdoor sky borders (p_mobj.c).
+          P_RemoveMobj(mo);
+          return;
+        }
         env.explodeMissile(mo);
         return;
       } else {
@@ -216,8 +232,8 @@ export function P_XYMovement(mo: PMobj): void {
     }
   } while (xmove !== 0 || ymove !== 0);
 
-  // Friction. Skipped entirely while airborne.
-  if (mo.flags & (MF.MF_MISSILE | MF.MF_NOGRAVITY)) return;
+  // Friction. Skipped for missiles/charging skulls and while airborne (p_mobj.c).
+  if (mo.flags & (MF.MF_MISSILE | MF.MF_SKULLFLY)) return;
   if (mo.z > mo.floorZ) return;
 
   if (mo.flags & MF.MF_CORPSE) {
@@ -254,9 +270,21 @@ export function P_ZMovement(mo: PMobj): void {
 
   mo.z = (mo.z + mo.momz) | 0;
 
-  // MF.MF_FLOAT bobbing toward a target needs p_enemy; skipped until then.
+  if ((mo.flags & MF.MF_FLOAT) && mo.target) {
+    // Float vertically toward target when close enough (p_mobj.c P_ZMovement).
+    if (!(mo.flags & MF.MF_SKULLFLY) && !(mo.flags & MF.MF_INFLOAT)) {
+      const dist = P_AproxDistance((mo.x - mo.target.x) | 0, (mo.y - mo.target.y) | 0);
+      const delta = ((mo.target.z + (mo.height >> 1)) - mo.z) | 0;
+      if (delta < 0 && dist < -(delta * 3)) mo.z = (mo.z - FLOATSPEED) | 0;
+      else if (delta > 0 && dist < delta * 3) mo.z = (mo.z + FLOATSPEED) | 0;
+    }
+  }
 
   if (mo.z <= mo.floorZ) {
+    if (mo.flags & MF.MF_SKULLFLY) {
+      // The skull slammed into the floor — bounce upward (p_mobj.c).
+      mo.momz = (-mo.momz) | 0;
+    }
     if (mo.momz < 0) {
       if (mo.player && mo.momz < -GRAVITY * 8) {
         // Hard landing: the view dips proportionally to impact speed and the
@@ -283,6 +311,11 @@ export function P_ZMovement(mo: PMobj): void {
     if (mo.momz > 0) mo.momz = 0;
     mo.z = (mo.ceilingZ - mo.height) | 0;
 
+    if (mo.flags & MF.MF_SKULLFLY) {
+      // Vanilla p_mobj.c negates momz here (after zeroing positive momz).
+      mo.momz = (-mo.momz) | 0;
+    }
+
     if (mo.flags & MF.MF_MISSILE && !(mo.flags & MF.MF_NOCLIP)) {
       env.explodeMissile(mo);
       return;
@@ -292,7 +325,7 @@ export function P_ZMovement(mo: PMobj): void {
 
 /** P_MobjThinker. */
 export function P_MobjThinker(mo: PMobj): void {
-  if (mo.momx !== 0 || mo.momy !== 0) {
+  if (mo.momx !== 0 || mo.momy !== 0 || (mo.flags & MF.MF_SKULLFLY)) {
     P_XYMovement(mo);
     if (mo.removed) return;
   }

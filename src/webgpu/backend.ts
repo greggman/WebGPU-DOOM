@@ -35,6 +35,7 @@ import { spriteTextures } from '../things.js';
 import { initSpriteDefs } from '../sprites.js';
 import { statusBarLumps, weaponSpriteLumps, fontLumps } from '../st_stuff.js';
 import { STBAR_SIDE_NAME, createStbarSidePatch } from '../stbar_side.js';
+import { CROSSHAIR_PATCH_NAME, createCrosshairPatch } from '../crosshair.js';
 import { menuLumps } from '../m_menu.js';
 import { wiLumps } from '../wi_stuff.js';
 import { finaleLumps, finaleFlats } from '../f_finale.js';
@@ -116,7 +117,10 @@ export async function createWebGPUBackend(
     ],
     gbf,
     [...finaleFlats(), ...borderFlats()],
-    [{ name: STBAR_SIDE_NAME, img: createStbarSidePatch() }],
+    [
+      { name: STBAR_SIDE_NAME, img: createStbarSidePatch() },
+      { name: CROSSHAIR_PATCH_NAME, img: createCrosshairPatch() },
+    ],
   );
 
   const MAX_SPRITES = 1024;

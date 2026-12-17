@@ -16,6 +16,7 @@ import { P_SetMobjState } from './p_mobj.js';
 import { R_PointToAngle2, ANG90, ANG180 } from './r_point.js';
 import { PST_DEAD } from './p_user.js';
 import { S_StartSound } from './s_sound.js';
+import { pitchToSlope } from './mouse_controls.js';
 import type { PMobj, PPlayer } from './p_local.js';
 
 /** p_pspr.c. */
@@ -48,10 +49,14 @@ export function newPSprites(): PSprite[] {
 }
 
 export interface PsprEnv {
-  aimLineAttack: (t1: PMobj, angle: number, distance: number) => number;
+  aimLineAttack: (t1: PMobj, angle: number, distance: number, baseSlope?: number) => number;
   lineAttack: (t1: PMobj, angle: number, distance: number, slope: number, damage: number) => void;
   /** p_map.c's lineTarget after the last aim. */
   lineTarget: () => PMobj | null;
+  /** Shootable thing struck by the last P_LineAttack (used when auto-aim is off). */
+  lastShootTarget?: () => PMobj | null;
+  /** Pure ray-target lookup along an exact slope (used by A_BFGSpray when auto-aim is off). */
+  traceLineTarget?: (t1: PMobj, angle: number, distance: number, slope: number) => PMobj | null;
   /** p_mobj.c P_SpawnPlayerMissile. */
   spawnPlayerMissile: (source: PMobj, type: number) => PMobj;
   /** p_mobj.c P_SpawnMobj. */
@@ -291,20 +296,28 @@ export function A_GunFlash(player: PPlayer, _psp: PSprite): void {
 }
 
 /**
- * P_BulletSlope: vertical autoaim. Tries dead ahead, then ±(1<<26) BAM — about
- * 5.6 degrees either side. That's DOOM's horizontal autoaim, and it's why you
- * can be slightly off-target and still hit.
+ * P_BulletSlope: vertical autoaim (or exact player pitch when auto-aim is off).
+ * With auto-aim on, tries dead ahead, then ±(1<<26) BAM (~5.6° either side),
+ * centered around the player's current vertical pitch.
  */
 function P_BulletSlope(mo: PMobj): void {
+  const player = mo.player;
+  const baseSlope = player ? pitchToSlope(player.pitch) : 0;
+  // Auto-aim is ON unless the player explicitly turned it off (vanilla default).
+  if (player && player.autoAim === false) {
+    bulletSlope = baseSlope;
+    return;
+  }
+
   let an = mo.angle;
-  bulletSlope = env.aimLineAttack(mo, an, 16 * 64 * FRACUNIT);
+  bulletSlope = env.aimLineAttack(mo, an, 16 * 64 * FRACUNIT, baseSlope);
 
   if (!env.lineTarget()) {
     an = (an + (1 << 26)) >>> 0;
-    bulletSlope = env.aimLineAttack(mo, an, 16 * 64 * FRACUNIT);
+    bulletSlope = env.aimLineAttack(mo, an, 16 * 64 * FRACUNIT, baseSlope);
     if (!env.lineTarget()) {
       an = (an - (2 << 26)) >>> 0;
-      bulletSlope = env.aimLineAttack(mo, an, 16 * 64 * FRACUNIT);
+      bulletSlope = env.aimLineAttack(mo, an, 16 * 64 * FRACUNIT, baseSlope);
     }
   }
 }
@@ -324,11 +337,13 @@ export function A_Punch(player: PPlayer, _psp: PSprite): void {
 
   const mo = player.mo!;
   const angle = (mo.angle + ((P_Random() - P_Random()) << 18)) >>> 0;
-  const slope = env.aimLineAttack(mo, angle, MELEERANGE);
+  const baseSlope = pitchToSlope(player.pitch);
+  const autoAim = player.autoAim !== false;
+  const slope = autoAim ? env.aimLineAttack(mo, angle, MELEERANGE, baseSlope) : baseSlope;
   env.lineAttack(mo, angle, MELEERANGE, slope, damage);
 
   // Snap to face whatever you hit — and only play the punch thud on contact.
-  const t = env.lineTarget();
+  const t = autoAim ? env.lineTarget() : (env.lastShootTarget?.() ?? env.lineTarget());
   if (t) {
     S_StartSound(mo, 'sfx_punch');
     mo.angle = R_PointToAngle2(mo.x, mo.y, t.x, t.y);
@@ -389,10 +404,12 @@ export function A_Saw(player: PPlayer, _psp: PSprite): void {
   // MELEERANGE+1 so the puff doesn't skip the flash — vanilla's own comment.
   // The +1 also means P_SpawnPuff's `attackrange == MELEERANGE` test FAILS, so
   // the saw DOES spark off walls where the fist doesn't.
-  const slope = env.aimLineAttack(mo, angle, MELEERANGE + 1);
+  const baseSlope = pitchToSlope(player.pitch);
+  const autoAim = player.autoAim !== false;
+  const slope = autoAim ? env.aimLineAttack(mo, angle, MELEERANGE + 1, baseSlope) : baseSlope;
   env.lineAttack(mo, angle, MELEERANGE + 1, slope, damage);
 
-  const t = env.lineTarget();
+  const t = autoAim ? env.lineTarget() : (env.lastShootTarget?.() ?? env.lineTarget());
   if (!t) { S_StartSound(mo, 'sfx_sawful'); return; }
   S_StartSound(mo, 'sfx_sawhit');
 
@@ -443,11 +460,20 @@ export function A_BFGSpray(mo: PMobj): void {
   const source = mo.target;
   if (!source) return;
 
+  const player = source.player;
+  const autoAim = player ? player.autoAim !== false : true;
+  const baseSlope = player ? pitchToSlope(player.pitch) : 0;
+
   for (let i = 0; i < 40; i++) {
     const an = (mo.angle - ANG90 / 2 + (ANG90 / 40) * i) >>> 0;
-    // An aim trace with damage 0 — it only sets lineTarget.
-    env.aimLineAttack(source, an, 16 * 64 * FRACUNIT);
-    const t = env.lineTarget();
+    let t: PMobj | null;
+    if (autoAim) {
+      // An aim trace with damage 0 — it only sets lineTarget.
+      env.aimLineAttack(source, an, 16 * 64 * FRACUNIT, baseSlope);
+      t = env.lineTarget();
+    } else {
+      t = env.traceLineTarget?.(source, an, 16 * 64 * FRACUNIT, baseSlope) ?? null;
+    }
     if (!t) continue;
 
     env.spawnMobj(t.x, t.y, (t.z + (t.height >> 2)) | 0, MT.MT_EXTRABFG);

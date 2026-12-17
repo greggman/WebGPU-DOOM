@@ -11,7 +11,7 @@ import { buildLevelGeometry, mapYToWorldZ, syncMapSectors } from './level.js';
 import { initSpriteDefs, buildSpriteList, isRenderableMobj } from './sprites.js';
 import { perspectiveTan, perspectiveTanGL, lookAt, multiply } from './mat4.js';
 import { type Quad } from './hud2d.js';
-import { computePaletteRow, computeViewportLayout, computePspriteRenderParams } from './view.js';
+import { CRT_DISPLAY_ASPECT, computePaletteRow, computeViewportLayout, computePspriteRenderParams } from './view.js';
 import { createIntermission, parTimeForMap, nextMapName, intermissionPercent } from './wi_stuff.js';
 import { createFinale } from './f_finale.js';
 import { loadOptions, saveOptions } from './options.js';
@@ -26,12 +26,15 @@ import {
 } from './sound.js';
 import { createStatusBar, pspriteLump, drawText } from './st_stuff.js';
 import { Menu } from './m_menu.js';
+import { MouseControls, MOUSE_SENS_DEFAULT, clampPitch } from './mouse_controls.js';
 import { wireControlsUI, type ControlsUIHandle } from './controls-ui.js';
+import { buildCrosshairQuad, shouldDrawCrosshair } from './crosshair.js';
 import { PauseController, TICRATE, MS_PER_TIC, type GameMode } from './pause.js';
 import { G_LoadLevel, type Level, type LevelOptions } from './g_level.js';
 import {
   ADVANCE_KEYS,
   InputState,
+  MAX_PL_MOVE,
   MOUSE_SPIKE_PX,
   PREVENT_DEFAULT_KEYS,
   RESTART_KEYS,
@@ -136,6 +139,9 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   let skill = 2;
   let levelGen = 0; // bumped on every swap() so same-map restarts still trigger a wipe
   let didSecret = false;
+  let autoAimEnabled = true;
+  let crosshairEnabled = false;
+  const mouse = new MouseControls();
   let cur = loadLevel(MAP, skill); // a level must exist before the first frame;
   // the title screen freezes it and the attract loop swaps it for the demo maps.
   statusBar.reset(cur.level.player);
@@ -154,6 +160,9 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     // Reset active SFX channels & update E1M8 boss-map attenuation rule.
     S_Start(next.level.map.name);
     if (next.level.player.mo) S_UpdateSounds(next.level.player.mo);
+    next.level.player.autoAim = autoAimEnabled;
+    next.level.player.pitch = 0;
+    mouse.clearAccumulators();
     // Every level (in play OR a demo) plays its own track, e.g. E1M5 -> D_E1M5.
     S_ChangeMusic(levelMusicFor(next.level.map.name), true);
   }
@@ -205,6 +214,9 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       respawnMonsters: demo.respawnParm,
       noMonsters: demo.noMonsters,
     }));
+    // Attract demos are recorded against vanilla DOOM: always keep auto-aim ON and level pitch.
+    cur.level.player.autoAim = true;
+    cur.level.player.pitch = 0;
     mode = 'attract';
   }
   function advanceDemo(): void {
@@ -353,8 +365,8 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   let messagesEnabled = true;
   let screenSize = 7;
   let statusBarVisible = true;
-  let mouseFactor = 8; // mouse-look pixels->turn; the sensitivity slider scales it
   const input = new InputState();
+  let controlsUi: ControlsUIHandle | null = null;
 
   function saveCurrentGame(slot: number, description: string): boolean {
     if (mode !== 'play' || cur.level.player.state !== PST_LIVE || cur.level.player.health <= 0) {
@@ -444,7 +456,10 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     setStatusBar: (visible) => { statusBarVisible = visible; },
     setMessages: (on) => { messagesEnabled = on; },
     setGamma: (level) => renderer.setGamma(level),
-    setMouseSens: (v) => { mouseFactor = (8 * (v + 1)) / 6; }, // slider 5 -> the old fixed 8
+    setMouseSens: (v) => {
+      mouse.setSensitivity(v);
+      controlsUi?.sync();
+    },
     showMessage: (msg, force) => showHudMessage(msg, force),
     onOptionsChange: (opts) => saveOptions(opts),
     canSave: () => mode === 'play' && cur.level.player.state === PST_LIVE && cur.level.player.health > 0,
@@ -457,15 +472,58 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     },
   }, loadOptions());
 
-  let controlsUi: ControlsUIHandle | null = null;
   controlsUi = wireControlsUI(canvas, {
-    getState: () => ({ alwaysRun: input.alwaysRun }),
+    getState: () => ({
+      alwaysRun: input.alwaysRun,
+      mouseSens: mouse.sensitivity,
+      mouseMove: mouse.mouseMove,
+      verticalLook: mouse.verticalLook,
+      invertMouseY: mouse.invertY,
+      autoAim: autoAimEnabled,
+      crosshair: crosshairEnabled,
+    }),
     setAlwaysRun: (on) => {
       input.setAlwaysRun(on);
       controlsUi?.sync();
     },
+    setMouseSens: (v) => {
+      mouse.setSensitivity(v);
+      menu.syncMouseSens(mouse.sensitivity);
+      controlsUi?.sync();
+    },
+    setMouseMove: (on) => {
+      mouse.setMouseMove(on);
+      if (!mouse.verticalLook) cur.level.player.pitch = 0;
+      controlsUi?.sync();
+    },
+    setVerticalLook: (on) => {
+      mouse.setVerticalLook(on);
+      if (!mouse.verticalLook) cur.level.player.pitch = 0;
+      controlsUi?.sync();
+    },
+    setInvertMouseY: (on) => {
+      mouse.setInvertY(on);
+      controlsUi?.sync();
+    },
+    setAutoAim: (on) => {
+      autoAimEnabled = on;
+      if (mode !== 'attract') cur.level.player.autoAim = on;
+      controlsUi?.sync();
+    },
+    setCrosshair: (on) => {
+      crosshairEnabled = on;
+      controlsUi?.sync();
+    },
     resetDefaults: () => {
       input.setAlwaysRun(false);
+      mouse.setSensitivity(MOUSE_SENS_DEFAULT);
+      mouse.setInvertY(false);
+      mouse.setMouseMove(true);
+      autoAimEnabled = true;
+      crosshairEnabled = false;
+      cur.level.player.pitch = 0;
+      if (mode !== 'attract') cur.level.player.autoAim = true;
+      menu.syncMouseSens(mouse.sensitivity);
       controlsUi?.sync();
     },
   });
@@ -477,6 +535,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   let pendingWeaponSlot: number | null = null;
   function clearInput(): void {
     input.clearHeld();
+    mouse.clearAccumulators();
     pendingWeaponSlot = null;
     freeCam.clearKeys();
     renderer.automap.clearHeldKeys();
@@ -720,25 +779,53 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   addEventListener('blur', () => clearInput());
 
   // Mouse motion accumulates between tics, then drains into the ticcmd (turning
-  // normally, or strafing while Alt/Option is held) — the sim only sees input
-  // 35 times a second regardless of mouse polling rate.
+  // normally, or strafing while Alt/Option is held, plus original DOOM forward/back
+  // movement or vertical mouselook pitch) — the sim only sees input 35 times a
+  // second regardless of mouse polling rate.
   addEventListener('mousemove', (e) => {
     if (menu.active) return;
     if (document.pointerLockElement !== canvas) return;
     if (menu.active || consoleOpen) return;
-    if (Math.abs(e.movementX) > MOUSE_SPIKE_PX) return; // cursor warp, not a hand
-    if (freeCam.active) { freeCam.mouse(e.movementX, e.movementY); return; }
-    if (mode !== 'play' || pause.isPaused(mode, menu.active)) return;
-    input.addMouseMove(e.movementX);
+    if (freeCam.active) {
+      if (Math.abs(e.movementX) > MOUSE_SPIKE_PX || Math.abs(e.movementY) > MOUSE_SPIKE_PX) return; // cursor warp, not a hand
+      freeCam.mouse(e.movementX, e.movementY);
+      return;
+    }
+    if (mode !== 'play' || pause.isPaused(mode, menu.active) || devFrozen) return;
+    if (cur.level.player.state === PST_DEAD) return;
+    mouse.onMouseMove(e.movementX, e.movementY);
   });
 
   /** g_game.c G_BuildTiccmd. */
   function buildTicCmd(): void {
+    const player = cur.level.player;
+    const cmd = player.cmd;
     if (freeCam.active) { pendingWeaponSlot = null; }
-    input.buildTicCmd(cur.level.player.cmd, freeCam.active, mouseFactor);
-    if (!freeCam.active && pendingWeaponSlot !== null) {
-      cur.level.player.cmd.buttons |= encodeWeaponChangeButton(pendingWeaponSlot);
+    // Keyboard movement/turning, Alt-strafe, fire/use (mouse X is owned by MouseControls below).
+    input.buildTicCmd(cmd, freeCam.active, 0);
+    if (freeCam.active) {
+      mouse.clearAccumulators();
+      return;
+    }
+    if (pendingWeaponSlot !== null) {
+      cmd.buttons |= encodeWeaponChangeButton(pendingWeaponSlot);
       pendingWeaponSlot = null;
+    }
+
+    // Drain accumulated mouse motion: horizontal turn (or strafe while Alt/Option is
+    // held, vanilla's 1:4 strafe-to-turn ratio), and either original DOOM
+    // forward/back movement or vertical mouselook pitch.
+    const delta = mouse.drainTic(MAX_PL_MOVE);
+    if (input.isStrafeHeld()) {
+      cmd.sideMove = Math.max(-MAX_PL_MOVE, Math.min(MAX_PL_MOVE, cmd.sideMove - Math.round(delta.angleTurn / 4)));
+    } else {
+      cmd.angleTurn = Math.max(-32768, Math.min(32767, cmd.angleTurn + delta.angleTurn));
+    }
+    cmd.forwardMove = Math.max(-MAX_PL_MOVE, Math.min(MAX_PL_MOVE, cmd.forwardMove + delta.forwardMove));
+    if (mouse.verticalLook) {
+      player.pitch = clampPitch(player.pitch + delta.pitchDelta);
+    } else {
+      player.pitch = 0;
     }
   }
   // --- moving sectors ------------------------------------------------------
@@ -959,9 +1046,12 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
 
     // Same map->world convention as the geometry: world Z is NEGATED map Y, so
     // the forward vector's Z component negates with it. Miss this and the
-    // camera faces a mirrored world.
+    // camera faces a mirrored world. Vertical pitch tilts the view up/down when
+    // vertical mouselook is active (always 0 during vanilla attract demos).
+    const pitch = mode === 'attract' ? 0 : clampPitch(player.pitch);
+    const cp = Math.cos(pitch), sp = Math.sin(pitch);
     let eye = [px, pz, mapYToWorldZ(mo.y / FRACUNIT)];
-    let fwd = [Math.cos(yaw), 0, mapYToWorldZ(Math.sin(yaw))];
+    let fwd = [Math.cos(yaw) * cp, sp, mapYToWorldZ(Math.sin(yaw)) * cp];
     let target = [eye[0] + fwd[0], eye[1] + fwd[1], eye[2] + fwd[2]];
     // The free camera detaches the view from the player (sim keeps running).
     if (freeCam.active) {
@@ -1090,6 +1180,22 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
           }
         }
         renderer.drawHud(overlay, pal);
+
+        // Visual crosshair centered on the live 3D view (the bordered view rect, or
+        // rows 0..168 / 0..200 of the 4:3 HUD space), aspect-corrected to stay square.
+        if (shouldDrawCrosshair({
+          enabled: crosshairEnabled,
+          mode,
+          menuActive: menu.active,
+          automapActive: renderer.automap.active,
+          consoleOpen,
+          freeCamActive: freeCam.active,
+          playerDead: player.state === PST_DEAD,
+        })) {
+          renderer.drawHud([buildCrosshairQuad(
+            CRT_DISPLAY_ASPECT, viewRect.x + viewRect.w / 2, viewRect.y + viewRect.h / 2,
+          )], 0);
+        }
         if (viewRect.bordered) renderer.resetViewRect();
       }
 
@@ -1159,7 +1265,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     // Headless test hook: load a map and place the player at an exact pose, so a
     // screenshot frames a chosen view. Guarded by ?dev — absent in normal play.
     (globalThis as Record<string, unknown>).__dev = {
-      warp(map: string, x: number, y: number, angleDeg: number): void {
+      warp(map: string, x: number, y: number, angleDeg: number, pitchDeg = 0): void {
         swap(loadLevel(map, skill));
         mode = 'play';
         devFrozen = true;
@@ -1168,6 +1274,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
         mo.x = Math.round(x * FRACUNIT);
         mo.y = Math.round(y * FRACUNIT);
         mo.angle = (Math.round((angleDeg / 360) * 4294967296) >>> 0);
+        p.pitch = clampPitch((pitchDeg * Math.PI) / 180);
         mo.momx = mo.momy = mo.momz = 0;
         const sec = cur.level.sectorAt(mo.x, mo.y);
         mo.z = mo.floorZ = sec.floorHeight;

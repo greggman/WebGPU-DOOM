@@ -10,10 +10,19 @@ import type { SideDef } from './map.js';
 
 const BUTTONTIME = 35; // one second at 35 Hz (vanilla BUTTONTIME = TICRATE)
 
-type SlotKey = 'topTexture' | 'midTexture' | 'bottomTexture';
-const SLOTS: SlotKey[] = ['topTexture', 'midTexture', 'bottomTexture'];
+export type SwitchSlotKey = 'topTexture' | 'midTexture' | 'bottomTexture';
+const SLOTS: SwitchSlotKey[] = ['topTexture', 'midTexture', 'bottomTexture'];
 
-interface Button { line: PLine; side: SideDef; slot: SlotKey; restore: string; timer: number; x: number; y: number }
+interface Button { line?: PLine; side: SideDef; slot: SwitchSlotKey; restore: string; timer: number; x: number; y: number }
+
+export interface SavedButton {
+  sideIndex: number;
+  slot: SwitchSlotKey;
+  restore: string;
+  timer: number;
+  x: number;
+  y: number;
+}
 
 let pairs = new Map<string, string>(); // SW1x <-> SW2x, both directions
 let sideDefs: SideDef[] = [];
@@ -40,7 +49,7 @@ export function P_InitSwitchList(names: Set<string>, sides: SideDef[]): void {
 export function P_StartButton(
   line: PLine,
   side: SideDef,
-  slot: SlotKey,
+  slot: SwitchSlotKey,
   restore: string,
   time: number,
   x: number,
@@ -101,4 +110,27 @@ export function P_ConsumeGeoDirty(): boolean {
   const d = geoDirty;
   geoDirty = false;
   return d;
+}
+
+/** Snapshot active switch-revert timers for game saves. */
+export function P_GetButtons(): SavedButton[] {
+  const out: SavedButton[] = [];
+  for (const b of buttons) {
+    const sideIndex = sideDefs.indexOf(b.side);
+    if (sideIndex >= 0) {
+      out.push({ sideIndex, slot: b.slot, restore: b.restore, timer: b.timer, x: b.x, y: b.y });
+    }
+  }
+  return out;
+}
+
+/** Restore switch-revert timers after P_InitSwitchList has bound sideDefs. */
+export function P_RestoreButtons(saved: readonly SavedButton[]): void {
+  buttons = [];
+  geoDirty = false;
+  for (const b of saved) {
+    const side = sideDefs[b.sideIndex];
+    if (!side || b.timer <= 0) continue;
+    buttons.push({ side, slot: b.slot, restore: b.restore, timer: b.timer | 0, x: b.x | 0, y: b.y | 0 });
+  }
 }

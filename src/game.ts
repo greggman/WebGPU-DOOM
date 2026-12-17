@@ -18,7 +18,7 @@ import { buildStatusBar, pspriteLump, drawText } from './st_stuff.js';
 import { Menu } from './m_menu.js';
 import { wireControlsUI, type ControlsUIHandle } from './controls-ui.js';
 import { PauseController, TICRATE, type GameMode } from './pause.js';
-import { G_LoadLevel, type LevelOptions } from './g_level.js';
+import { G_LoadLevel, type Level, type LevelOptions } from './g_level.js';
 import {
   InputState,
   MOUSE_SPIKE_PX,
@@ -27,13 +27,17 @@ import {
   shouldPreventGameKeyDefault,
   weaponSlotForGameplay,
 } from './g_input.js';
-import { P_InitSwitchList, P_ConsumeGeoDirty } from './p_switch.js';
+import { P_InitSwitchList, P_ConsumeGeoDirty, P_RestoreButtons, type SavedButton } from './p_switch.js';
+import {
+  defaultSaveStorage, listSaveSlots, loadFromSlot, saveToSlot,
+  P_DeserializeGame, P_SerializeGame,
+} from './p_saveg.js';
 import { M_CheatKey, type CheatEnv } from './m_cheat.js';
 import { AM_Reveal } from './automap.js';
 import { createFreeCamera } from './d_freecamera.js';
 import { readDemo } from './demo.js';
 import { ps_weapon, ps_flash } from './p_pspr.js';
-import { PST_DEAD } from './p_user.js';
+import { PST_DEAD, PST_LIVE } from './p_user.js';
 import { P_KillMobj } from './p_inter.js';
 import { MF } from './info.js';
 import type { PPlayer } from './p_local.js';
@@ -105,11 +109,29 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
 
   // --- per-level resources, rebuilt on every level change ------------------
   interface LevelState {
-    level: ReturnType<typeof G_LoadLevel>;
+    level: Level;
     geo: ReturnType<typeof buildLevelGeometry>;
     /** Snapshots for the "rebuild geometry only when a sector moved" check. */
     lastFloor: number[];
     lastCeil: number[];
+    lastFloorPic: string[];
+    lastCeilPic: string[];
+  }
+
+  function installLevel(level: Level, savedButtons?: SavedButton[]): LevelState {
+    const geo = buildLevelGeometry(wad, level.map, wallTex, surfaceMeta);
+    // Switch textures use the WAD's SW1/SW2 pairs; they mutate these sidedefs.
+    P_InitSwitchList(new Set(wallTex.keys()), level.map.sideDefs);
+    if (savedButtons) P_RestoreButtons(savedButtons);
+    renderer.setLevel(geo, level.sim.sectors.length);
+
+    return {
+      level, geo,
+      lastFloor: level.sim.sectors.map((s) => s.floorHeight),
+      lastCeil: level.sim.sectors.map((s) => s.ceilingHeight),
+      lastFloorPic: level.sim.sectors.map((s) => s.floorPic),
+      lastCeilPic: level.sim.sectors.map((s) => s.ceilingPic),
+    };
   }
 
   /**
@@ -120,16 +142,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   function loadLevel(mapName: string, skill: number, carry?: PPlayer, opts: LevelOptions = {}): LevelState {
     const level = G_LoadLevel(wad, mapName, skill, carry, opts);
 
-    const geo = buildLevelGeometry(wad, level.map, wallTex, surfaceMeta);
-    // Switch textures use the WAD's SW1/SW2 pairs; they mutate these sidedefs.
-    P_InitSwitchList(new Set(wallTex.keys()), level.map.sideDefs);
-    renderer.setLevel(geo, level.sim.sectors.length);
-
-    return {
-      level, geo,
-      lastFloor: level.sim.sectors.map((s) => s.floorHeight),
-      lastCeil: level.sim.sectors.map((s) => s.ceilingHeight),
-    };
+    return installLevel(level);
   }
 
   let skill = 2;
@@ -347,11 +360,48 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     return `E${ep}M${map + 1}`;
   }
 
-  // Options state the in-game menu and top web UI drive.
+  // Options state the in-game menu and top web UI drive, plus persistent browser save slots.
+  const saveStorage = defaultSaveStorage();
+  let loadSerial = 0;
   let messagesEnabled = true;
   let statusBarVisible = true;
   let mouseFactor = 8; // mouse-look pixels->turn; the sensitivity slider scales it
   const input = new InputState();
+
+  function saveCurrentGame(slot: number, description: string): boolean {
+    if (mode !== 'play' || cur.level.player.state !== PST_LIVE || cur.level.player.health <= 0) {
+      return false;
+    }
+    const data = P_SerializeGame(cur.level, skill, description);
+    if (!saveToSlot(saveStorage, slot, data)) return false;
+    cur.level.player.message = 'GAME SAVED.';
+    return true;
+  }
+
+  function loadSavedGame(slot: number): boolean {
+    const data = loadFromSlot(saveStorage, slot, wad);
+    if (!data) return false;
+    try {
+      const restored = P_DeserializeGame(wad, data);
+      skill = restored.skill;
+      demo = null;
+      devFrozen = false;
+      deadAdvance = false;
+      interAdvance = false;
+      pause.setUserPaused(false, performance.now());
+      clearInput();
+      if (renderer.automap.active) renderer.automap.toggle();
+      swap(installLevel(restored.level, restored.buttons));
+      mode = 'play';
+      pause.clock.freeze(performance.now());
+      hudMsg = '';
+      hudMsgTimer = 0;
+      loadSerial++;
+      return true;
+    } catch {
+      return false;
+    }
+  }
   const menu = new Menu({
     newGame: (chosen) => {
       skill = chosen;
@@ -374,6 +424,14 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     setStatusBar: (visible) => { statusBarVisible = visible; },
     setMessages: (on) => { messagesEnabled = on; },
     setMouseSens: (v) => { mouseFactor = (8 * (v + 1)) / 6; }, // slider 5 -> the old fixed 8
+    canSave: () => mode === 'play' && cur.level.player.state === PST_LIVE && cur.level.player.health > 0,
+    getSaveSlots: () => listSaveSlots(saveStorage).map((m) => m?.description ?? null),
+    saveGame: (slot, description) => saveCurrentGame(slot, description),
+    loadGame: (slot) => loadSavedGame(slot),
+    onOpen: () => {
+      clearInput();
+      releasePointerLock();
+    },
   });
 
   let controlsUi: ControlsUIHandle | null = null;
@@ -428,14 +486,16 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
 
   addEventListener('keydown', (e) => {
     if (isTextInputTarget(e.target)) return;
+    // Allow OS/browser shortcuts (e.g. Cmd+R, Ctrl+R) through unmodified.
+    if (e.metaKey || (e.ctrlKey && e.code !== 'ControlLeft' && e.code !== 'ControlRight')) return;
     audio.unlock(); // browsers only allow audio to start from a user gesture
     // Holding a toggle key shouldn't rapidly flicker the menu, pause or console.
     if (e.repeat && (e.code === 'Escape' || e.code === 'Pause' || e.code === 'Backquote')) {
       e.preventDefault();
       return;
     }
-    // Backtick toggles the console; while open it captures all typing.
-    if (e.code === 'Backquote') {
+    // Backtick toggles the console — never while typing a save name or reading a menu prompt.
+    if (e.code === 'Backquote' && !menu.isTyping() && !menu.hasMessage()) {
       consoleOpen = !consoleOpen;
       consoleText = '';
       if (consoleOpen) { clearInput(); releasePointerLock(); }
@@ -461,8 +521,8 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     // Ignore held-key auto-repeat while a modal menu confirmation prompt is open
     // (e.g. holding Space to pick Nightmare! shouldn't immediately dismiss Y/N).
     if (menu.messageText !== null && e.repeat) { e.preventDefault(); return; }
-    // The menu eats keys while open (and Esc opens it). Gameplay never sees them.
-    if (menu.key(e.code)) {
+    // The menu eats keys while open (and Esc / F2 / F3 / F6 / F9 open it). Gameplay never sees them.
+    if (menu.key(e.code, e.key, renderer.patchOf)) {
       if (menu.active) pendingWeaponSlot = null;
       e.preventDefault();
       return;
@@ -560,6 +620,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   // normally, or strafing while Alt/Option is held) — the sim only sees input
   // 35 times a second regardless of mouse polling rate.
   addEventListener('mousemove', (e) => {
+    if (menu.active) return;
     if (document.pointerLockElement !== canvas) return;
     if (menu.active || consoleOpen) return;
     if (Math.abs(e.movementX) > MOUSE_SPIKE_PX) return; // cursor warp, not a hand
@@ -587,11 +648,16 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     let moved = false;
     for (let i = 0; i < sim.sectors.length; i++) {
       const s = sim.sectors[i];
-      if (s.floorHeight !== cur.lastFloor[i] || s.ceilingHeight !== cur.lastCeil[i]) {
+      if (s.floorHeight !== cur.lastFloor[i] || s.ceilingHeight !== cur.lastCeil[i] ||
+          s.floorPic !== cur.lastFloorPic[i] || s.ceilingPic !== cur.lastCeilPic[i]) {
         cur.lastFloor[i] = s.floorHeight;
         cur.lastCeil[i] = s.ceilingHeight;
+        cur.lastFloorPic[i] = s.floorPic;
+        cur.lastCeilPic[i] = s.ceilingPic;
         map.sectors[i].floorHeight = s.floorHeight >> FRACBITS;
         map.sectors[i].ceilingHeight = s.ceilingHeight >> FRACBITS;
+        map.sectors[i].floorPic = s.floorPic;
+        map.sectors[i].ceilingPic = s.ceilingPic;
         moved = true;
       }
     }
@@ -844,7 +910,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
 
     // A melt on every screen change: entering/leaving a level, the intermission,
     // the finale, or a new title/attract page — DOOM wipes on all of these.
-    const screenKey = `${mode}:${cur.level.map.name}:${pageName}`;
+    const screenKey = `${mode}:${cur.level.map.name}:${pageName}:${loadSerial}`;
     if (screenKey !== lastScreenKey) {
       if (lastScreenKey !== '' && !devFrozen) renderer.requestWipe(); // no melt on dev warps
       lastScreenKey = screenKey;
@@ -954,6 +1020,37 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
         const sec = cur.level.sectorAt(mo.x, mo.y);
         mo.z = mo.floorZ = sec.floorHeight;
         p.viewZ = (mo.z + p.viewHeight) | 0;
+      },
+      state() {
+        const p = cur.level.player;
+        const mo = p.mo;
+        return {
+          mode,
+          map: cur.level.map.name,
+          skill,
+          levelTime: P_LevelTime(),
+          x: mo?.x ?? 0,
+          y: mo?.y ?? 0,
+          z: mo?.z ?? 0,
+          angle: mo ? (mo.angle >>> 0) : 0,
+          health: p.health,
+          playerState: p.state,
+          armorPoints: p.armorPoints,
+          armorType: p.armorType,
+          ammo: [...p.ammo],
+          weaponOwned: [...p.weaponOwned],
+          readyWeapon: p.readyWeapon,
+          cards: [...p.cards],
+          killCount: p.killCount,
+          itemCount: p.itemCount,
+          secretCount: p.secretCount,
+          hudMsg: hudMsgTimer > 0 ? hudMsg : '',
+          menuActive: menu.active,
+          menuId: menu.currentMenuId(),
+          menuTyping: menu.isTyping(),
+          menuMessage: menu.currentMessage(),
+          menuSlots: [...menu.slotLabels()],
+        };
       },
     };
   }

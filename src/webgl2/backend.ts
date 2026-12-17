@@ -26,6 +26,7 @@ import { vertexStride, type LevelGeometry } from '../level.js';
 import type { Renderer } from '../renderer.js';
 import type { Quad } from '../hud2d.js';
 import { SID_HUD } from '../spriteid.js';
+import { VIRT_W, VIRT_H, clipHudQuad } from '../view.js';
 
 // ---- shaders --------------------------------------------------------------
 
@@ -82,23 +83,34 @@ void main(){
   ${gb ? 'o_nd = vec4(nrm, v_depth); o_meta = uvec4(uvec2(fract(v_uv) * 65535.0), uint(v_surface), 1u);' : ''}
 }`;
 
-const SKY_VS = `#version 300 es
-out vec2 v_ndc;
-void main(){ vec2 p=vec2(gl_VertexID==1?3.0:-1.0, gl_VertexID==2?3.0:-1.0); v_ndc=p; gl_Position=vec4(p,0.0,1.0); }`;
+const SKY_POLY_VS = `#version 300 es
+layout(location=0) in vec3 a_pos;
+uniform mat4 u_mvp;
+void main(){ gl_Position=u_mvp*vec4(a_pos,1.0); }`;
+
+const SKY_BG_VS = `#version 300 es
+void main(){ vec2 p=vec2(gl_VertexID==1?3.0:-1.0, gl_VertexID==2?3.0:-1.0); gl_Position=vec4(p,1.0,1.0); }`;
 
 const SKY_FS = (gb: boolean): string => `#version 300 es
 precision highp float; precision highp int; precision highp usampler2DArray;
-uniform vec3 u_right,u_up,u_forward; uniform float u_tanHalf,u_aspect; uniform int u_skyLayer;
+uniform vec3 u_right,u_forward; uniform float u_tanHalfX,u_tanHalfY; uniform vec4 u_vpRect;
+uniform int u_skyLayer,u_paletteRow;
 uniform highp usampler2DArray u_atlas; uniform sampler2D u_texInfo; uniform sampler2D u_palette;
-in vec2 v_ndc; ${gbDecl(gb)} const float PI=3.14159265359;
+${gbDecl(gb)} const float PI=3.14159265359;
 void main(){
-  vec3 dir=normalize(u_forward + u_right*(v_ndc.x*u_tanHalf*u_aspect) + u_up*(v_ndc.y*u_tanHalf));
+  vec2 uvVp=(gl_FragCoord.xy-u_vpRect.xy)/u_vpRect.zw;
+  vec2 ndc=uvVp*2.0-1.0;
   vec2 sz=texelFetch(u_texInfo,ivec2(u_skyLayer,0),0).xy;
-  float uu=fract(atan(-dir.z,dir.x)/(2.0*PI)*4.0);
-  float vv=clamp((100.0-dir.y*128.0)/128.0,0.0,1.0);
-  ivec2 skyTexel=clamp(ivec2(vec2(uu,vv)*sz),ivec2(0),ivec2(sz)-ivec2(1));
-  uvec2 idx=texelFetch(u_atlas,ivec3(skyTexel,u_skyLayer),0).rg;
-  fragColor=vec4(texelFetch(u_palette,ivec2(int(idx.r),0),0).rgb,1.0);
+  vec3 fwdXZ=vec3(u_forward.x,0.0,u_forward.z);
+  vec3 fwdH=fwdXZ/max(length(fwdXZ),1e-5);
+  vec3 horiz=fwdH+u_right*(ndc.x*u_tanHalfX);
+  float uu=fract(atan(-horiz.z,horiz.x)/(2.0*PI)*4.0);
+  float texY=100.0-(ndc.y*160.0*u_tanHalfY+128.0*u_forward.y);
+  float vv=clamp(texY/sz.y,0.0,1.0);
+  ivec2 maxTexel=ivec2(sz)-ivec2(1);
+  ivec2 texel=clamp(ivec2(int(floor(uu*sz.x)),int(floor(texY))),ivec2(0),maxTexel);
+  uvec2 idx=texelFetch(u_atlas,ivec3(texel,u_skyLayer),0).rg;
+  fragColor=vec4(texelFetch(u_palette,ivec2(int(idx.r),u_paletteRow),0).rgb,1.0);
   ${gb ? 'o_nd = vec4(0.0, 0.0, 0.0, 20000.0); o_meta = uvec4(uint(uu * 65535.0), uint(vv * 65535.0), 0u, 0u);' : ''}
 }`;
 
@@ -179,27 +191,50 @@ void main(){
 
 const HUD_VS = `#version 300 es
 precision highp float;
-layout(location=0) in vec4 a_rect; layout(location=1) in float a_layer; layout(location=2) in float a_palRow;
-out vec2 v_uv; flat out int v_layer; flat out int v_palRow; flat out int v_sid;
+layout(location=0) in vec4 a_rect; layout(location=1) in vec4 a_meta;
+uniform vec2 u_hudScale;
+out vec2 v_uv; out vec2 v_virtPos;
+flat out int v_layer; flat out int v_palRow; flat out int v_sid; flat out int v_cmapRow; flat out int v_fuzz;
 void main(){
   vec2 corners[6]=vec2[6](vec2(0,0),vec2(1,0),vec2(1,1),vec2(0,0),vec2(1,1),vec2(0,1));
   vec2 corner=corners[gl_VertexID];
   vec2 px=a_rect.xy+corner*a_rect.zw;
-  gl_Position=vec4(px.x/320.0*2.0-1.0, 1.0-px.y/200.0*2.0, 0.0, 1.0);
-  // Category (SID_*) is packed into the high 16 bits of a_layer.
-  int packed=int(a_layer);
-  v_uv=corner; v_layer=packed&0xffff; v_sid=packed>>16; v_palRow=int(a_palRow);
+  vec2 ndc=vec2((px.x/${VIRT_W}.0*2.0-1.0)*u_hudScale.x, (1.0-px.y/${VIRT_H}.0*2.0)*u_hudScale.y);
+  gl_Position=vec4(ndc, 0.0, 1.0);
+  int packedLayer=int(a_meta.x);
+  int packedPal=int(a_meta.y);
+  v_uv=vec2(corner.x, corner.y*a_meta.w);
+  v_virtPos=px;
+  v_layer=packedLayer&0xffff; v_sid=packedLayer>>16;
+  v_palRow=packedPal&0xff; v_fuzz=(packedPal>>8)&1;
+  v_cmapRow=int(a_meta.z);
 }`;
 
 const HUD_FS = (gb: boolean): string => `#version 300 es
-precision highp float; precision highp int; precision highp usampler2DArray;
+precision highp float; precision highp int; precision highp usampler2DArray; precision highp usampler2D;
 uniform highp usampler2DArray u_atlas; uniform sampler2D u_sizes; uniform sampler2D u_palette;
-in vec2 v_uv; flat in int v_layer; flat in int v_palRow; flat in int v_sid; ${gbDecl(gb)}
+uniform highp usampler2D u_colormap; uniform uint u_fuzzTick;
+in vec2 v_uv; in vec2 v_virtPos;
+flat in int v_layer; flat in int v_palRow; flat in int v_sid; flat in int v_cmapRow; flat in int v_fuzz; ${gbDecl(gb)}
 void main(){
   vec2 size=texelFetch(u_sizes,ivec2(v_layer,0),0).xy;
-  uvec2 idx=texelFetch(u_atlas,ivec3(ivec2(v_uv*size),v_layer),0).rg;
+  ivec2 texel=ivec2(clamp(v_uv*size,vec2(0.0),size-vec2(1.0)));
+  uvec2 idx=texelFetch(u_atlas,ivec3(texel,v_layer),0).rg;
   if(idx.g==0u) discard;
-  fragColor=vec4(texelFetch(u_palette,ivec2(int(idx.r),v_palRow),0).rgb,1.0);
+  int palIdx=int(idx.r);
+  float alpha=1.0;
+  if(v_fuzz!=0){
+    uvec2 cell=uvec2(max(floor(v_virtPos),vec2(0.0)));
+    uint h=(cell.x*374761393u)^(cell.y*668265263u)^(u_fuzzTick*2147483647u);
+    uint n=(h^(h>>13u))*1274126177u;
+    float grain=float((n>>24u)&255u)/255.0;
+    int darkRow=clamp(18+int(grain*14.0),18,31);
+    palIdx=int(texelFetch(u_colormap,ivec2(palIdx,darkRow),0).r);
+    alpha=0.28+grain*0.56;
+  } else if(v_cmapRow>=0){
+    palIdx=int(texelFetch(u_colormap,ivec2(palIdx,v_cmapRow),0).r);
+  }
+  fragColor=vec4(texelFetch(u_palette,ivec2(palIdx,v_palRow),0).rgb,alpha);
   ${gb ? 'o_nd=vec4(0.0,0.0,0.0,0.0); o_meta=uvec4(uvec2(clamp(v_uv,0.0,1.0)*65535.0), 0u, uint(v_sid));' : ''}
 }`;
 
@@ -227,6 +262,7 @@ export function createWebGL2Backend(
   // flickering monster frames), odd-width menu patches, and narrow font glyphs
   // like "1". WebGPU is immune because writeTexture takes an explicit bytesPerRow.
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  const drawBuffersIndexed = gb ? gl.getExtension('OES_draw_buffers_indexed') : null;
 
   const playpal = wad.lump('PLAYPAL'), colormap = wad.lump('COLORMAP');
   const palRows = Math.floor(playpal.length / (256 * 3));
@@ -236,7 +272,8 @@ export function createWebGL2Backend(
   const cmapTex = dataTexture2D(gl, gl.R8UI, gl.RED_INTEGER, gl.UNSIGNED_BYTE, 256, cmapRows, colormap.subarray(0, 256 * cmapRows));
 
   const worldProg = createProgram(gl, WORLD_VS(gb), WORLD_FS(gb));
-  const skyProg = createProgram(gl, SKY_VS, SKY_FS(gb));
+  const skyPolyProg = createProgram(gl, SKY_POLY_VS, SKY_FS(gb));
+  const skyBgProg = createProgram(gl, SKY_BG_VS, SKY_FS(gb));
   const spriteProg = createProgram(gl, SPRITE_VS(gb), SPRITE_FS(gb));
   const spriteFuzzProg = createProgram(gl, SPRITE_VS(gb), SPRITE_FUZZ_FS(gb));
   const hudProg = createProgram(gl, HUD_VS, HUD_FS(gb));
@@ -297,8 +334,12 @@ export function createWebGL2Backend(
   let atlas: WebGLTexture | null = null, texInfo: WebGLTexture | null = null;
   let sectorLightTex: WebGLTexture | null = null, texTransTex: WebGLTexture | null = null;
   let worldVao: WebGLVertexArrayObject | null = null, worldVbo: WebGLBuffer | null = null;
-  let vertexCount = 0, layerCount = 0, sectorCount = 0, spriteLayerOffset = 0;
+  let skyVao: WebGLVertexArrayObject | null = null, skyVbo: WebGLBuffer | null = null;
+  let vertexCount = 0, skyVertexCount = 0, layerCount = 0, sectorCount = 0, spriteLayerOffset = 0;
   let width = 0, height = 0;
+  let vpX = 0, vpY = 0, vpW = 1, vpH = 1;
+  let baseVpX = 0, baseVpY = 0, baseVpW = 1, baseVpH = 1;
+  let hudScaleX = 1, hudScaleY = 1, fuzzTick = 0;
 
   // Post-process G-buffer: colour + normal/depth, both sampled by the filter.
   let gFbo: WebGLFramebuffer | null = null;
@@ -383,6 +424,7 @@ export function createWebGL2Backend(
   resize();
 
   return {
+    clipZeroToOne: false,
     patchOf,
     get width() { return width; },
     get height() { return height; },
@@ -393,6 +435,7 @@ export function createWebGL2Backend(
     setLevel(geo, sectors) {
       sectorCount = sectors; layerCount = geo.textures.length; spriteLayerOffset = geo.textures.length;
       vertexCount = geo.count;
+      skyVertexCount = geo.skyCount;
       makeAtlas([...geo.textures, ...sprTex]);
       if (!worldVao) { worldVao = gl.createVertexArray(); worldVbo = gl.createBuffer(); }
       gl.bindVertexArray(worldVao); gl.bindBuffer(gl.ARRAY_BUFFER, worldVbo);
@@ -404,6 +447,10 @@ export function createWebGL2Backend(
       gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 1, gl.FLOAT, false, stride, 24);
       gl.enableVertexAttribArray(4); gl.vertexAttribPointer(4, 1, gl.FLOAT, false, stride, 28);
       if (gb) { gl.enableVertexAttribArray(5); gl.vertexAttribPointer(5, 1, gl.FLOAT, false, stride, 32); }
+      if (!skyVao) { skyVao = gl.createVertexArray(); skyVbo = gl.createBuffer(); }
+      gl.bindVertexArray(skyVao); gl.bindBuffer(gl.ARRAY_BUFFER, skyVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, geo.skyVertices, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 12, 0);
       gl.bindVertexArray(null);
       const trans = new Uint32Array(layerCount); for (let i = 0; i < layerCount; i++) trans[i] = i;
       if (texTransTex) gl.deleteTexture(texTransTex);
@@ -413,8 +460,12 @@ export function createWebGL2Backend(
     },
     updateGeometry(geo) {
       vertexCount = geo.count;
+      skyVertexCount = geo.skyCount;
       gl.bindVertexArray(worldVao); gl.bindBuffer(gl.ARRAY_BUFFER, worldVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, geo.vertices, gl.STATIC_DRAW); gl.bindVertexArray(null);
+      gl.bufferData(gl.ARRAY_BUFFER, geo.vertices, gl.STATIC_DRAW);
+      gl.bindVertexArray(skyVao); gl.bindBuffer(gl.ARRAY_BUFFER, skyVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, geo.skyVertices, gl.STATIC_DRAW);
+      gl.bindVertexArray(null);
     },
     setGamma(level) {
       const gRgba = buildPaletteRGBA(playpal, level, palRows);
@@ -423,10 +474,15 @@ export function createWebGL2Backend(
     },
     setViewRect(vx, vy, vw, vh) {
       if (width <= 0 || height <= 0) return;
-      const x0 = Math.max(0, Math.min(width - 1, Math.round((vx / 320) * width)));
-      const y0 = Math.max(0, Math.min(height - 1, Math.round((vy / 200) * height)));
-      const x1 = Math.max(x0 + 1, Math.min(width, Math.round(((vx + vw) / 320) * width)));
-      const y1 = Math.max(y0 + 1, Math.min(height, Math.round(((vy + vh) / 200) * height)));
+      const boxW = width * hudScaleX;
+      const boxH = height * hudScaleY;
+      const boxX = (width - boxW) * 0.5;
+      const boxY = (height - boxH) * 0.5;
+      const x0 = Math.max(0, Math.min(width - 1, Math.round(boxX + (vx / 320) * boxW)));
+      const y0 = Math.max(0, Math.min(height - 1, Math.round(boxY + (vy / 200) * boxH)));
+      const x1 = Math.max(x0 + 1, Math.min(width, Math.round(boxX + ((vx + vw) / 320) * boxW)));
+      const y1 = Math.max(y0 + 1, Math.min(height, Math.round(boxY + ((vy + vh) / 200) * boxH)));
+      vpX = x0; vpY = y0; vpW = x1 - x0; vpH = y1 - y0;
       const glY = height - y1;
       gl.enable(gl.SCISSOR_TEST);
       gl.viewport(x0, glY, x1 - x0, y1 - y0);
@@ -434,6 +490,7 @@ export function createWebGL2Backend(
     },
     resetViewRect() {
       gl.disable(gl.SCISSOR_TEST);
+      vpX = baseVpX; vpY = baseVpY; vpW = baseVpW; vpH = baseVpH;
       gl.viewport(0, 0, width, height);
     },
     isMelting: () => wipe.melting(),
@@ -453,9 +510,9 @@ export function createWebGL2Backend(
       gl.disable(gl.BLEND);
       gl.depthMask(true);
       if (postprocess) {
-        // Colour: magenta/black; normal/depth: zero normal, far depth; uv: zero.
+        // Colour: magenta/black; normal/depth: zero (non-world/UI outside 3D viewport); uv: zero.
         gl.clearBufferfv(gl.COLOR, 0, [clearMagenta ? 1 : 0, 0, clearMagenta ? 1 : 0, 1]);
-        gl.clearBufferfv(gl.COLOR, 1, [0, 0, 0, 20000]);
+        gl.clearBufferfv(gl.COLOR, 1, [0, 0, 0, 0]);
         gl.clearBufferuiv(gl.COLOR, 2, [0, 0, 0, 0]); // integer meta target
         gl.clearBufferfv(gl.DEPTH, 0, [1]);
       } else {
@@ -463,21 +520,49 @@ export function createWebGL2Backend(
         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       }
     },
+    setViewport(x, y, w, h, sx, sy, tick) {
+      vpX = x; vpY = y; vpW = w; vpH = h;
+      baseVpX = x; baseVpY = y; baseVpW = w; baseVpH = h;
+      hudScaleX = sx; hudScaleY = sy; fuzzTick = tick >>> 0;
+    },
     hudBeginFrame: () => {},
-    drawSky(right, up, forward, tanHalfY, aspect, skyLayer) {
-      gl.disable(gl.DEPTH_TEST);
-      gl.useProgram(skyProg);
-      gl.uniform3fv(U(skyProg, 'u_right'), right); gl.uniform3fv(U(skyProg, 'u_up'), up); gl.uniform3fv(U(skyProg, 'u_forward'), forward);
-      gl.uniform1f(U(skyProg, 'u_tanHalf'), tanHalfY); gl.uniform1f(U(skyProg, 'u_aspect'), aspect); gl.uniform1i(U(skyProg, 'u_skyLayer'), skyLayer);
-      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas); gl.uniform1i(U(skyProg, 'u_atlas'), 0);
-      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texInfo); gl.uniform1i(U(skyProg, 'u_texInfo'), 1);
-      gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, palTex); gl.uniform1i(U(skyProg, 'u_palette'), 5);
+    drawSky(mvp, right, _up, forward, tanHalfX, tanHalfY, skyLayer, paletteRow) {
+      const glVpY = height - vpY - vpH;
+      gl.viewport(vpX, glVpY, vpW, vpH);
+      gl.disable(gl.BLEND);
+      gl.enable(gl.DEPTH_TEST);
+      const setSkyUniforms = (prog: WebGLProgram): void => {
+        gl.uniform3fv(U(prog, 'u_right'), right);
+        gl.uniform3fv(U(prog, 'u_forward'), forward);
+        gl.uniform1f(U(prog, 'u_tanHalfX'), tanHalfX);
+        gl.uniform1f(U(prog, 'u_tanHalfY'), tanHalfY);
+        gl.uniform4f(U(prog, 'u_vpRect'), vpX, glVpY, vpW, vpH);
+        gl.uniform1i(U(prog, 'u_skyLayer'), skyLayer);
+        gl.uniform1i(U(prog, 'u_paletteRow'), paletteRow);
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas); gl.uniform1i(U(prog, 'u_atlas'), 0);
+        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texInfo); gl.uniform1i(U(prog, 'u_texInfo'), 1);
+        gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, palTex); gl.uniform1i(U(prog, 'u_palette'), 5);
+      };
+      if (skyVertexCount > 0) {
+        gl.depthFunc(gl.LESS); gl.depthMask(true);
+        gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CCW);
+        gl.useProgram(skyPolyProg);
+        gl.uniformMatrix4fv(U(skyPolyProg, 'u_mvp'), false, mvp);
+        setSkyUniforms(skyPolyProg);
+        gl.bindVertexArray(skyVao); gl.drawArrays(gl.TRIANGLES, 0, skyVertexCount);
+        gl.disable(gl.CULL_FACE);
+      }
+      gl.depthFunc(gl.LEQUAL); gl.depthMask(false);
+      gl.useProgram(skyBgProg);
+      setSkyUniforms(skyBgProg);
       gl.bindVertexArray(emptyVao); gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.depthMask(true); gl.depthFunc(gl.LESS);
     },
     drawWorld(mvp, paletteRow, fixedMap, extralight, sectorLight, texTrans) {
+      gl.viewport(vpX, height - vpY - vpH, vpW, vpH);
       gl.bindTexture(gl.TEXTURE_2D, sectorLightTex); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, sectorCount, 1, gl.RED, gl.FLOAT, sectorLight);
       gl.bindTexture(gl.TEXTURE_2D, texTransTex); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, layerCount, 1, gl.RED_INTEGER, gl.UNSIGNED_INT, texTrans);
-      gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(true); gl.disable(gl.BLEND);
+      gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(true); gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE);
       gl.useProgram(worldProg);
       gl.uniformMatrix4fv(U(worldProg, 'u_mvp'), false, mvp);
       gl.uniform1i(U(worldProg, 'u_fixedMap'), fixedMap); gl.uniform1i(U(worldProg, 'u_paletteRow'), paletteRow); gl.uniform1f(U(worldProg, 'u_extralight'), extralight);
@@ -490,6 +575,7 @@ export function createWebGL2Backend(
     drawSprites(inst, opaqueCount, fuzzCount, cameraRight, fuzzTick) {
       const total = opaqueCount + fuzzCount;
       if (total <= 0) return;
+      gl.viewport(vpX, height - vpY - vpH, vpW, vpH);
       gl.bindVertexArray(spriteVao); gl.bindBuffer(gl.ARRAY_BUFFER, spriteVbo);
       gl.bufferData(gl.ARRAY_BUFFER, inst.subarray(0, total * 6), gl.DYNAMIC_DRAW);
       for (let i = 0; i < 4; i++) { gl.enableVertexAttribArray(i); gl.vertexAttribDivisor(i, 1); }
@@ -499,7 +585,7 @@ export function createWebGL2Backend(
         gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 24, 12);
         gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 24, 16);
         gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 24, 20);
-        gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(true); gl.disable(gl.BLEND);
+        gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(true); gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE);
         gl.useProgram(spriteProg);
         gl.uniformMatrix4fv(U(spriteProg, 'u_mvp'), false, lastMvp);
         gl.uniform3fv(U(spriteProg, 'u_camRight'), cameraRight);
@@ -540,32 +626,54 @@ export function createWebGL2Backend(
       for (let i = 0; i < 4; i++) gl.vertexAttribDivisor(i, 0);
       gl.bindVertexArray(null);
     },
-    drawAutomap() { automapCtl.draw(); },
+    drawAutomap() {
+      gl.viewport(vpX, height - vpY - vpH, vpW, vpH);
+      automapCtl.draw();
+    },
     drawHud(quads, paletteRow) {
       let n = 0;
-      const data = new Float32Array(quads.length * 6);
+      const data = new Float32Array(quads.length * 8);
       for (const q of quads) {
         const layer = hudLayerOf.get(q.name); const img = patchOf.get(q.name);
         if (layer === undefined || !img) continue;
-        const o = n * 6;
-        data[o] = q.x - img.leftOffset; data[o + 1] = q.y - img.topOffset; data[o + 2] = img.width; data[o + 3] = img.height;
-        // Category in the high 16 bits; layer index in the low 16.
-        data[o + 4] = layer | ((q.sid ?? SID_HUD) << 16); data[o + 5] = paletteRow; n++;
+        const clipped = clipHudQuad(q.x - img.leftOffset, q.y - img.topOffset, img.width, img.height, q.clipBottom);
+        if (!clipped) continue;
+        const o = n * 8;
+        data[o] = clipped.x; data[o + 1] = clipped.y; data[o + 2] = clipped.w; data[o + 3] = clipped.h;
+        data[o + 4] = layer | ((q.sid ?? SID_HUD) << 16);
+        data[o + 5] = (paletteRow & 0xff) | (q.fuzz ? 256 : 0);
+        data[o + 6] = q.cmapRow ?? -1;
+        data[o + 7] = clipped.vMax;
+        n++;
       }
       if (n === 0) return;
+      gl.viewport(0, 0, width, height);
       gl.bindVertexArray(hudVao); gl.bindBuffer(gl.ARRAY_BUFFER, hudVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, data.subarray(0, n * 6), gl.DYNAMIC_DRAW);
-      gl.enableVertexAttribArray(0); gl.vertexAttribDivisor(0, 1); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 24, 0);
-      gl.enableVertexAttribArray(1); gl.vertexAttribDivisor(1, 1); gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 24, 16);
-      gl.enableVertexAttribArray(2); gl.vertexAttribDivisor(2, 1); gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 24, 20);
-      gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+      gl.bufferData(gl.ARRAY_BUFFER, data.subarray(0, n * 8), gl.DYNAMIC_DRAW);
+      gl.enableVertexAttribArray(0); gl.vertexAttribDivisor(0, 1); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 32, 0);
+      gl.enableVertexAttribArray(1); gl.vertexAttribDivisor(1, 1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 16);
+      gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
+      if (drawBuffersIndexed) {
+        drawBuffersIndexed.enableiOES(gl.BLEND, 0);
+        drawBuffersIndexed.disableiOES(gl.BLEND, 1);
+        drawBuffersIndexed.disableiOES(gl.BLEND, 2);
+        gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      } else if (gb) {
+        gl.disable(gl.BLEND);
+      } else {
+        gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      }
       gl.useProgram(hudProg);
+      gl.uniform2f(U(hudProg, 'u_hudScale'), hudScaleX, hudScaleY);
+      gl.uniform1ui(U(hudProg, 'u_fuzzTick'), fuzzTick);
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, hudAtlasTex); gl.uniform1i(U(hudProg, 'u_atlas'), 0);
       gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, hudSizesTex); gl.uniform1i(U(hudProg, 'u_sizes'), 1);
+      gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, cmapTex); gl.uniform1i(U(hudProg, 'u_colormap'), 4);
       gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, palTex); gl.uniform1i(U(hudProg, 'u_palette'), 5);
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, n);
-      for (let i = 0; i < 3; i++) gl.vertexAttribDivisor(i, 0);
+      for (let i = 0; i < 2; i++) gl.vertexAttribDivisor(i, 0);
       gl.bindVertexArray(null);
+      gl.disable(gl.BLEND);
     },
     present: (dtMs) => {
       // Resolve the G-buffer through the filter into the melt's scene target, then

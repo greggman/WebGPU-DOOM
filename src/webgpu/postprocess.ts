@@ -21,8 +21,8 @@ struct Uniforms {
   iMouse: vec4f, iFrame: f32,
   iCamPos: vec3f, iTanHalfFovX: f32,
   iCamRight: vec3f, iTanHalfFovY: f32,
-  iCamUp: vec3f, _p0: f32,
-  iCamFwd: vec3f, _p1: f32,
+  iCamUp: vec3f, iViewOffsetY: f32,
+  iCamFwd: vec3f, iViewScaleY: f32,
 };
 @group(0) @binding(0) var iSampler : sampler;
 @group(0) @binding(1) var iChannel0 : texture_2d<f32>;
@@ -96,7 +96,8 @@ fn iDepth01(uv: vec2f) -> f32 { return clamp(iDepth0(uv) / 20000.0, 0.0, 1.0); }
 // UI (depth ~0); guard with iDepth0.
 fn iWorldPos(uv: vec2f) -> vec3f {
   let d = iDepth0(uv);
-  let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+  let vpY = (uv.y - U.iViewOffsetY) / max(U.iViewScaleY, 1e-5);
+  let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - vpY * 2.0);
   return U.iCamPos + d * (U.iCamFwd + U.iCamRight * (ndc.x * U.iTanHalfFovX) + U.iCamUp * (ndc.y * U.iTanHalfFovY));
 }
 fn fmod(x: f32, y: f32) -> f32 { return x - y * floor(x / y); }
@@ -249,8 +250,8 @@ export function createPostProcess(device: GPUDevice, format: GPUTextureFormat): 
   effects.set(curName, curEffect);
   let time = 0, frame = 0;
   const mouse = new Float32Array([0, 0, 0, 0]);
-  // camPos(3), right(3), up(3), fwd(3), tanX, tanY
-  const cam = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, -1, 1, 1]);
+  // camPos(3), right(3), up(3), fwd(3), tanX, tanY, viewOffsetY, viewScaleY
+  const cam = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, -1, 1, 1, 0, 1]);
 
   function rebuildBind(): void {
     if (!colorView || !ndView || !uvView) return;
@@ -286,12 +287,13 @@ export function createPostProcess(device: GPUDevice, format: GPUTextureFormat): 
       rebuildBind();
     },
     setMouse(x, y, down): void { mouse[0] = x; mouse[1] = y; mouse[2] = down ? 1 : 0; },
-    setCamera(pos, right, up, fwd, tanX, tanY): void {
+    setCamera(pos, right, up, fwd, tanX, tanY, viewOffsetY = 0, viewScaleY = 1): void {
       cam[0] = pos[0]; cam[1] = pos[1]; cam[2] = pos[2];
       cam[3] = right[0]; cam[4] = right[1]; cam[5] = right[2];
       cam[6] = up[0]; cam[7] = up[1]; cam[8] = up[2];
       cam[9] = fwd[0]; cam[10] = fwd[1]; cam[11] = fwd[2];
       cam[12] = tanX; cam[13] = tanY;
+      cam[14] = viewOffsetY; cam[15] = viewScaleY;
     },
     sourceOf: (name) => (EFFECTS.find((e) => e.name === name)?.wgsl ?? EFFECTS[0].wgsl).trim(),
     async setCustomSource(source: string): Promise<ShaderError[]> {
@@ -331,8 +333,8 @@ export function createPostProcess(device: GPUDevice, format: GPUTextureFormat): 
       uF32[8] = frame;                                   // iFrame
       uF32[12] = cam[0]; uF32[13] = cam[1]; uF32[14] = cam[2]; uF32[15] = cam[12]; // iCamPos, iTanHalfFovX
       uF32[16] = cam[3]; uF32[17] = cam[4]; uF32[18] = cam[5]; uF32[19] = cam[13]; // iCamRight, iTanHalfFovY
-      uF32[20] = cam[6]; uF32[21] = cam[7]; uF32[22] = cam[8];                     // iCamUp
-      uF32[24] = cam[9]; uF32[25] = cam[10]; uF32[26] = cam[11];                   // iCamFwd
+      uF32[20] = cam[6]; uF32[21] = cam[7]; uF32[22] = cam[8]; uF32[23] = cam[14];  // iCamUp, iViewOffsetY
+      uF32[24] = cam[9]; uF32[25] = cam[10]; uF32[26] = cam[11]; uF32[27] = cam[15]; // iCamFwd, iViewScaleY
       device.queue.writeBuffer(uniforms, 0, uScratch);
 
       const rp = enc.beginRenderPass({

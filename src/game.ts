@@ -9,8 +9,9 @@ import { Wad } from './wad.js';
 import { loadTextures } from './textures.js';
 import { buildLevelGeometry, mapYToWorldZ, syncMapSectors } from './level.js';
 import { initSpriteDefs, buildSpriteList, isRenderableMobj } from './sprites.js';
-import { perspective, lookAt, multiply } from './mat4.js';
+import { perspectiveTan, perspectiveTanGL, lookAt, multiply } from './mat4.js';
 import { type Quad } from './hud2d.js';
+import { computePaletteRow, computeViewportLayout, computePspriteRenderParams } from './view.js';
 import { createIntermission, parTimeForMap, nextMapName, intermissionPercent } from './wi_stuff.js';
 import { createFinale } from './f_finale.js';
 import { loadOptions, saveOptions } from './options.js';
@@ -68,25 +69,6 @@ stats.showPanel( 1 ); // 0: fps, 1: ms, 2: mb, 3+: custom
 document.body.appendChild( stats.dom );
 
 const MAP = 'E1M1';
-
-/** Vanilla's field of view is 90 degrees horizontal. */
-const FOV_X = Math.PI / 2;
-
-/**
- * PLAYPAL row for the screen tint. v_video.c: pain flashes red (rows 1-8),
- * pickups gold (9-12), radsuit green (13). The counters decay each tic, so the
- * flash fades — the same mechanism vanilla used, for free, because it's a
- * palette swap.
- */
-function paletteRow(p: { damageCount: number; bonusCount: number; powers: number[] }): number {
-  if (p.damageCount) {
-    const n = Math.min(8, ((p.damageCount + 7) >> 3)); // 1..8, redder when hurt more
-    return n;
-  }
-  if (p.bonusCount) return Math.min(12, 9 + ((p.bonusCount + 7) >> 3) - 1);
-  if (p.powers[3 /* ironfeet */] > 0) return 13; // radsuit green
-  return 0;
-}
 
 const cross = (a: number[], b: number[]): number[] =>
   [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
@@ -986,20 +968,22 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       if (!menu.active && !consoleOpen) freeCam.update(wipeDt / 1000);
       const v = freeCam.view();
       eye = v.eye; target = v.target;
-      fwd = [target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]];
+      fwd = norm([target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]]);
     }
 
-    const aspect = renderer.width / renderer.height;
-    const tanHalfY = Math.tan(FOV_X / 2) / aspect;
-    const proj = perspective(2 * Math.atan(tanHalfY), aspect, 8, 20000);
+    const layout = computeViewportLayout(renderer.width, renderer.height, statusBarVisible);
+    const proj = renderer.clipZeroToOne
+      ? perspectiveTan(layout.tanHalfX, layout.tanHalfY, 8, 20000)
+      : perspectiveTanGL(layout.tanHalfX, layout.tanHalfY, 8, 20000);
     const mvp = multiply(proj, lookAt(eye, target, [0, 1, 0]));
     // Full-screen colour effects (p_user.c / r_main.c): the invulnerability
     // inverse map and the light-amp full-bright map, each flickering as it runs
-    // out; the damage/pickup/radsuit palette tint; and the weapon muzzle flash.
+    // out; the damage/berserk/pickup/radsuit palette tint; and the weapon muzzle flash.
     const inv = player.powers[0 /* invuln */], inf = player.powers[5 /* infrared */];
     let fixedMap = -1;
     if (inv) fixedMap = (inv > 4 * 32 || (inv & 8)) ? 32 : -1;
     else if (inf) fixedMap = (inf > 4 * 32 || (inf & 8)) ? 1 : -1;
+    const pal = (mode === 'play' || mode === 'attract') ? computePaletteRow(player) : 0;
 
     // Mirror live sector light and the animation redirect into game-owned scratch;
     // the renderer uploads them. The sim mutates sector.lightLevel in place.
@@ -1014,9 +998,11 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
 
     const right = norm(cross(fwd, [0, 1, 0]));
     const up = cross(right, fwd);
-    // Feed the camera to the post-process pass so effects can reconstruct world
-    // position from depth (iWorldPos). tanHalfY already folds in the aspect.
-    renderer.postProcess?.setCamera(eye, right, up, fwd, Math.tan(FOV_X / 2), tanHalfY);
+    // Feed the camera + viewport Y slice to the post-process pass so effects
+    // reconstruct exact world positions from depth (iWorldPos).
+    renderer.postProcess?.setCamera(
+      eye, right, up, fwd, layout.tanHalfX, layout.tanHalfY, layout.viewOffsetY, layout.viewScaleY,
+    );
     const { opaqueCount, fuzzCount } = buildSprites(mo.x, mo.y);
 
     // Automap: build its lines from the live level. The mobj walk is lazy — only
@@ -1030,7 +1016,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
             m = m.snext;
           }
         }
-      })(), aspect, player.powers[4 /* pw_allmap */] > 0, statusBarVisible,
+      })(), layout.vpAspect, player.powers[4 /* pw_allmap */] > 0, statusBarVisible,
         sim.source.blockMap.originX, sim.source.blockMap.originY);
     }
 
@@ -1045,6 +1031,10 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     }
 
     renderer.beginFrame(devMagenta);
+    renderer.setViewport(
+      layout.vpX, layout.vpY, layout.vpW, layout.vpH,
+      layout.hudScaleX, layout.hudScaleY, P_LevelTime(),
+    );
     renderer.hudBeginFrame();
 
     // The world renders while playing AND during the attract demo. Intermission
@@ -1055,36 +1045,56 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
         renderer.drawAutomap(); // the overhead map replaces the 3D view
       } else {
         if (viewRect.bordered) {
-          renderer.drawHud(buildViewBorder(viewRect, renderer.patchOf, isDoom2), paletteRow(player));
+          renderer.drawHud(buildViewBorder(viewRect, renderer.patchOf, isDoom2), pal);
           renderer.setViewRect(viewRect.x, viewRect.y, viewRect.w, viewRect.h);
         }
         const drawAspect = viewRect.bordered
-          ? (renderer.width * (viewRect.w / 320)) / Math.max(1, renderer.height * (viewRect.h / 200))
-          : aspect;
-        const drawTanHalfY = Math.tan(FOV_X / 2) / drawAspect;
+          ? (renderer.width * layout.hudScaleX * (viewRect.w / 320)) /
+            Math.max(1, renderer.height * layout.hudScaleY * (viewRect.h / 200))
+          : layout.vpAspect;
+        const drawTanHalfX = layout.tanHalfX;
+        const drawTanHalfY = viewRect.bordered ? drawTanHalfX / (drawAspect * 1.2) : layout.tanHalfY;
         const drawMvp = viewRect.bordered
-          ? multiply(perspective(2 * Math.atan(drawTanHalfY), drawAspect, 8, 20000), lookAt(eye, target, [0, 1, 0]))
+          ? multiply(
+              renderer.clipZeroToOne
+                ? perspectiveTan(drawTanHalfX, drawTanHalfY, 8, 20000)
+                : perspectiveTanGL(drawTanHalfX, drawTanHalfY, 8, 20000),
+              lookAt(eye, target, [0, 1, 0]),
+            )
           : mvp;
 
-        if (!devMagenta) renderer.drawSky(right, up, fwd, drawTanHalfY, drawAspect, cur.geo.skyLayer);
-        renderer.drawWorld(drawMvp, paletteRow(player), fixedMap, player.extraLight, sectorLight, texTrans);
+        renderer.drawWorld(drawMvp, pal, fixedMap, player.extraLight, sectorLight, texTrans);
+        if (!devMagenta) {
+          renderer.drawSky(drawMvp, right, up, fwd, drawTanHalfX, drawTanHalfY, cur.geo.skyLayer, pal);
+        }
         if (opaqueCount + fuzzCount > 0) renderer.drawSprites(instances, opaqueCount, fuzzCount, right, P_LevelTime());
 
         // The player's weapon: both overlays (gun, then flash) at their psprite
-        // position. sx/sy are fixed_t; the patch offsets are applied inside the
-        // HUD, so we pass raw sx/sy — see R_DrawPSprite.
+        // position with vanilla's -16 status-bar offset, STBAR clipping,
+        // sector/fixedMap COLORMAP shading, and Partial Invisibility fuzz.
         const overlay: Quad[] = [];
         for (const which of [ps_weapon, ps_flash]) {
           const psp = player.psprites[which];
           const lump = pspriteLump(psp.state);
-          if (lump) overlay.push({ name: lump, x: psp.sx / FRACUNIT, y: psp.sy / FRACUNIT, sid: SID_WEAPON });
+          if (lump) {
+            const pr = computePspriteRenderParams(player, psp, statusBarVisible, fixedMap);
+            overlay.push({
+              name: lump,
+              x: pr.x,
+              y: pr.y,
+              sid: SID_WEAPON,
+              cmapRow: pr.cmapRow,
+              fuzz: pr.fuzz,
+              clipBottom: pr.clipBottom,
+            });
+          }
         }
-        renderer.drawHud(overlay, paletteRow(player));
+        renderer.drawHud(overlay, pal);
         if (viewRect.bordered) renderer.resetViewRect();
       }
 
-      // Status bar over the world (and under the automap), with the damage tint.
-      if (statusBarVisible) renderer.drawHud(statusBar.build(player), paletteRow(player));
+      // Status bar over the world (and under the automap), with the palette tint.
+      if (statusBarVisible) renderer.drawHud(statusBar.build(player), pal);
 
       // Automap HUD overlays: numbered marks (AMMNUM0..9) + level title above STBAR.
       if (renderer.automap.active) {
@@ -1096,7 +1106,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       if (devPlayerPos && player.mo) {
         const m = player.mo;
         const a = Math.round((m.angle >>> 0) / 4294967296 * 360) % 360;
-        renderer.drawHud(drawText(renderer.patchOf, `X ${m.x >> 16} Y ${m.y >> 16} A ${a}`, 4, 4), 0);
+        renderer.drawHud(drawText(renderer.patchOf, `X ${m.x >> 16} Y ${m.y >> 16} A ${a}`, 4, 4), pal);
       }
 
       // Keyboard Pause banner (d_main.c: M_PAUSE centered at top of view window).
@@ -1118,10 +1128,10 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     if (mode === 'finale') renderer.drawHud(finale.draw(renderer.patchOf), 0);
 
     // Pickup / system notification along the top edge (F5/F8/F11 work on title & menu too).
-    if (hudMsgTimer > 0) renderer.drawHud(drawText(renderer.patchOf, hudMsg, 0, 0), 0);
+    if (hudMsgTimer > 0) renderer.drawHud(drawText(renderer.patchOf, hudMsg, 0, 0), pal);
 
-    // Menu over everything (skull blinked at 35Hz above).
-    renderer.drawHud(menu.build(renderer.patchOf), 0);
+    // Menu over everything (inherits active gameplay palette tint, matching vanilla; skull blinked at 35Hz above).
+    renderer.drawHud(menu.build(renderer.patchOf), pal);
 
     // Console on top of the menu.
     if (consoleOpen) {

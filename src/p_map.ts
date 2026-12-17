@@ -21,7 +21,7 @@ import { finesine, finecosine, FINEMASK, ANGLETOFINESHIFT } from './tables.js';
 import { P_BlockThingsIterator, P_SetThingPosition, P_UnsetThingPosition } from './p_blockmap.js';
 import { R_PointToAngle2, ANG180 } from './r_point.js';
 import { MAXRADIUS, SlopeType, type PLine, type PMobj, type PSector } from './p_local.js';
-import { P_SetMobjState, P_RemoveMobj, P_SpawnPuff, P_SpawnBlood } from './p_mobj.js';
+import { P_SetMobjState, P_RemoveMobj, P_SpawnMobj, P_SpawnPuff, P_SpawnBlood } from './p_mobj.js';
 import { P_CheckSight } from './p_sight.js';
 import { trace } from './p_maputl.js';
 import { MF, MT, S, mobjInfo } from './info.js';
@@ -67,6 +67,8 @@ export interface MapEnv {
   useSpecialLine?: (thing: PMobj, line: PLine, side: number) => void;
   /** p_inter.c P_TouchSpecialThing — fired when a MF_PICKUP mobj overlaps an item. */
   touchSpecialThing?: (special: PMobj, toucher: PMobj) => void;
+  /** Current level tic, for crusher 4-tic damage cadence. */
+  levelTime?: () => number;
 }
 let mapEnv: MapEnv;
 
@@ -408,19 +410,21 @@ export function P_AimLineAttack(t1: PMobj, angle: number, distance: number): num
 export interface ShootEnv {
   /** p_inter.c P_DamageMobj. */
   damageMobj?: (target: PMobj, inflictor: PMobj | null, source: PMobj | null, damage: number) => void;
+  /** p_switch.c P_ShootSpecialLine — shootable switches (24, 46, 47). */
+  shootSpecialLine?: (thing: PMobj, line: PLine) => void;
 }
 let shootEnv: ShootEnv = {};
 export function P_SetShootEnv(e: ShootEnv): void {
   shootEnv = e;
 }
 
-/** PTR_ShootTraverse. Puffs and blood need p_mobj spawns; damage is wired. */
+/** PTR_ShootTraverse. */
 function PTR_ShootTraverse(inter: Intercept): boolean {
   if (inter.isALine) {
     const li = inter.line!;
 
     if (li.special) {
-      // P_ShootSpecialLine — shootable switches.
+      shootEnv.shootSpecialLine?.(shootThing, li);
     }
 
     // Decide whether the shot passes THROUGH this line (a two-sided gap it fits)
@@ -694,8 +698,15 @@ function PIT_ChangeSector(thing: PMobj): boolean {
 
   noFit = true;
 
-  // Damage every 4th tic while crushing. P_DamageMobj and the blood spray
-  // (which draws P_Random twice) land here once p_inter exists.
+  // Damage every 4th tic while crushing and spray blood in a random XY direction
+  // (p_map.c PIT_ChangeSector).
+  if (crushChange && !((mapEnv.levelTime?.() ?? 0) & 3)) {
+    shootEnv.damageMobj?.(thing, null, null, 10);
+
+    const mo = P_SpawnMobj(thing.x, thing.y, (thing.z + (thing.height >> 1)) | 0, MT.MT_BLOOD);
+    mo.momx = ((P_Random() - P_Random()) << 12) | 0;
+    mo.momy = ((P_Random() - P_Random()) << 12) | 0;
+  }
 
   return true;
 }

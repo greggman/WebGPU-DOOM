@@ -20,8 +20,10 @@ import { wireControlsUI, type ControlsUIHandle } from './controls-ui.js';
 import { G_LoadLevel, type LevelOptions } from './g_level.js';
 import {
   InputState,
+  MOUSE_SPIKE_PX,
   encodeWeaponChangeButton,
   isTextInputTarget,
+  shouldPreventGameKeyDefault,
   weaponSlotForGameplay,
 } from './g_input.js';
 import { P_InitSwitchList, P_ConsumeGeoDirty } from './p_switch.js';
@@ -441,9 +443,11 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     if (mode === 'play' && e.code === 'Tab') { renderer.automap.toggle(); e.preventDefault(); return; }
     if (renderer.automap.key(e.code)) { e.preventDefault(); return; }
     // Cheat codes are watched only in live play, so an attract demo (which the
-    // player never types into) can't be perturbed. Non-consuming — movement keys
-    // still register below.
-    if (mode === 'play' && e.key.length === 1) M_CheatKey(e.key.toLowerCase(), cur.level.player, cheatEnv);
+    // player never types into) can't be perturbed. Ignore modifier chords so
+    // Option/Alt strafing never feeds composed chars into the cheat buffer.
+    if (mode === 'play' && !e.altKey && !e.ctrlKey && !e.metaKey && e.key.length === 1) {
+      M_CheatKey(e.key.toLowerCase(), cur.level.player, cheatEnv);
+    }
     if (freeCam.key(e.code, true)) { e.preventDefault(); return; } // free-cam eats WASD/Q/E/Shift
     const weaponSlot = weaponSlotForGameplay(e, {
       mode,
@@ -457,11 +461,22 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       e.preventDefault();
     }
     input.keyDown(e.code);
-    if (e.code === 'Space') e.preventDefault();
+    if (shouldPreventGameKeyDefault(e, 'keydown')) e.preventDefault();
   });
-  addEventListener('keyup', (e) => { freeCam.key(e.code, false); input.keyUp(e.code); });
+  addEventListener('keyup', (e) => {
+    freeCam.key(e.code, false);
+    input.keyUp(e.code);
+    if (!isTextInputTarget(e.target) && shouldPreventGameKeyDefault(e, 'keyup')) e.preventDefault();
+  });
+  // Clear held keys/buttons on window blur, hidden tab, or pointer-lock exit so
+  // Shift, Alt/Option strafe mode, and movement keys never stick.
   addEventListener('blur', clearHeldInput);
-  document.addEventListener('visibilitychange', () => { if (document.hidden) clearHeldInput(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) clearHeldInput();
+  });
+  document.addEventListener('pointerlockchange', () => {
+    if (document.pointerLockElement !== canvas) input.clearMouse();
+  });
   // Left mouse fires; it ALSO grabs the pointer on first click. Right mouse
   // uses (matching DOOM's mouse2 = use). Track the button state and drain it in
   // buildTicCmd, same as the keyboard.
@@ -482,20 +497,24 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   });
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
-  // Mouse turn accumulates between tics, then drains into the ticcmd — the sim
-  // only sees input 35 times a second regardless of mouse polling rate.
-  const SPIKE_PX = 200;
+  // Mouse motion accumulates between tics, then drains into the ticcmd (turning
+  // normally, or strafing while Alt/Option is held) — the sim only sees input
+  // 35 times a second regardless of mouse polling rate.
   addEventListener('mousemove', (e) => {
     if (document.pointerLockElement !== canvas) return;
-    if (Math.abs(e.movementX) > SPIKE_PX) return; // cursor warp, not a hand
-    if (freeCam.active) { freeCam.mouse(e.movementX, e.movementY); return; }
-    input.addMouseTurn(-e.movementX * mouseFactor);
+    if (freeCam.active) {
+      if (Math.abs(e.movementX) > MOUSE_SPIKE_PX) return; // cursor warp, not a hand
+      freeCam.mouse(e.movementX, e.movementY);
+      return;
+    }
+    if (mode !== 'play' || paused) return;
+    input.addMouseMove(e.movementX);
   });
 
   /** g_game.c G_BuildTiccmd. */
   function buildTicCmd(): void {
     if (freeCam.active) { pendingWeaponSlot = null; }
-    input.buildTicCmd(cur.level.player.cmd, freeCam.active);
+    input.buildTicCmd(cur.level.player.cmd, freeCam.active, mouseFactor);
     if (!freeCam.active && pendingWeaponSlot !== null) {
       cur.level.player.cmd.buttons |= encodeWeaponChangeButton(pendingWeaponSlot);
       pendingWeaponSlot = null;

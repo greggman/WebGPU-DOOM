@@ -41,7 +41,7 @@ function readVerts(geo: ReturnType<typeof buildLevelGeometry>, surfaceMeta = fal
       v: geo.vertices[o + 4],
       sector: geo.vertices[o + 5],
       layer: geo.vertices[o + 6],
-      meta: surfaceMeta ? geo.vertices[o + 7] : 0,
+      meta: surfaceMeta ? geo.vertices[o + 8] : 0,
     });
   }
   return out;

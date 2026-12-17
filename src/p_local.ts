@@ -213,6 +213,7 @@ export interface PPlayer {
 export const MAXRADIUS = 32 * FRACUNIT;
 export const ONFLOORZ = -2147483648; // MININT
 export const ONCEILINGZ = 2147483647; // MAXINT
+export const FLOATSPEED = 4 * FRACUNIT;
 
 /** p_local.h view/bob constants. */
 export const VIEWHEIGHT = 41 * FRACUNIT;

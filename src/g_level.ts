@@ -40,7 +40,7 @@ import * as E from './p_enemy.js';
 import * as W from './p_pspr.js';
 import { P_DamageMobj, P_TouchSpecialThing, P_SetInterEnv } from './p_inter.js';
 import { P_RegisterActions } from './p_action.js';
-import { P_UseSpecialLine, P_CrossSpecialLine, P_ShootSpecialLine, P_SetSpecEnv } from './p_spec.js';
+import { P_UseSpecialLine, P_CrossSpecialLine, P_ShootSpecialLine, P_SetSpecEnv, P_SpawnLineSpecials } from './p_spec.js';
 import { P_InitSwitchList } from './p_switch.js';
 import { P_ResetLevelTime } from './p_ticker.js';
 import { M_ClearRandom, P_Random } from './m_random.js';
@@ -610,6 +610,7 @@ export function G_LoadLevel(
   // for each flickering light's initial phase, so it must run at the SAME point
   // in the sequence as vanilla — after all things have spawned.
   const totalSecret = P_SpawnLightSpecials();
+  P_SpawnLineSpecials(sim.lines, map.sideDefs);
 
   return {
     map, sim, player, skill, fastMonsters, respawnMonsters,

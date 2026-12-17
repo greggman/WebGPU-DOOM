@@ -55,7 +55,7 @@ void main(){
   ${gb ? 'vec3 nrm = normalize(cross(dFdx(v_wpos), dFdy(v_wpos)));' : ''}
   int L=int(texelFetch(u_texTrans,ivec2(v_layer,0),0).r);
   vec2 sz=texelFetch(u_texInfo,ivec2(L,0),0).xy;
-  ivec2 texel=ivec2(fract(v_uv)*sz);
+  ivec2 texel=clamp(ivec2(fract(v_uv)*sz),ivec2(0),ivec2(sz)-ivec2(1));
   uvec2 idx=texelFetch(u_atlas,ivec3(texel,L),0).rg;
   if(idx.g==0u) discard;
   int row;
@@ -82,7 +82,8 @@ void main(){
   vec2 sz=texelFetch(u_texInfo,ivec2(u_skyLayer,0),0).xy;
   float uu=fract(atan(-dir.z,dir.x)/(2.0*PI)*4.0);
   float vv=clamp((100.0-dir.y*128.0)/128.0,0.0,1.0);
-  uvec2 idx=texelFetch(u_atlas,ivec3(ivec2(vec2(uu,vv)*sz),u_skyLayer),0).rg;
+  ivec2 skyTexel=clamp(ivec2(vec2(uu,vv)*sz),ivec2(0),ivec2(sz)-ivec2(1));
+  uvec2 idx=texelFetch(u_atlas,ivec3(skyTexel,u_skyLayer),0).rg;
   fragColor=vec4(texelFetch(u_palette,ivec2(int(idx.r),0),0).rgb,1.0);
   ${gb ? 'o_nd = vec4(0.0, 0.0, 0.0, 20000.0); o_meta = uvec4(uint(uu * 65535.0), uint(vv * 65535.0), 0u, 0u);' : ''}
 }`;

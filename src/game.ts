@@ -7,7 +7,7 @@
 
 import { Wad } from './wad.js';
 import { loadTextures } from './textures.js';
-import { buildLevelGeometry, mapYToWorldZ } from './level.js';
+import { buildLevelGeometry, mapYToWorldZ, syncMapSectors } from './level.js';
 import { initSpriteDefs, spriteRotation } from './sprites.js';
 import { perspective, lookAt, multiply } from './mat4.js';
 import { type Quad } from './hud2d.js';
@@ -42,6 +42,7 @@ import {
   weaponSlotForGameplay,
 } from './g_input.js';
 import { P_InitSwitchList, P_ConsumeGeoDirty, P_RestoreButtons, type SavedButton } from './p_switch.js';
+import { P_ConsumeScrollDirty } from './p_spec.js';
 import {
   defaultSaveStorage, listSaveSlots, loadFromSlot, saveToSlot,
   P_DeserializeGame, P_SerializeGame,
@@ -57,7 +58,7 @@ import { MF, WP } from './info.js';
 import type { PPlayer } from './p_local.js';
 import { P_Ticker, P_LevelTime } from './p_ticker.js';
 import { updateAnimTranslation } from './p_anim.js';
-import { FRACBITS, FRACUNIT } from './m_fixed.js';
+import { FRACUNIT } from './m_fixed.js';
 import { sprNames, states, mobjInfo } from './info.js';
 import { SPRITE_FLOATS, type Renderer } from './renderer.js';
 import { SID_ENEMY, SID_POWERUP, SID_EFFECT, SID_WEAPON } from './spriteid.js';
@@ -128,11 +129,6 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   interface LevelState {
     level: Level;
     geo: ReturnType<typeof buildLevelGeometry>;
-    /** Snapshots for the "rebuild geometry only when a sector moved" check. */
-    lastFloor: number[];
-    lastCeil: number[];
-    lastFloorPic: string[];
-    lastCeilPic: string[];
   }
 
   function installLevel(level: Level, savedButtons?: SavedButton[]): LevelState {
@@ -142,13 +138,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     if (savedButtons) P_RestoreButtons(savedButtons);
     renderer.setLevel(geo, level.sim.sectors.length);
 
-    return {
-      level, geo,
-      lastFloor: level.sim.sectors.map((s) => s.floorHeight),
-      lastCeil: level.sim.sectors.map((s) => s.ceilingHeight),
-      lastFloorPic: level.sim.sectors.map((s) => s.floorPic),
-      lastCeilPic: level.sim.sectors.map((s) => s.ceilingPic),
-    };
+    return { level, geo };
   }
 
   /**
@@ -771,28 +761,11 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     }
   }
   // --- moving sectors ------------------------------------------------------
-  // The playsim moves sector heights in fixed_t; the renderer bakes them into
-  // vertex Y at build time. Mirror them back and rebuild only when something
-  // actually moved (~1.8ms, and only while a door is in motion).
+  // The playsim moves sector heights in fixed_t and can swap floor/ceiling
+  // flats dynamically (e.g. rising nukage bridges). Mirror both back into the
+  // renderer map and rebuild only when something actually changed.
   function syncSectorHeights(): boolean {
-    const { sim, map } = cur.level;
-    let moved = false;
-    for (let i = 0; i < sim.sectors.length; i++) {
-      const s = sim.sectors[i];
-      if (s.floorHeight !== cur.lastFloor[i] || s.ceilingHeight !== cur.lastCeil[i] ||
-          s.floorPic !== cur.lastFloorPic[i] || s.ceilingPic !== cur.lastCeilPic[i]) {
-        cur.lastFloor[i] = s.floorHeight;
-        cur.lastCeil[i] = s.ceilingHeight;
-        cur.lastFloorPic[i] = s.floorPic;
-        cur.lastCeilPic[i] = s.ceilingPic;
-        map.sectors[i].floorHeight = s.floorHeight >> FRACBITS;
-        map.sectors[i].ceilingHeight = s.ceilingHeight >> FRACBITS;
-        map.sectors[i].floorPic = s.floorPic;
-        map.sectors[i].ceilingPic = s.ceilingPic;
-        moved = true;
-      }
-    }
-    return moved;
+    return syncMapSectors(cur.level.sim.sectors, cur.level.map.sectors);
   }
 
   function rebuildGeometry(): void {
@@ -1022,7 +995,8 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       }
     }
     const switchFlipped = P_ConsumeGeoDirty(); // a used switch renamed a texture
-    if ((mode === 'play' || mode === 'attract') && (syncSectorHeights() || switchFlipped)) rebuildGeometry();
+    const wallScrolled = P_ConsumeScrollDirty(); // a special-48 wall scrolled
+    if ((mode === 'play' || mode === 'attract') && (syncSectorHeights() || switchFlipped || wallScrolled)) rebuildGeometry();
 
     const mo = player.mo!;
     S_UpdateSounds(mo); // positional sfx track live player position & facing

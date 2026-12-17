@@ -115,18 +115,27 @@ export function P_BringUpWeapon(player: PPlayer): void {
   P_SetPsprite(player, ps_weapon, newState);
 }
 
+/** Minimum ammo required per shot for `weapon`. */
+export function P_WeaponAmmoCount(weapon: number): number {
+  if (weapon === WP.wp_bfg) return BFGCELLS;
+  if (weapon === WP.wp_supershotgun) return 2; // double barrel
+  return 1;
+}
+
+/** True if the player has enough ammo to use `weapon` (always true for melee). */
+export function P_HasWeaponAmmo(player: PPlayer, weapon: number): boolean {
+  const info = weaponInfo[weapon];
+  if (!info) return false;
+  if (info.ammo === AM.am_noammo) return true;
+  return player.ammo[info.ammo] >= P_WeaponAmmoCount(weapon);
+}
+
 /**
  * P_CheckAmmo. Returns true if the ready weapon can fire; otherwise picks the
  * next weapon by a FIXED preference order and starts lowering the current one.
  */
 export function P_CheckAmmo(player: PPlayer): boolean {
-  const ammo = weaponInfo[player.readyWeapon].ammo;
-
-  let count = 1;
-  if (player.readyWeapon === WP.wp_bfg) count = BFGCELLS;
-  else if (player.readyWeapon === WP.wp_supershotgun) count = 2; // double barrel
-
-  if (ammo === AM.am_noammo || player.ammo[ammo] >= count) return true;
+  if (P_HasWeaponAmmo(player, player.readyWeapon)) return true;
 
   // Out of ammo. The preference order is hardcoded and not user-selectable.
   // Shareware has no plasma/BFG, so those branches are gated on gamemode in

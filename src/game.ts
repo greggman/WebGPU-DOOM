@@ -31,6 +31,11 @@ import { P_Ticker, P_LevelTime } from './p_ticker.js';
 import { updateAnimTranslation } from './p_anim.js';
 import { FRACBITS, FRACUNIT } from './m_fixed.js';
 import { BT_ATTACK, BT_USE } from './p_user.js';
+import {
+  encodeWeaponChangeButton,
+  isTextInputTarget,
+  weaponSlotForGameplay,
+} from './g_input.js';
 import { sprNames, states, mobjInfo } from './info.js';
 import { SPRITE_FLOATS, type Renderer } from './renderer.js';
 import { SID_ENEMY, SID_POWERUP, SID_EFFECT, SID_WEAPON } from './spriteid.js';
@@ -140,6 +145,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
    *  when the new one's setLevel ran; here we just point at it and cue music. */
   function swap(next: LevelState): void {
     cur = next;
+    pendingWeaponSlot = null;
     // Every level (in play OR a demo) plays its own track, e.g. E1M5 -> D_E1M5.
     S_ChangeMusic('D_' + next.level.map.name, true);
   }
@@ -361,6 +367,10 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
 
   // --- input ---------------------------------------------------------------
   const keys = new Set<string>();
+  // Latched weapon-slot request (0..6 from Digit1..Digit7), drained on the next
+  // 35Hz buildTicCmd() so quick taps shorter than one tic are never dropped and
+  // holding 1 or 3 does not oscillate between fist/chainsaw or shotgun/SSG.
+  let pendingWeaponSlot: number | null = null;
   const ADVANCE = new Set(['Space', 'Enter', 'ControlLeft']);
   // Death respawns on USE (p_user.c P_DeathThink), never on fire — so dying with
   // the trigger held doesn't instantly restart before you see what happened.
@@ -376,18 +386,11 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     skill: () => skill,
   };
 
-  // Keys typed into a text field — the post-process shader editor's CodeMirror
-  // (a contenteditable) or its textarea fallback — must not drive the game.
-  const fromTextField = (e: KeyboardEvent): boolean => {
-    const t = e.target as HTMLElement | null;
-    return !!t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
-  };
-
   addEventListener('keydown', (e) => {
-    if (fromTextField(e)) return;
+    if (isTextInputTarget(e.target)) return;
     audio.unlock(); // browsers only allow audio to start from a user gesture
     // Backtick toggles the console; while open it captures all typing.
-    if (e.code === 'Backquote') { consoleOpen = !consoleOpen; consoleText = ''; e.preventDefault(); return; }
+    if (e.code === 'Backquote') { consoleOpen = !consoleOpen; consoleText = ''; pendingWeaponSlot = null; e.preventDefault(); return; }
     if (consoleOpen) {
       if (e.code === 'Enter') { runConsole(consoleText); consoleText = ''; }
       else if (e.code === 'Backspace') consoleText = consoleText.slice(0, -1);
@@ -401,7 +404,12 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     // (e.g. holding Space to pick Nightmare! shouldn't immediately dismiss Y/N).
     if (menu.messageText !== null && e.repeat) { e.preventDefault(); return; }
     // The menu eats keys while open (and Esc opens it). Gameplay never sees them.
-    if (menu.key(e.code)) { e.preventDefault(); return; }
+    if (menu.key(e.code)) {
+      if (menu.active) pendingWeaponSlot = null;
+      e.preventDefault();
+      return;
+    }
+    if (menu.active) return;
     // Any key during the title/attract loop brings up the menu (DOOM's behaviour).
     if ((mode === 'attract' || mode === 'title') && !menu.active) { menu.open(); e.preventDefault(); return; }
 
@@ -416,16 +424,29 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     // still register below.
     if (mode === 'play' && e.key.length === 1) M_CheatKey(e.key.toLowerCase(), cur.level.player, cheatEnv);
     if (freeCam.key(e.code, true)) { e.preventDefault(); return; } // free-cam eats WASD/Q/E/Shift
+    const weaponSlot = weaponSlotForGameplay(e, {
+      mode,
+      menuActive: menu.active,
+      consoleOpen,
+      freeCamActive: freeCam.active,
+      playerDead: cur.level.player.state === PST_DEAD,
+    });
+    if (weaponSlot !== null) {
+      pendingWeaponSlot = weaponSlot;
+      e.preventDefault();
+    }
     keys.add(e.code);
     if (e.code === 'Space') e.preventDefault();
   });
   addEventListener('keyup', (e) => { freeCam.key(e.code, false); keys.delete(e.code); });
+  addEventListener('blur', () => { pendingWeaponSlot = null; });
   // Left mouse fires; it ALSO grabs the pointer on first click. Right mouse
   // uses (matching DOOM's mouse2 = use). Track the button state and drain it in
   // buildTicCmd, same as the keyboard.
   let mouseFire = false;
   let mouseUse = false;
   canvas.addEventListener('mousedown', async (e) => {
+    if (isTextInputTarget(document.activeElement)) (document.activeElement as HTMLElement).blur();
     audio.unlock();
     // On the intermission a click just advances; don't grab the pointer.
     if (mode === 'intermission') { interAdvance = true; return; }
@@ -461,7 +482,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     cmd.sideMove = 0;
     cmd.angleTurn = 0;
     cmd.buttons = 0;
-    if (freeCam.active) { mouseTurn = 0; return; } // player idles while the free camera flies
+    if (freeCam.active) { mouseTurn = 0; pendingWeaponSlot = null; return; } // player idles while the free camera flies
 
     if (keys.has('KeyW') || keys.has('ArrowUp')) cmd.forwardMove += FORWARD_RUN;
     if (keys.has('KeyS') || keys.has('ArrowDown')) cmd.forwardMove -= FORWARD_RUN;
@@ -471,6 +492,10 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     if (keys.has('ArrowRight')) cmd.angleTurn -= TURN_SPEED;
     if (keys.has('Space') || keys.has('KeyE') || mouseUse) cmd.buttons |= BT_USE;
     if (keys.has('ControlLeft') || mouseFire) cmd.buttons |= BT_ATTACK;
+    if (pendingWeaponSlot !== null) {
+      cmd.buttons |= encodeWeaponChangeButton(pendingWeaponSlot);
+      pendingWeaponSlot = null;
+    }
 
     // Drain accumulated mouse motion. angleturn is a signed short in vanilla.
     const t = Math.max(-32768, Math.min(32767, Math.round(mouseTurn)));

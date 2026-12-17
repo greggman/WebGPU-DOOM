@@ -164,11 +164,18 @@ export function P_SpawnMobj(x: number, y: number, z: number, type: number): PMob
   else if (z === ONCEILINGZ) mo.z = (mo.ceilingZ - info.height) | 0;
   else mo.z = z;
 
-  const thinker: Thinker = { removed: false, tick: () => P_MobjThinker(mo) };
+  const thinker: Thinker = { removed: false, tick: () => P_MobjThinker(mo), save: { kind: 'mobj', data: mo } };
   thinkerOf.set(mo, thinker);
   P_AddThinker(thinker);
 
   return mo;
+}
+
+/** Register a deserialized mobj's thinker without drawing from P_Random. */
+export function P_RestoreMobjThinker(mo: PMobj): void {
+  const thinker: Thinker = { removed: false, tick: () => P_MobjThinker(mo), save: { kind: 'mobj', data: mo } };
+  thinkerOf.set(mo, thinker);
+  P_AddThinker(thinker);
 }
 
 /** P_RemoveMobj (the thinker half; item respawn queue comes later). */

@@ -167,6 +167,24 @@ function newDoor(sector: PSector, type: DoorType): VLDoor {
     topCountdown: 0,
   };
   door.thinker.tick = () => T_VerticalDoor(door);
+  door.thinker.save = { kind: 'door', data: door };
+  sector.specialData = door;
+  P_AddThinker(door.thinker);
+  return door;
+}
+
+/** Restore a saved vertical door thinker into its sector and the thinker list. */
+export function P_RestoreDoor(
+  sector: PSector,
+  fields: Omit<VLDoor, 'thinker' | 'sector'>,
+): VLDoor {
+  const door: VLDoor = {
+    thinker: { removed: false, tick: null },
+    sector,
+    ...fields,
+  };
+  door.thinker.tick = () => T_VerticalDoor(door);
+  door.thinker.save = { kind: 'door', data: door };
   sector.specialData = door;
   P_AddThinker(door.thinker);
   return door;

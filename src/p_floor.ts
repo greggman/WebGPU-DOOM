@@ -220,6 +220,7 @@ export function EV_DoFloor(line: PLine, floorType: FloorType): boolean {
       speed: FLOORSPEED,
     };
     floor.thinker.tick = () => T_MoveFloor(floor);
+    floor.thinker.save = { kind: 'floor', data: floor };
     sec.specialData = floor;
     P_AddThinker(floor.thinker);
 
@@ -362,6 +363,7 @@ export function EV_BuildStairs(line: PLine, type: StairType): boolean {
         speed,
       };
       floor.thinker.tick = () => T_MoveFloor(floor);
+      floor.thinker.save = { kind: 'floor', data: floor };
       s.specialData = floor;
       P_AddThinker(floor.thinker);
     };
@@ -429,6 +431,7 @@ export function EV_DoDonut(line: PLine): boolean {
         speed: FLOORSPEED / 2,
       };
       rise.thinker.tick = () => T_MoveFloor(rise);
+      rise.thinker.save = { kind: 'floor', data: rise };
       s2.specialData = rise;
       P_AddThinker(rise.thinker);
 
@@ -445,10 +448,28 @@ export function EV_DoDonut(line: PLine): boolean {
         speed: FLOORSPEED / 2,
       };
       lower.thinker.tick = () => T_MoveFloor(lower);
+      lower.thinker.save = { kind: 'floor', data: lower };
       s1.specialData = lower;
       P_AddThinker(lower.thinker);
       break;
     }
   }
   return rtn;
+}
+
+/** Restore a saved moving-floor thinker into its sector and the thinker list. */
+export function P_RestoreFloor(
+  sector: PSector,
+  fields: Omit<FloorMove, 'thinker' | 'sector'>,
+): FloorMove {
+  const floor: FloorMove = {
+    thinker: { removed: false, tick: null },
+    sector,
+    ...fields,
+  };
+  floor.thinker.tick = () => T_MoveFloor(floor);
+  floor.thinker.save = { kind: 'floor', data: floor };
+  sector.specialData = floor;
+  P_AddThinker(floor.thinker);
+  return floor;
 }

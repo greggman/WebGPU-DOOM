@@ -24,7 +24,7 @@ export function P_SetLightLevel(l: PlaysimMap): void {
   level = l;
 }
 
-interface LightFlash {
+export interface LightFlash {
   sector: PSector;
   count: number;
   maxLight: number;
@@ -58,11 +58,11 @@ function P_SpawnLightFlash(sector: PSector): void {
     count: 0,
   };
   flash.count = (P_Random() & flash.maxTime) + 1; // random initial phase
-  const t: Thinker = { removed: false, tick: () => T_LightFlash(flash) };
+  const t: Thinker = { removed: false, tick: () => T_LightFlash(flash), save: { kind: 'lightFlash', data: flash } };
   P_AddThinker(t);
 }
 
-interface Strobe {
+export interface Strobe {
   sector: PSector;
   count: number;
   minLight: number;
@@ -99,11 +99,11 @@ function P_SpawnStrobeFlash(sector: PSector, darkTime: number, inSync: boolean):
   // inSync strobes all fire together (count 1); free ones get a random phase.
   flash.count = inSync ? 1 : (P_Random() & 7) + 1;
 
-  const t: Thinker = { removed: false, tick: () => T_StrobeFlash(flash) };
+  const t: Thinker = { removed: false, tick: () => T_StrobeFlash(flash), save: { kind: 'strobe', data: flash } };
   P_AddThinker(t);
 }
 
-interface Glow {
+export interface Glow {
   sector: PSector;
   minLight: number;
   maxLight: number;
@@ -135,11 +135,11 @@ function P_SpawnGlowingLight(sector: PSector): void {
     direction: -1,
   };
   sector.special = 0;
-  const t: Thinker = { removed: false, tick: () => T_Glow(g) };
+  const t: Thinker = { removed: false, tick: () => T_Glow(g), save: { kind: 'glow', data: g } };
   P_AddThinker(t);
 }
 
-interface FireFlicker {
+export interface FireFlicker {
   sector: PSector;
   count: number;
   maxLight: number;
@@ -163,7 +163,7 @@ function P_SpawnFireFlicker(sector: PSector): void {
     minLight: P_FindMinSurroundingLight(level, sector, sector.lightLevel) + 16,
     count: 4,
   };
-  const t: Thinker = { removed: false, tick: () => T_FireFlicker(f) };
+  const t: Thinker = { removed: false, tick: () => T_FireFlicker(f), save: { kind: 'fireFlicker', data: f } };
   P_AddThinker(t);
 }
 
@@ -182,6 +182,26 @@ export function EV_TurnTagLightsOff(line: PLine): void {
     if (sector.tag !== line.tag) continue;
     sector.lightLevel = P_FindMinSurroundingLight(level, sector, sector.lightLevel);
   }
+}
+
+export function P_RestoreLightFlash(sector: PSector, fields: Omit<LightFlash, 'sector'>): void {
+  const flash: LightFlash = { sector, ...fields };
+  P_AddThinker({ removed: false, tick: () => T_LightFlash(flash), save: { kind: 'lightFlash', data: flash } });
+}
+
+export function P_RestoreStrobe(sector: PSector, fields: Omit<Strobe, 'sector'>): void {
+  const strobe: Strobe = { sector, ...fields };
+  P_AddThinker({ removed: false, tick: () => T_StrobeFlash(strobe), save: { kind: 'strobe', data: strobe } });
+}
+
+export function P_RestoreGlow(sector: PSector, fields: Omit<Glow, 'sector'>): void {
+  const glow: Glow = { sector, ...fields };
+  P_AddThinker({ removed: false, tick: () => T_Glow(glow), save: { kind: 'glow', data: glow } });
+}
+
+export function P_RestoreFireFlicker(sector: PSector, fields: Omit<FireFlicker, 'sector'>): void {
+  const flicker: FireFlicker = { sector, ...fields };
+  P_AddThinker({ removed: false, tick: () => T_FireFlicker(flicker), save: { kind: 'fireFlicker', data: flicker } });
 }
 
 /**

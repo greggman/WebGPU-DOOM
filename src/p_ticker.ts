@@ -16,6 +16,10 @@ export function P_ResetLevelTime(): void {
   levelTime = 0;
 }
 
+export function P_SetLevelTime(t: number): void {
+  levelTime = t | 0;
+}
+
 export function P_LevelTime(): number {
   return levelTime;
 }

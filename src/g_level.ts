@@ -199,27 +199,33 @@ function makeSectorOfSubSector(map: DoomMap): (ss: number) => number {
   };
 }
 
+export interface BareLevel {
+  map: DoomMap;
+  sim: PlaysimMap;
+  skill: number;
+  fastMonsters: boolean;
+  respawnMonsters: boolean;
+  subSectorAt: (x: number, y: number) => number;
+  sectorAt: (x: number, y: number) => PSector;
+  exitRequested: () => 'normal' | 'secret' | null;
+  setPlayer: (p: PPlayer) => void;
+}
+
 /**
- * G_DoLoadLevel. Order matters and is vanilla's:
- *   M_ClearRandom, then spawn things in THINGS-lump order.
- * Every P_SpawnMobj draws P_Random, so the RNG state after load is a pure
- * function of spawn order — get it wrong and nothing else can be right.
+ * Load map lumps, build playsim tables, and wire every playsim module's
+ * environment — without spawning things or light specials. Shared by
+ * G_LoadLevel (fresh level) and P_DeserializeGame (restoring a save).
  */
-export function G_LoadLevel(
+export function G_SetupEmptyLevel(
   wad: Wad,
   mapName: string,
   skill = SK_MEDIUM,
-  carryOrOpts?: PPlayer | LevelOptions,
-  maybeOpts: LevelOptions = {},
-): Level {
-  const isCarry = carryOrOpts !== undefined && 'health' in carryOrOpts;
-  const carry: PPlayer | undefined = isCarry ? carryOrOpts : undefined;
-  const opts: LevelOptions = isCarry ? maybeOpts : (carryOrOpts ?? maybeOpts);
+  opts: LevelOptions = {},
+): BareLevel {
   // Clamp skill to vanilla range sk_baby (0) .. sk_nightmare (4) (g_game.c:1379).
   skill = Math.max(SK_BABY, Math.min(SK_NIGHTMARE, skill | 0));
   const fastMonsters = Boolean(opts.fastMonsters || skill === SK_NIGHTMARE);
   const respawnMonsters = Boolean(opts.respawnMonsters || skill === SK_NIGHTMARE);
-  const noMonsters = Boolean(opts.noMonsters);
 
   // Apply fast-monster state tics & projectile speeds BEFORE spawning things
   // so initial tics/speeds match vanilla G_InitNew (g_game.c:1416-1436).
@@ -430,6 +436,36 @@ export function G_LoadLevel(
   }
 
   P_InitThinkers();
+  P_SetLightLevel(sim);
+
+  return {
+    map, sim, skill, fastMonsters, respawnMonsters, subSectorAt, sectorAt,
+    exitRequested: () => exitRequested,
+    setPlayer: (p: PPlayer) => { playerRef = p; },
+  };
+}
+
+/**
+ * G_DoLoadLevel. Order matters and is vanilla's:
+ *   M_ClearRandom, then spawn things in THINGS-lump order.
+ * Every P_SpawnMobj draws P_Random, so the RNG state after load is a pure
+ * function of spawn order — get it wrong and nothing else can be right.
+ */
+export function G_LoadLevel(
+  wad: Wad,
+  mapName: string,
+  skill = SK_MEDIUM,
+  carryOrOpts?: PPlayer | LevelOptions,
+  maybeOpts: LevelOptions = {},
+): Level {
+  const isCarry = carryOrOpts !== undefined && 'health' in carryOrOpts;
+  const carry: PPlayer | undefined = isCarry ? carryOrOpts : undefined;
+  const opts: LevelOptions = isCarry ? maybeOpts : (carryOrOpts ?? maybeOpts);
+  skill = Math.max(SK_BABY, Math.min(SK_NIGHTMARE, skill | 0));
+  const noMonsters = Boolean(opts.noMonsters);
+  const bare = G_SetupEmptyLevel(wad, mapName, skill, opts);
+  const { map, sim, fastMonsters, respawnMonsters, subSectorAt, sectorAt, exitRequested } = bare;
+
   P_ResetLevelTime();
   M_ClearRandom();
 
@@ -536,7 +572,7 @@ export function G_LoadLevel(
     refire: 0,
     useDown: false,
   };
-  playerRef = player;
+  bare.setPlayer(player);
   mo.player = player;
   // Seat the view at spawn (P_SpawnPlayer does this) so the very first frame —
   // before any tic runs P_CalcHeight — has a correct camera. Without it a level
@@ -568,12 +604,11 @@ export function G_LoadLevel(
   // P_SpawnSpecials: light-effect sectors become thinkers. This draws P_Random
   // for each flickering light's initial phase, so it must run at the SAME point
   // in the sequence as vanilla — after all things have spawned.
-  P_SetLightLevel(sim);
   const totalSecret = P_SpawnLightSpecials();
 
   return {
     map, sim, player, skill, fastMonsters, respawnMonsters,
-    subSectorAt, sectorAt, exitRequested: () => exitRequested,
+    subSectorAt, sectorAt, exitRequested,
     totalKills, totalItems, totalSecret,
   };
 }

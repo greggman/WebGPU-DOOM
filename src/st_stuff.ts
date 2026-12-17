@@ -39,6 +39,20 @@ export function drawText(
   return quads;
 }
 
+/** Measure a string's pixel width in DOOM's HUD font (hu_stuff.c / m_menu.c M_StringWidth). */
+export function textWidth(
+  patchOf: Map<string, IndexedImage> | undefined, text: string,
+): number {
+  let w = 0;
+  for (const ch of text.toUpperCase()) {
+    const c = ch.charCodeAt(0);
+    if (c === 32 || c < 33 || c > 95) { w += 4; continue; }
+    const img = patchOf?.get(`STCFN${String(c).padStart(3, '0')}`);
+    w += img ? img.width : 8;
+  }
+  return w;
+}
+
 /**
  * Every weapon/flash sprite frame the player can show — the lumps the on-screen
  * gun is drawn from. Walk each weapon's up/down/ready/attack/flash state chains;

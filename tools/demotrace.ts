@@ -19,6 +19,7 @@ import { Wad } from '../src/wad.js';
 import { readDemo } from '../src/demo.js';
 import { G_LoadLevel } from '../src/g_level.js';
 import { P_Ticker } from '../src/p_ticker.js';
+import { allThinkers } from '../src/p_tick.js';
 import { randomIndices, pRandomCount } from '../src/m_random.js';
 
 const WAD_PATH = './doom1.wad';
@@ -50,14 +51,15 @@ for (let t = 0; t < demo.cmds.length; t++) {
   P_Ticker([player]);
 
   // order-independent monster-state checksum, matching the C harness's CK line
+  // (walks all mobj thinkers, including MF_NOSECTOR markers like MT_TELEPORTMAN).
   let sx = 0, sy = 0, smc = 0, smd = 0, sst = 0, shp = 0, n = 0, smx = 0, smy = 0, smz = 0;
-  for (const sec of level.sim.sectors) {
-    for (let m = sec.thingList; m; m = m.snext) {
-      sx = (sx + m.x) | 0; sy = (sy + m.y) | 0;
-      smc = (smc + m.moveCount) | 0; smd = (smd + m.moveDir) | 0;
-      sst = (sst + m.state) | 0; shp = (shp + m.health) | 0; n++;
-      smx = (smx + m.momx) | 0; smy = (smy + m.momy) | 0; smz = (smz + m.momz) | 0;
-    }
+  for (const th of allThinkers()) {
+    if (th.removed || !th.mobj) continue;
+    const m = th.mobj;
+    sx = (sx + m.x) | 0; sy = (sy + m.y) | 0;
+    smc = (smc + m.moveCount) | 0; smd = (smd + m.moveDir) | 0;
+    sst = (sst + m.state) | 0; shp = (shp + m.health) | 0; n++;
+    smx = (smx + m.momx) | 0; smy = (smy + m.momy) | 0; smz = (smz + m.momz) | 0;
   }
   console.error(`CK ${t} ${sx} ${sy} ${smc} ${smd} ${sst} ${shp} ${n} M ${smx} ${smy} ${smz}`);
 

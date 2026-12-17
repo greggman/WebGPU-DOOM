@@ -104,12 +104,7 @@ export function P_SpawnMobj(x: number, y: number, z: number, type: number): PMob
   const info = mobjInfo[type];
   const st = states[info.spawnState];
 
-  // MT_TELEPORTMAN is NOSECTOR in vanilla, which finds it by scanning thinkercap
-  // (every mobj) in EV_Teleport. We have no global mobj list, so EV_Teleport
-  // scans sector thingLists — which needs the marker linked into its sector.
-  // Drop NOSECTOR so P_SetThingPosition links it; nothing RNG-drawing iterates
-  // thingLists, so this stays demo-sync-neutral. (It keeps NOBLOCKMAP.)
-  const flags = type === MT.MT_TELEPORTMAN ? info.flags & ~MF.MF_NOSECTOR : info.flags;
+  const flags = info.flags;
 
   const mo: PMobj = {
     x, y, z: 0,
@@ -164,7 +159,7 @@ export function P_SpawnMobj(x: number, y: number, z: number, type: number): PMob
   else if (z === ONCEILINGZ) mo.z = (mo.ceilingZ - info.height) | 0;
   else mo.z = z;
 
-  const thinker: Thinker = { removed: false, tick: () => P_MobjThinker(mo), save: { kind: 'mobj', data: mo } };
+  const thinker: Thinker = { removed: false, tick: () => P_MobjThinker(mo), save: { kind: 'mobj', data: mo }, mobj: mo };
   thinkerOf.set(mo, thinker);
   P_AddThinker(thinker);
 
@@ -173,7 +168,7 @@ export function P_SpawnMobj(x: number, y: number, z: number, type: number): PMob
 
 /** Register a deserialized mobj's thinker without drawing from P_Random. */
 export function P_RestoreMobjThinker(mo: PMobj): void {
-  const thinker: Thinker = { removed: false, tick: () => P_MobjThinker(mo), save: { kind: 'mobj', data: mo } };
+  const thinker: Thinker = { removed: false, tick: () => P_MobjThinker(mo), save: { kind: 'mobj', data: mo }, mobj: mo };
   thinkerOf.set(mo, thinker);
   P_AddThinker(thinker);
 }

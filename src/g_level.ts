@@ -6,7 +6,7 @@
 // something has to actually connect them. Doing that per-test is how you end up
 // with the browser and the oracle running subtly different games.
 
-import type { Wad } from './wad.js';
+import { detectGameMode, type Wad } from './wad.js';
 import { loadMap, type DoomMap } from './map.js';
 import { loadTextureHeights } from './textures.js';
 import { FRACBITS, FRACUNIT, FixedMul } from './m_fixed.js';
@@ -45,7 +45,7 @@ import { P_InitSwitchList } from './p_switch.js';
 import { P_ResetLevelTime } from './p_ticker.js';
 import { M_ClearRandom, P_Random } from './m_random.js';
 import { ANG45 } from './r_point.js';
-import { PST_LIVE, PST_DEAD } from './p_user.js';
+import { PST_LIVE, PST_DEAD, P_SetUserEnv } from './p_user.js';
 import { byDoomedNum, mobjInfo, states, maxAmmo, ACTION_NAMES, MF, MT, S, WP } from './info.js';
 import {
   ONFLOORZ, ONCEILINGZ, VIEWHEIGHT, SK_BABY, SK_MEDIUM, SK_NIGHTMARE,
@@ -396,6 +396,8 @@ export function G_LoadLevel(
   });
   P_SetShootEnv({ damageMobj: P_DamageMobj, shootSpecialLine: P_ShootSpecialLine });
   P_SetInterEnv({ skill: () => skill, player: () => playerRef });
+  const gameMode = detectGameMode(wad);
+  P_SetUserEnv({ gameMode: () => gameMode });
   P_SetMissileEnv({ aimLineAttack: P_AimLineAttack, lineTarget: () => lineTarget });
 
   P_SetPsprEnv({

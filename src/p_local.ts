@@ -228,6 +228,10 @@ export interface PPlayer {
   refire: number;
   /** Use is edge-triggered — p_user.c usedown. */
   useDown: boolean;
+  /** Vertical look pitch in radians (0 = level, + = up, - = down). */
+  pitch: number;
+  /** Vertical auto-aim enabled (true = original DOOM, false = manual aim only). */
+  autoAim: boolean;
 }
 
 /** p_local.h. */

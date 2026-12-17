@@ -85,7 +85,8 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
   // Vanilla flat linear vertical row mapping: tex_y = 100 + (screen_y - centery),
   // where centery - screen_y = ndc.y * 160 * tanHalfY (84 with status bar, 100 fullscreen).
   let texY = 100.0 - (ndc.y * 160.0 * s.tanHalfY + 128.0 * s.forward.y);
-  let v = clamp(texY / size.y, 0.0, 1.0);
+  let rawV = texY / size.y;
+  let v = clamp(rawV, 0.0, 1.0);
 
   // Clamp texel coordinates strictly to [0, size - 1] so v = 1.0 never reads
   // out-of-bounds black row 128.
@@ -94,7 +95,17 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
   let idx = textureLoad(atlas, texel, s.layer, 0);
 
   // Full bright (no COLORMAP / exempt from Invulnerability fixedMap), tinted by PLAYPAL row.
-  let rgb = textureLoad(palette, vec2i(i32(idx.r), i32(s.paletteRow)), 0).rgb;
+  var rgb = textureLoad(palette, vec2i(i32(idx.r), i32(s.paletteRow)), 0).rgb;
+  // Smooth sky-dome cap when pitching steeply upward past row 0 so the top row
+  // doesn't stretch into radial zenith streaks.
+  if (rawV < 0.08) {
+    var cap = vec3f(0.0);
+    for (var k = 0; k < 8; k++) {
+      let ci = textureLoad(atlas, vec2i(i32((f32(k) + 0.5) * 0.125 * size.x), 0), s.layer, 0);
+      cap += textureLoad(palette, vec2i(i32(ci.r), i32(s.paletteRow)), 0).rgb;
+    }
+    rgb = mix(rgb, cap * 0.125, smoothstep(0.08, -0.08, rawV));
+  }
   ${gb ? 'var o : FsOut; o.color = vec4f(rgb, 1.0); o.nd = vec4f(0.0, 0.0, 0.0, 20000.0); o.mval = vec4u(u32(u * 65535.0), u32(v * 65535.0), 0u, 0u); return o;' : 'return vec4f(rgb, 1.0);'}
 }
 `;

@@ -465,12 +465,28 @@ describe('Top web UI Controls menu (Always Run & focus hygiene)', () => {
 
     const input = new InputState();
     let ui: ReturnType<typeof wireControlsUI> | null = null;
+    // Mouse/aim bindings are owned by the mouse-controls PR; this harness only
+    // exercises Always Run, so they stay at their defaults.
     ui = wireControlsUI(canvas as any, {
-      getState: () => ({ alwaysRun: input.alwaysRun }),
+      getState: () => ({
+        alwaysRun: input.alwaysRun,
+        mouseSens: 10,
+        mouseMove: true,
+        verticalLook: false,
+        invertMouseY: false,
+        autoAim: true,
+        crosshair: false,
+      }),
       setAlwaysRun: (on) => {
         input.setAlwaysRun(on);
         ui?.sync();
       },
+      setMouseSens: () => {},
+      setMouseMove: () => {},
+      setVerticalLook: () => {},
+      setInvertMouseY: () => {},
+      setAutoAim: () => {},
+      setCrosshair: () => {},
       resetDefaults: () => {
         input.setAlwaysRun(false);
         ui?.sync();

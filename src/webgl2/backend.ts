@@ -17,6 +17,7 @@ import { spriteTextures } from '../things.js';
 import { initSpriteDefs, FUZZ_DY, FUZZ_DARKEN } from '../sprites.js';
 import { statusBarLumps, weaponSpriteLumps, fontLumps } from '../st_stuff.js';
 import { STBAR_SIDE_NAME, createStbarSidePatch } from '../stbar_side.js';
+import { CROSSHAIR_PATCH_NAME, createCrosshairPatch } from '../crosshair.js';
 import { menuLumps } from '../m_menu.js';
 import { wiLumps } from '../wi_stuff.js';
 import { finaleLumps, finaleFlats } from '../f_finale.js';
@@ -107,11 +108,23 @@ void main(){
   vec3 horiz=fwdH+u_right*(ndc.x*u_tanHalfX);
   float uu=fract(atan(-horiz.z,horiz.x)/(2.0*PI)*4.0);
   float texY=100.0-(ndc.y*160.0*u_tanHalfY+128.0*u_forward.y);
-  float vv=clamp(texY/sz.y,0.0,1.0);
+  float rawV=texY/sz.y;
+  float vv=clamp(rawV,0.0,1.0);
   ivec2 maxTexel=ivec2(sz)-ivec2(1);
   ivec2 texel=clamp(ivec2(int(floor(uu*sz.x)),int(floor(texY))),ivec2(0),maxTexel);
   uvec2 idx=texelFetch(u_atlas,ivec3(texel,u_skyLayer),0).rg;
-  fragColor=vec4(texelFetch(u_palette,ivec2(int(idx.r),u_paletteRow),0).rgb,1.0);
+  vec3 rgb=texelFetch(u_palette,ivec2(int(idx.r),u_paletteRow),0).rgb;
+  // Smooth sky-dome cap when pitching steeply upward past row 0 so the top row
+  // doesn't stretch into radial zenith streaks.
+  if(rawV<0.08){
+    vec3 cap=vec3(0.0);
+    for(int k=0;k<8;k++){
+      uvec2 ci=texelFetch(u_atlas,ivec3(ivec2(int((float(k)+0.5)*0.125*sz.x),0),u_skyLayer),0).rg;
+      cap+=texelFetch(u_palette,ivec2(int(ci.r),u_paletteRow),0).rgb;
+    }
+    rgb=mix(rgb,cap*0.125,smoothstep(0.08,-0.08,rawV));
+  }
+  fragColor=vec4(rgb,1.0);
   ${gb ? 'o_nd = vec4(0.0, 0.0, 0.0, 20000.0); o_meta = uvec4(uint(uu * 65535.0), uint(vv * 65535.0), 0u, 0u);' : ''}
 }`;
 
@@ -323,6 +336,11 @@ export function createWebGL2Backend(
       const img = createStbarSidePatch();
       hw = Math.max(hw, img.width); hh = Math.max(hh, img.height);
       imgs.push({ n: STBAR_SIDE_NAME, img });
+    }
+    {
+      const img = createCrosshairPatch();
+      hw = Math.max(hw, img.width); hh = Math.max(hh, img.height);
+      imgs.push({ n: CROSSHAIR_PATCH_NAME, img });
     }
     const hudAtlas = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D_ARRAY, hudAtlas);
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
@@ -642,7 +660,9 @@ export function createWebGL2Backend(
       for (const q of quads) {
         const layer = hudLayerOf.get(q.name); const img = patchOf.get(q.name);
         if (layer === undefined || !img) continue;
-        const clipped = clipHudQuad(q.x - img.leftOffset, q.y - img.topOffset, img.width, img.height, q.clipBottom);
+        const w = q.w ?? img.width;
+        const h = q.h ?? img.height;
+        const clipped = clipHudQuad(q.x - img.leftOffset * (w / img.width), q.y - img.topOffset * (h / img.height), w, h, q.clipBottom);
         if (!clipped) continue;
         const o = n * 8;
         data[o] = clipped.x; data[o + 1] = clipped.y; data[o + 2] = clipped.w; data[o + 3] = clipped.h;

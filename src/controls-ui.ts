@@ -1,17 +1,38 @@
-// Top web UI Controls dropdown/popover for movement settings across all 4
+// Top web UI Controls dropdown/popover for movement (Always Run), mouse,
+// vertical mouselook, auto-aim, and crosshair settings across all 4
 // WebGPU-DOOM entry pages.
 //
 // Keeps DOOM's 320×200 in-game Options menu clean and vanilla while exposing
-// Always Run in a scrollable top-bar web UI popover with zero focus or
-// pointer-lock interference during gameplay.
+// new options in a scrollable top-bar web UI popover with bidirectional
+// sensitivity sync and zero focus/pointer-lock interference during gameplay.
+
+import {
+  MOUSE_SENS_DEFAULT,
+  MOUSE_SENS_MAX,
+  MOUSE_SENS_MIN,
+  clampMouseSens,
+  mouseSensitivityDisplay,
+} from './mouse_controls.js';
 
 export interface ControlsState {
   alwaysRun: boolean;
+  mouseSens: number;
+  mouseMove: boolean;
+  verticalLook: boolean;
+  invertMouseY: boolean;
+  autoAim: boolean;
+  crosshair: boolean;
 }
 
 export interface ControlsBindings {
   getState(): ControlsState;
   setAlwaysRun(on: boolean): void;
+  setMouseSens(v: number): void;
+  setMouseMove(on: boolean): void;
+  setVerticalLook(on: boolean): void;
+  setInvertMouseY(on: boolean): void;
+  setAutoAim(on: boolean): void;
+  setCrosshair(on: boolean): void;
   resetDefaults(): void;
 }
 
@@ -45,6 +66,18 @@ const PANEL_KEY_GUARD = new Set([
 
 const HINT_ALWAYS_RUN_OFF = 'Walk by default; hold Shift to run (original DOOM)';
 const HINT_ALWAYS_RUN_ON = 'Run by default; hold Shift to walk';
+
+function isDefaultState(s: ControlsState): boolean {
+  return (
+    !s.alwaysRun &&
+    s.mouseSens === MOUSE_SENS_DEFAULT &&
+    s.mouseMove === true &&
+    s.verticalLook === false &&
+    s.invertMouseY === false &&
+    s.autoAim === true &&
+    s.crosshair === false
+  );
+}
 
 export function wireControlsUI(
   canvas: HTMLCanvasElement,
@@ -92,7 +125,7 @@ export function wireControlsUI(
   panel.id = 'controls-panel';
   panel.className = 'ctrl-panel';
   panel.setAttribute('role', 'dialog');
-  panel.setAttribute('aria-label', 'Movement controls');
+  panel.setAttribute('aria-label', 'Movement, mouse and aim controls');
   panel.hidden = true;
 
   // Sticky header
@@ -125,7 +158,48 @@ export function wireControlsUI(
   header.appendChild(headerActions);
   panel.appendChild(header);
 
-  // Movement section
+  interface ToggleRow {
+    row: HTMLLabelElement;
+    input: HTMLInputElement;
+    hintEl: HTMLSpanElement;
+  }
+
+  const makeToggleRow = (
+    id: string,
+    labelTitle: string,
+    hintText: string,
+    extraClass?: string,
+  ): ToggleRow => {
+    const row = doc.createElement('label');
+    row.htmlFor = id;
+    row.className = extraClass ? `ctrl-row ${extraClass}` : 'ctrl-row';
+
+    const textCol = doc.createElement('span');
+    textCol.className = 'ctrl-row-text';
+
+    const titleEl = doc.createElement('span');
+    titleEl.className = 'ctrl-row-title';
+    titleEl.textContent = labelTitle;
+
+    const hintEl = doc.createElement('span');
+    hintEl.id = `${id}-hint`;
+    hintEl.className = 'ctrl-row-hint';
+    hintEl.textContent = hintText;
+
+    textCol.appendChild(titleEl);
+    textCol.appendChild(hintEl);
+
+    const input = doc.createElement('input');
+    input.type = 'checkbox';
+    input.id = id;
+    input.className = 'ctrl-switch';
+
+    row.appendChild(textCol);
+    row.appendChild(input);
+    return { row, input, hintEl };
+  };
+
+  // Section 1: Movement
   const movementSection = doc.createElement('div');
   movementSection.className = 'ctrl-section';
 
@@ -134,34 +208,110 @@ export function wireControlsUI(
   movementHeading.textContent = 'Movement';
   movementSection.appendChild(movementHeading);
 
-  const row = doc.createElement('label');
-  row.htmlFor = 'ctrl-always-run';
-  row.className = 'ctrl-row';
+  const alwaysRunRow = makeToggleRow(
+    'ctrl-always-run',
+    'Always Run',
+    HINT_ALWAYS_RUN_OFF,
+  );
 
-  const textCol = doc.createElement('span');
-  textCol.className = 'ctrl-row-text';
-
-  const titleEl = doc.createElement('span');
-  titleEl.className = 'ctrl-row-title';
-  titleEl.textContent = 'Always Run';
-
-  const hintEl = doc.createElement('span');
-  hintEl.id = 'ctrl-always-run-hint';
-  hintEl.className = 'ctrl-row-hint';
-  hintEl.textContent = HINT_ALWAYS_RUN_OFF;
-
-  textCol.appendChild(titleEl);
-  textCol.appendChild(hintEl);
-
-  const alwaysRunInput = doc.createElement('input');
-  alwaysRunInput.type = 'checkbox';
-  alwaysRunInput.id = 'ctrl-always-run';
-  alwaysRunInput.className = 'ctrl-switch';
-
-  row.appendChild(textCol);
-  row.appendChild(alwaysRunInput);
-  movementSection.appendChild(row);
+  movementSection.appendChild(alwaysRunRow.row);
   panel.appendChild(movementSection);
+
+  // Section 2: Mouse
+  const mouseSection = doc.createElement('div');
+  mouseSection.className = 'ctrl-section';
+
+  const mouseHeading = doc.createElement('div');
+  mouseHeading.className = 'ctrl-section-title';
+  mouseHeading.textContent = 'Mouse';
+  mouseSection.appendChild(mouseHeading);
+
+  // Sensitivity slider block
+  const sliderBlock = doc.createElement('div');
+  sliderBlock.className = 'ctrl-slider-block';
+
+  const sliderTop = doc.createElement('div');
+  sliderTop.className = 'ctrl-slider-top';
+
+  const sensLabel = doc.createElement('label');
+  sensLabel.htmlFor = 'ctrl-mouse-sens';
+  sensLabel.className = 'ctrl-label';
+  sensLabel.textContent = 'Mouse Sensitivity';
+
+  const sensVal = doc.createElement('span');
+  sensVal.id = 'ctrl-mouse-sens-val';
+  sensVal.className = 'ctrl-value';
+  sensVal.textContent = mouseSensitivityDisplay(MOUSE_SENS_DEFAULT);
+
+  sliderTop.appendChild(sensLabel);
+  sliderTop.appendChild(sensVal);
+
+  const sensInput = doc.createElement('input');
+  sensInput.type = 'range';
+  sensInput.id = 'ctrl-mouse-sens';
+  sensInput.className = 'ctrl-range';
+  sensInput.min = String(MOUSE_SENS_MIN);
+  sensInput.max = String(MOUSE_SENS_MAX);
+  sensInput.step = '1';
+
+  const scaleRow = doc.createElement('div');
+  scaleRow.className = 'ctrl-scale';
+  for (const labelText of ['0.1×', '1.0× (default)', '10.0×']) {
+    const s = doc.createElement('span');
+    s.textContent = labelText;
+    scaleRow.appendChild(s);
+  }
+
+  sliderBlock.appendChild(sliderTop);
+  sliderBlock.appendChild(sensInput);
+  sliderBlock.appendChild(scaleRow);
+  mouseSection.appendChild(sliderBlock);
+
+  const mouseMoveRow = makeToggleRow(
+    'ctrl-mouse-move',
+    'Mouse Forward/Back',
+    'Push/pull mouse to walk forward & back (original DOOM)',
+  );
+  const verticalLookRow = makeToggleRow(
+    'ctrl-vertical-look',
+    'Vertical Mouse Look',
+    'Look up & down with mouse (±75°; disables mouse walk)',
+  );
+  const invertYRow = makeToggleRow(
+    'ctrl-invert-y',
+    'Invert Mouse Y',
+    'Requires Vertical Mouse Look',
+    'ctrl-subrow',
+  );
+
+  mouseSection.appendChild(mouseMoveRow.row);
+  mouseSection.appendChild(verticalLookRow.row);
+  mouseSection.appendChild(invertYRow.row);
+  panel.appendChild(mouseSection);
+
+  // Section 3: Aim & HUD
+  const aimSection = doc.createElement('div');
+  aimSection.className = 'ctrl-section';
+
+  const aimHeading = doc.createElement('div');
+  aimHeading.className = 'ctrl-section-title';
+  aimHeading.textContent = 'Aim & HUD';
+  aimSection.appendChild(aimHeading);
+
+  const autoAimRow = makeToggleRow(
+    'ctrl-auto-aim',
+    'Auto-Aim',
+    'Vertical aim assist (off fires strictly along yaw/pitch)',
+  );
+  const crosshairRow = makeToggleRow(
+    'ctrl-crosshair',
+    'Visual Crosshair',
+    'Centered aiming reticle during first-person play',
+  );
+
+  aimSection.appendChild(autoAimRow.row);
+  aimSection.appendChild(crosshairRow.row);
+  panel.appendChild(aimSection);
 
   doc.body.appendChild(panel);
 
@@ -204,10 +354,24 @@ export function wireControlsUI(
 
   const sync = (): void => {
     const s = bindings.getState();
-    alwaysRunInput.checked = s.alwaysRun;
-    hintEl.textContent = s.alwaysRun ? HINT_ALWAYS_RUN_ON : HINT_ALWAYS_RUN_OFF;
-    resetBtn.disabled = !s.alwaysRun;
-    if (s.alwaysRun) button!.dataset.custom = 'true';
+    alwaysRunRow.input.checked = s.alwaysRun;
+    alwaysRunRow.hintEl.textContent = s.alwaysRun ? HINT_ALWAYS_RUN_ON : HINT_ALWAYS_RUN_OFF;
+    sensInput.value = String(s.mouseSens);
+    sensVal.textContent = mouseSensitivityDisplay(s.mouseSens);
+    mouseMoveRow.input.checked = s.mouseMove;
+    verticalLookRow.input.checked = s.verticalLook;
+    invertYRow.input.checked = s.invertMouseY;
+    invertYRow.input.disabled = !s.verticalLook;
+    invertYRow.row.classList.toggle('is-disabled', !s.verticalLook);
+    invertYRow.hintEl.textContent = s.verticalLook
+      ? 'Pull back to look up'
+      : 'Requires Vertical Mouse Look';
+    autoAimRow.input.checked = s.autoAim;
+    crosshairRow.input.checked = s.crosshair;
+
+    const customized = !isDefaultState(s);
+    resetBtn.disabled = !customized;
+    if (customized) button!.dataset.custom = 'true';
     else delete button!.dataset.custom;
   };
 
@@ -264,6 +428,17 @@ export function wireControlsUI(
     }
   };
 
+  const onSensInput = (): void => {
+    const val = clampMouseSens(Number(sensInput.value));
+    bindings.setMouseSens(val);
+    sync();
+  };
+
+  const onSensPointerUp = (): void => {
+    sensInput.blur();
+    focusCanvas();
+  };
+
   // Chromium synthesizes a click with detail === 0 and focuses the input when
   // clicking the wrapping <label> text, so track pointer presses on the row.
   let pointerToggle = false;
@@ -273,22 +448,38 @@ export function wireControlsUI(
   const onRowKeyDown = (): void => {
     pointerToggle = false;
   };
-  const onAlwaysRunChange = (): void => {
-    bindings.setAlwaysRun(alwaysRunInput.checked);
-    sync();
-    if (pointerToggle) {
-      pointerToggle = false;
-      alwaysRunInput.blur();
-      focusCanvas();
-    }
-  };
-  const onAlwaysRunClick = (e: MouseEvent): void => {
-    e.stopPropagation();
-    if (e.detail > 0 || pointerToggle) {
-      pointerToggle = false;
-      alwaysRunInput.blur();
-      focusCanvas();
-    }
+
+  const bindToggle = (toggle: ToggleRow, setter: (on: boolean) => void): (() => void) => {
+    const { row, input } = toggle;
+    const onChange = (): void => {
+      setter(input.checked);
+      sync();
+      if (pointerToggle) {
+        pointerToggle = false;
+        input.blur();
+        focusCanvas();
+      }
+    };
+    const onClick = (e: MouseEvent): void => {
+      e.stopPropagation();
+      if (e.detail > 0 || pointerToggle) {
+        pointerToggle = false;
+        input.blur();
+        focusCanvas();
+      }
+    };
+    row.addEventListener('pointerdown', onRowPointerDown);
+    row.addEventListener('mousedown', onRowPointerDown);
+    row.addEventListener('keydown', onRowKeyDown);
+    input.addEventListener('change', onChange);
+    input.addEventListener('click', onClick);
+    return () => {
+      row.removeEventListener('pointerdown', onRowPointerDown);
+      row.removeEventListener('mousedown', onRowPointerDown);
+      row.removeEventListener('keydown', onRowKeyDown);
+      input.removeEventListener('change', onChange);
+      input.removeEventListener('click', onClick);
+    };
   };
 
   const onPanelKeyDown = (e: KeyboardEvent): void => {
@@ -332,11 +523,18 @@ export function wireControlsUI(
   closeBtn.addEventListener('click', onCloseClick);
   resetBtn.addEventListener('click', onResetClick);
 
-  row.addEventListener('pointerdown', onRowPointerDown);
-  row.addEventListener('mousedown', onRowPointerDown);
-  row.addEventListener('keydown', onRowKeyDown);
-  alwaysRunInput.addEventListener('change', onAlwaysRunChange);
-  alwaysRunInput.addEventListener('click', onAlwaysRunClick);
+  sensInput.addEventListener('input', onSensInput);
+  sensInput.addEventListener('change', onSensInput);
+  sensInput.addEventListener('pointerup', onSensPointerUp);
+
+  const unbindToggles = [
+    bindToggle(alwaysRunRow, (on) => bindings.setAlwaysRun(on)),
+    bindToggle(mouseMoveRow, (on) => bindings.setMouseMove(on)),
+    bindToggle(verticalLookRow, (on) => bindings.setVerticalLook(on)),
+    bindToggle(invertYRow, (on) => bindings.setInvertMouseY(on)),
+    bindToggle(autoAimRow, (on) => bindings.setAutoAim(on)),
+    bindToggle(crosshairRow, (on) => bindings.setCrosshair(on)),
+  ];
 
   doc.addEventListener('pointerdown', onDocPointerDown);
   doc.addEventListener('pointerlockchange', onDocPointerLockChange);
@@ -356,11 +554,10 @@ export function wireControlsUI(
     button!.removeEventListener('click', onButtonClick);
     closeBtn.removeEventListener('click', onCloseClick);
     resetBtn.removeEventListener('click', onResetClick);
-    row.removeEventListener('pointerdown', onRowPointerDown);
-    row.removeEventListener('mousedown', onRowPointerDown);
-    row.removeEventListener('keydown', onRowKeyDown);
-    alwaysRunInput.removeEventListener('change', onAlwaysRunChange);
-    alwaysRunInput.removeEventListener('click', onAlwaysRunClick);
+    sensInput.removeEventListener('input', onSensInput);
+    sensInput.removeEventListener('change', onSensInput);
+    sensInput.removeEventListener('pointerup', onSensPointerUp);
+    for (const unbind of unbindToggles) unbind();
     doc.removeEventListener('pointerdown', onDocPointerDown);
     doc.removeEventListener('pointerlockchange', onDocPointerLockChange);
     win.removeEventListener('keydown', onWinKeyDownCapture, true);

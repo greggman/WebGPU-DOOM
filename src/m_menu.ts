@@ -15,6 +15,12 @@ import { DEFAULT_OPTIONS, sanitizeOptions, type DoomOptions } from './options.js
 import { isModifierOnlyKey } from './attract.js';
 import { SAVE_SLOTS, SAVE_DESC_MAX } from './p_saveg.js';
 import { SK_NIGHTMARE } from './p_local.js';
+import {
+  MOUSE_SENS_DEFAULT,
+  MOUSE_SENS_STEPS,
+  clampMouseSens,
+  mouseSensitivityLabel,
+} from './mouse_controls.js';
 
 const LINEHEIGHT = 16;
 const SKULLXOFF = -32;
@@ -100,6 +106,7 @@ interface MenuItem {
     width: number;
     move: (dir: number) => void;
     set: (v: number) => void;
+    /** Optional short STCFN readout drawn to the right of the thermo bar. */
     valueText?: () => string;
   };
   indicator?: () => string;
@@ -126,6 +133,15 @@ interface ModalState {
   onYes?: () => void;
 }
 
+export interface MenuOptionsState {
+  sfxVol: number;
+  musVol: number;
+  screenSize: number;
+  mouseSens: number;
+  messagesOn: boolean;
+  detail: number;
+}
+
 export interface MenuHooks {
   newGame: (skill: number, episode?: number) => void;
   onActiveChange?: (active: boolean) => void;
@@ -141,6 +157,7 @@ export interface MenuHooks {
   setMessages?: (on: boolean) => void;
   setDetail?: (detail: number) => void;
   setGamma?: (gamma: number) => void;
+  /** Mouse sensitivity slider value, 0..20 (default 10 = 1.0X). */
   setMouseSens?: (v: number) => void;
   showMessage?: (msg: string, force?: boolean) => void;
   onOptionsChange?: (opts: DoomOptions) => void;
@@ -203,7 +220,7 @@ export class Menu {
   private sfxVol: number;
   private musVol: number;
   private screenSize: number;
-  private mouseSens = 5;
+  private mouseSens = MOUSE_SENS_DEFAULT;
   private messagesOn: boolean;
   private detail: number;
   private gamma: number;
@@ -351,9 +368,10 @@ export class Menu {
         {
           lump: 'M_MSENS', alphaKey: 'm',
           slider: {
-            value: () => this.mouseSens, width: 10,
+            value: () => this.mouseSens, width: MOUSE_SENS_STEPS,
             move: (d) => this.setSens(this.mouseSens + d),
             set: (v) => this.setSens(v),
+            valueText: () => mouseSensitivityLabel(this.mouseSens),
           },
         },
         { lump: 'M_SVOL', alphaKey: 's', action: () => this.push(this.soundDef) },
@@ -422,6 +440,14 @@ export class Menu {
   currentMessage(): string | null { return this.modal?.text ?? null; }
   slotLabels(): readonly string[] { return this.saveStrings; }
 
+  /** Mouse sensitivity slider value (0..20); owned by the top web UI, not persisted DoomOptions. */
+  get mouseSensitivity(): number { return this.mouseSens; }
+
+  /** Sync mouse sensitivity from external UI (e.g. top toolbar) without re-triggering hooks.setMouseSens. */
+  syncMouseSens(v: number): void {
+    this.mouseSens = clampMouseSens(v);
+  }
+
   getOptions(): DoomOptions {
     return {
       sfxVol: this.sfxVol,
@@ -458,7 +484,7 @@ export class Menu {
   }
 
   private setSens(v: number): void {
-    this.mouseSens = clamp(v, 0, 9);
+    this.mouseSens = clampMouseSens(v);
     this.hooks.setMouseSens?.(this.mouseSens);
   }
 

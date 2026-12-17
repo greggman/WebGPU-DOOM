@@ -948,6 +948,10 @@ export function P_DeserializeGame(wad: Wad, data: SaveGameData): DeserializedGam
     extraLight: sp.extraLight | 0,
     cmd: { forwardMove: 0, sideMove: 0, angleTurn: 0, buttons: 0 },
     refire: sp.refire | 0,
+    // View pitch and the auto-aim preference are session state, not part of the
+    // vanilla save format; game.ts re-applies the user's auto-aim setting on swap.
+    pitch: 0,
+    autoAim: true,
   };
   playerMo.player = player;
   bare.setPlayer(player);

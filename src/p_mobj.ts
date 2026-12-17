@@ -11,6 +11,7 @@ import { S_StartSound, S_StopSound } from './s_sound.js';
 import { P_SetThingPosition, P_UnsetThingPosition } from './p_blockmap.js';
 import { P_CallAction } from './p_action.js';
 import { DI_EAST, MAXPLAYERS } from './p_enemy.js';
+import { clampPitch, pitchToSlope } from './mouse_controls.js';
 import {
   ONFLOORZ, ONCEILINGZ, VIEWHEIGHT, FLOATSPEED, SK_MEDIUM, SK_NIGHTMARE,
   type PMobj, type PSector, type PLine,
@@ -314,6 +315,10 @@ export function P_ZMovement(mo: PMobj): void {
     mo.z = mo.floorZ;
 
     if (mo.flags & MF.MF_MISSILE && !(mo.flags & MF.MF_NOCLIP)) {
+      if (mo.sector?.ceilingPic === 'F_SKY1' && mo.target?.player && mo.target.player.pitch !== 0) {
+        P_RemoveMobj(mo);
+        return;
+      }
       env.explodeMissile(mo);
       return;
     }
@@ -334,6 +339,10 @@ export function P_ZMovement(mo: PMobj): void {
     }
 
     if (mo.flags & MF.MF_MISSILE && !(mo.flags & MF.MF_NOCLIP)) {
+      if (mo.sector?.ceilingPic === 'F_SKY1' && mo.target?.player && mo.target.player.pitch !== 0) {
+        P_RemoveMobj(mo);
+        return;
+      }
       env.explodeMissile(mo);
       return;
     }
@@ -494,7 +503,7 @@ export function P_SpawnMissile(source: PMobj, dest: PMobj, type: number): PMobj 
 }
 
 export interface MissileEnv {
-  aimLineAttack: (t1: PMobj, angle: number, distance: number) => number;
+  aimLineAttack: (t1: PMobj, angle: number, distance: number, baseSlope?: number) => number;
   lineTarget: () => PMobj | null;
 }
 let missileEnv: MissileEnv;
@@ -502,23 +511,34 @@ export function P_SetMissileEnv(e: MissileEnv): void {
   missileEnv = e;
 }
 
-/** P_SpawnPlayerMissile: autoaims like the hitscan weapons do. */
+/** P_SpawnPlayerMissile: autoaims like hitscans when autoAim is ON, or fires strictly along player aim when OFF. */
 export function P_SpawnPlayerMissile(source: PMobj, type: number): PMobj {
-  let an = source.angle;
-  let slope = missileEnv.aimLineAttack(source, an, 16 * 64 * FRACUNIT);
+  const player = source.player;
+  const autoAim = player ? player.autoAim !== false : true;
+  const pitch = player ? player.pitch : 0;
+  const baseSlope = pitch !== 0 ? pitchToSlope(pitch) : 0;
 
-  if (!missileEnv.lineTarget()) {
-    an = (an + (1 << 26)) >>> 0;
-    slope = missileEnv.aimLineAttack(source, an, 16 * 64 * FRACUNIT);
+  let an = source.angle;
+  let slope = baseSlope;
+  let locked = false;
+
+  if (autoAim) {
+    slope = missileEnv.aimLineAttack(source, an, 16 * 64 * FRACUNIT, baseSlope);
+
     if (!missileEnv.lineTarget()) {
-      an = (an - (2 << 26)) >>> 0;
-      slope = missileEnv.aimLineAttack(source, an, 16 * 64 * FRACUNIT);
+      an = (an + (1 << 26)) >>> 0;
+      slope = missileEnv.aimLineAttack(source, an, 16 * 64 * FRACUNIT, baseSlope);
+      if (!missileEnv.lineTarget()) {
+        an = (an - (2 << 26)) >>> 0;
+        slope = missileEnv.aimLineAttack(source, an, 16 * 64 * FRACUNIT, baseSlope);
+      }
+      if (!missileEnv.lineTarget()) {
+        // Nothing to lock onto: fire straight ahead along the player's current pitch.
+        an = source.angle;
+        slope = baseSlope;
+      }
     }
-    if (!missileEnv.lineTarget()) {
-      // Nothing to lock onto: fire dead level, straight ahead.
-      an = source.angle;
-      slope = 0;
-    }
+    locked = !!missileEnv.lineTarget();
   }
 
   const th = P_SpawnMobj(source.x, source.y, (source.z + 4 * 8 * FRACUNIT) | 0, type);
@@ -527,9 +547,21 @@ export function P_SpawnPlayerMissile(source: PMobj, type: number): PMobj {
   th.angle = an;
   const fine = (an >>> ANGLETOFINESHIFT) & FINEMASK;
   const speed = mobjInfo[type].speed;
-  th.momx = FixedMul(speed, finecosine[fine]);
-  th.momy = FixedMul(speed, finesine[fine]);
-  th.momz = FixedMul(speed, slope);
+
+  if (pitch === 0) {
+    // Exact vanilla velocity calculation when level (preserves bit-exact demo sync).
+    th.momx = FixedMul(speed, finecosine[fine]);
+    th.momy = FixedMul(speed, finesine[fine]);
+    th.momz = FixedMul(speed, slope);
+  } else {
+    // True 3D velocity vector when pitched so steep projectiles keep exact speed
+    // and travel strictly along the aimed direction.
+    const aimAngle = locked ? Math.atan(slope / FRACUNIT) : clampPitch(pitch);
+    const horizSpeed = Math.round(speed * Math.cos(aimAngle)) | 0;
+    th.momx = FixedMul(horizSpeed, finecosine[fine]);
+    th.momy = FixedMul(horizSpeed, finesine[fine]);
+    th.momz = Math.round(speed * Math.sin(aimAngle)) | 0;
+  }
 
   P_CheckMissileSpawn(th);
   return th;

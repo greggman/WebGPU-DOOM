@@ -209,6 +209,10 @@ export function P_DeathThink(player: PPlayer, levelTime: number): void {
   if (player.viewHeight > 6 * FRACUNIT) player.viewHeight = (player.viewHeight - FRACUNIT) | 0;
   if (player.viewHeight < 6 * FRACUNIT) player.viewHeight = 6 * FRACUNIT;
   player.deltaViewHeight = 0;
+  if (player.pitch !== 0) {
+    player.pitch *= 0.85;
+    if (Math.abs(player.pitch) < 0.005) player.pitch = 0;
+  }
   onGround = mo.z <= mo.floorZ;
   P_CalcHeight(player, levelTime);
 

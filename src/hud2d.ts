@@ -126,6 +126,9 @@ export interface Quad {
   fuzz?: boolean;
   /** Optional bottom clip Y in 320x200 virtual space (e.g. 168 above STBAR). */
   clipBottom?: number;
+  /** Optional override draw size in 320x200 virtual space (e.g. aspect-corrected crosshair). */
+  w?: number;
+  h?: number;
 }
 
 export function createHud2D(
@@ -306,12 +309,14 @@ export function createHud2D(
         const layer = layerOf.get(q.name);
         const img = patchOf.get(q.name);
         if (layer === undefined || !img) continue;
-        // patch offsets anchor the graphic — weapon sprites and digits use them.
+        // patch offsets anchor the graphic — weapon sprites, digits and centred overlays use them.
+        const w = q.w ?? img.width;
+        const h = q.h ?? img.height;
         const clipped = clipHudQuad(
-          q.x - img.leftOffset,
-          q.y - img.topOffset,
-          img.width,
-          img.height,
+          q.x - img.leftOffset * (w / img.width),
+          q.y - img.topOffset * (h / img.height),
+          w,
+          h,
           q.clipBottom,
         );
         if (!clipped) continue;

@@ -20,8 +20,8 @@ import {
 import { P_SetThingPosition, P_UnsetThingPosition, P_BlockThingsIterator } from './p_blockmap.js';
 import {
   P_SetMapLevel, P_CheckPosition, P_TryMove, P_SlideMove, P_ChangeSector, P_TakeSpecHits,
-  P_AimLineAttack, P_LineAttack, P_SetShootEnv, P_RadiusAttack, P_TeleportMove,
-  lineTarget, ceilingLine, floatOk, tmFloorZ,
+  P_AimLineAttack, P_LineAttack, P_TraceLineTarget, P_SetShootEnv, P_RadiusAttack, P_TeleportMove,
+  lineTarget, lastShootTarget, ceilingLine, floatOk, tmFloorZ,
 } from './p_map.js';
 import { P_SetTeleportEnv, EV_Teleport } from './p_telept.js';
 import {
@@ -418,6 +418,8 @@ export function G_SetupEmptyLevel(
     aimLineAttack: P_AimLineAttack,
     lineAttack: P_LineAttack,
     lineTarget: () => lineTarget,
+    lastShootTarget: () => lastShootTarget,
+    traceLineTarget: P_TraceLineTarget,
     spawnPlayerMissile: P_SpawnPlayerMissile,
     spawnMobj: P_SpawnMobj,
     damageMobj: P_DamageMobj,
@@ -580,6 +582,8 @@ export function G_LoadLevel(
     cmd: { forwardMove: 0, sideMove: 0, angleTurn: 0, buttons: 0 },
     refire: 0,
     useDown: false,
+    pitch: 0,
+    autoAim: true,
   };
   bare.setPlayer(player);
   mo.player = player;

@@ -12,7 +12,7 @@ import { FRACUNIT } from './m_fixed.js';
 import { resolveAnims, type LayerAnim } from './p_anim.js';
 import { LIGHT_MOD_FLAT, wallFakeContrast } from './lighting.js';
 import {
-  classifySurfaces, switchTextures, packSurface, SPC_MOVING, SPC_SWITCH, SPC_FLOOR_ONLY,
+  classifySurfaces, switchTextures, packSurface, isLiquidFlat, SPC_MOVING, SPC_SWITCH, SPC_FLOOR_ONLY,
   SURF_FLOOR, SURF_CEILING, SURF_WALL_UPPER, SURF_WALL_MIDDLE, SURF_WALL_LOWER, SURF_WALL_SOLID,
   type SurfaceClass,
 } from './surfaceid.js';
@@ -279,7 +279,7 @@ export function buildLevelGeometry(
       }
       const layer = flatLayerOf.get(pic); // pre-registered by buildGeoCache
       if (layer === undefined) continue;
-      const meta = packSurface(kind, flags);
+      const meta = packSurface(kind, flags, kind === SURF_FLOOR && isLiquidFlat(pic));
 
       // The cell is convex by construction, so a fan needs no triangulator.
       for (let k = 1; k < poly.length - 1; k++) {

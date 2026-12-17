@@ -4,6 +4,7 @@ import type { PostEffect } from './effect.js';
 // the WGSL port inlines it as constants.
 export const gameboyClassic: PostEffect = {
   name: 'Gameboy Classic',
+  scope: 'screen',
   author: 'jilski',
   authorUrl: 'https://www.shadertoy.com/user/jilski',
   src: 'https://www.shadertoy.com/view/MdyfDR',

@@ -16,9 +16,21 @@
 // verbatim (`iResolution`, `texture2D(iChannel0, uv)`), so the originals paste
 // in with minimal edits.
 
+/** Whether a filter operates globally on the whole viewport ('screen') or can
+ *  be applied independently to individual object/surface categories ('surface'). */
+export type EffectScope = 'screen' | 'surface';
+
 export interface PostEffect {
   /** Shown in the toolbar dropdown and accepted by ?pp=<name>. */
   name: string;
+  /** Whole-screen post-process ('screen') vs per-object/surface shader ('surface').
+   *  Omitted only on the identity 'none' passthrough. */
+  scope?: EffectScope;
+  /** For 'surface' effects: whether applying the effect via "All Surfaces" or a
+   *  legacy ?pp=<name> URL also targets 2D overlay categories (weapons / HUD).
+   *  Defaults to true; set false for 3D world-space shaders (e.g. matrix, chrome)
+   *  whose full-scene look leaves HUD/weapons clean unless explicitly overridden. */
+  defaultOnOverlay?: boolean;
   author?: string;
   authorUrl?: string;
   /** Where the shader came from. */

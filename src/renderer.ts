@@ -123,8 +123,16 @@ export interface Renderer {
   /** Level geometry with live sector light and the animation redirect. */
   drawWorld(mvp: Float32Array, paletteRow: number, fixedMap: number, extralight: number,
     sectorLight: Float32Array<ArrayBuffer>, texTrans: Uint32Array<ArrayBuffer>): void;
-  /** Billboards. `instances` holds count*SPRITE_FLOATS; cameraRight orients them. */
-  drawSprites(instances: Float32Array<ArrayBuffer>, count: number, cameraRight: number[]): void;
+  /** Billboards. `instances` holds (opaqueCount + fuzzCount)*SPRITE_FLOATS:
+   *  opaque sprites first, followed by MF_SHADOW fuzz sprites sorted back-to-front.
+   *  `cameraRight` orients quads; `fuzzTick` (35Hz leveltime) drives fuzz animation. */
+  drawSprites(
+    instances: Float32Array<ArrayBuffer>,
+    opaqueCount: number,
+    fuzzCount: number,
+    cameraRight: number[],
+    fuzzTick: number,
+  ): void;
   /** The overhead automap, replacing the 3D view. */
   drawAutomap(): void;
   /** A batch of 320x200 HUD quads with a palette-tint row. */

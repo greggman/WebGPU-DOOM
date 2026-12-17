@@ -278,7 +278,11 @@ export function G_SetupEmptyLevel(
   P_SetCeilingLevelTime(P_LevelTime);
   P_SetSightLevel(sim);
   P_SetDoorLevel(sim);
-  P_SetTeleportEnv(sim, { teleportMove: P_TeleportMove, spawnMobj: P_SpawnMobj });
+  P_SetTeleportEnv(sim, {
+    teleportMove: P_TeleportMove,
+    spawnMobj: P_SpawnMobj,
+    sectorOfSubSector: (ss) => sim.sectors[sectorOfSS(ss)],
+  });
   P_SetSpecEnv({
     exitLevel: (secret) => { exitRequested = secret ? 'secret' : 'normal'; },
     teleport: EV_Teleport,

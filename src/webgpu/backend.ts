@@ -116,9 +116,13 @@ export async function createWebGPUBackend(
     label: 'sprite-instances', size: MAX_SPRITES * INSTANCE_STRIDE,
     usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
   });
-  const camScratch = new Float32Array(4);
+  const camScratch = new ArrayBuffer(16);
+  const camF32 = new Float32Array(camScratch, 0, 3);
+  const camU32 = new Uint32Array(camScratch, 12, 1);
 
   let depth: GPUTexture | null = null;
+  let fuzzBg: GPUTexture | null = null;
+  let fuzzBgBindGroup: GPUBindGroup | null = null;
   let gColor: GPUTexture | null = null;   // post-process only
   let gNd: GPUTexture | null = null;      // post-process only: normal.xyz, depth.w
   let gUV: GPUTexture | null = null;      // post-process only: surface uv.xy
@@ -133,11 +137,22 @@ export async function createWebGPUBackend(
     height = canvas.height = Math.max(1, Math.floor(canvas.clientHeight * dpr));
     depth?.destroy();
     depth = device.createTexture({ size: [width, height], format: 'depth24plus', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    fuzzBg?.destroy();
+    fuzzBg = device.createTexture({
+      label: 'fuzz-bg',
+      size: [width, height],
+      format,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    fuzzBgBindGroup = device.createBindGroup({
+      layout: spritePass.fuzzLayout,
+      entries: [{ binding: 0, resource: fuzzBg.createView() }],
+    });
     wipe.resize(width, height);
     if (postprocess) {
       gColor?.destroy(); gNd?.destroy(); gUV?.destroy();
       const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
-      gColor = device.createTexture({ size: [width, height], format, usage });
+      gColor = device.createTexture({ size: [width, height], format, usage: usage | GPUTextureUsage.COPY_SRC });
       gNd = device.createTexture({ size: [width, height], format: GBUFFER_FORMAT, usage });
       gUV = device.createTexture({ size: [width, height], format: GUV_FORMAT, usage });
       postprocess.setInputs(gColor.createView(), gNd.createView(), gUV.createView());
@@ -288,13 +303,43 @@ export async function createWebGPUBackend(
       rp!.setPipeline(pass.pipeline); rp!.setBindGroup(0, gpu!.bindGroup);
       rp!.setVertexBuffer(0, gpu!.vbo); rp!.draw(gpu!.count);
     },
-    drawSprites(instances, count, cameraRight) {
-      if (count <= 0) return;
-      camScratch.set(cameraRight, 0);
+    drawSprites(instances, opaqueCount, fuzzCount, cameraRight, fuzzTick) {
+      const total = opaqueCount + fuzzCount;
+      if (total <= 0) return;
+      camF32.set(cameraRight, 0);
+      camU32[0] = fuzzTick >>> 0;
       device.queue.writeBuffer(spritePass.camera, 0, camScratch);
-      device.queue.writeBuffer(instanceBuf, 0, instances, 0, count * (INSTANCE_STRIDE / 4));
-      rp!.setPipeline(spritePass.pipeline); rp!.setBindGroup(0, gpu!.spriteBindGroup);
-      rp!.setVertexBuffer(0, instanceBuf); rp!.draw(6, count);
+      device.queue.writeBuffer(instanceBuf, 0, instances, 0, total * (INSTANCE_STRIDE / 4));
+      if (opaqueCount > 0) {
+        rp!.setPipeline(spritePass.pipeline);
+        rp!.setBindGroup(0, gpu!.spriteBindGroup);
+        rp!.setVertexBuffer(0, instanceBuf);
+        rp!.draw(6, opaqueCount);
+      }
+      if (fuzzCount > 0) {
+        // Snapshot the rendered opaque scene (sky + world + opaque sprites),
+        // then draw MF_SHADOW fuzz sprites with depth-write disabled so they
+        // refract what is behind them without ever clipping/erasing actors.
+        rp!.end();
+        const sceneSrc = postprocess ? gColor! : wipe.sceneTexture();
+        enc!.copyTextureToTexture({ texture: sceneSrc }, { texture: fuzzBg! }, [width, height]);
+        const colorAttachments: GPURenderPassColorAttachment[] = postprocess
+          ? [
+              { view: gColor!.createView(), loadOp: 'load', storeOp: 'store' },
+              { view: gNd!.createView(), loadOp: 'load', storeOp: 'store' },
+              { view: gUV!.createView(), loadOp: 'load', storeOp: 'store' },
+            ]
+          : [{ view: wipe.sceneView(), loadOp: 'load', storeOp: 'store' }];
+        rp = enc!.beginRenderPass({
+          colorAttachments,
+          depthStencilAttachment: { view: depth!.createView(), depthLoadOp: 'load', depthStoreOp: 'store' },
+        });
+        rp.setPipeline(spritePass.fuzzPipeline);
+        rp.setBindGroup(0, gpu!.spriteBindGroup);
+        rp.setBindGroup(1, fuzzBgBindGroup!);
+        rp.setVertexBuffer(0, instanceBuf, opaqueCount * INSTANCE_STRIDE);
+        rp.draw(6, fuzzCount);
+      }
     },
     drawAutomap: () => automapCtl.draw(rp!),
     drawHud: (quads, paletteRow) => hud.draw(rp!, quads, paletteRow),

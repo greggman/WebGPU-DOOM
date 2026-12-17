@@ -8,6 +8,8 @@
 // neighbours. Order matters because every thinker that draws P_Random moves the
 // shared sequence — reorder them and demos desync.
 
+import type { PMobj } from './p_local.js';
+
 export interface Thinker {
   /** Set instead of splicing, so removal during a tic can't disturb the walk. */
   removed: boolean;
@@ -15,6 +17,8 @@ export interface Thinker {
   tick: (() => void) | null;
   /** Optional serialization tag (kind + owning state object) for p_saveg.ts. */
   save?: { kind: string; data: unknown };
+  /** Set for mobj thinkers (mirrors vanilla where thinker_t is embedded in mobj_t). */
+  mobj?: PMobj;
 }
 
 let thinkers: Thinker[] = [];

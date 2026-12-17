@@ -8,7 +8,7 @@
 import { Wad } from './wad.js';
 import { loadTextures } from './textures.js';
 import { buildLevelGeometry, mapYToWorldZ, syncMapSectors } from './level.js';
-import { initSpriteDefs, spriteRotation } from './sprites.js';
+import { initSpriteDefs, buildSpriteList, isRenderableMobj } from './sprites.js';
 import { perspective, lookAt, multiply } from './mat4.js';
 import { type Quad } from './hud2d.js';
 import { createIntermission, parTimeForMap, nextMapName, intermissionPercent } from './wi_stuff.js';
@@ -59,9 +59,8 @@ import type { PPlayer } from './p_local.js';
 import { P_Ticker, P_LevelTime } from './p_ticker.js';
 import { updateAnimTranslation } from './p_anim.js';
 import { FRACUNIT } from './m_fixed.js';
-import { sprNames, states, mobjInfo } from './info.js';
 import { SPRITE_FLOATS, type Renderer } from './renderer.js';
-import { SID_ENEMY, SID_POWERUP, SID_EFFECT, SID_WEAPON } from './spriteid.js';
+import { SID_WEAPON } from './spriteid.js';
 
 declare let Stats: any;
 const stats = new Stats();
@@ -779,53 +778,25 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   // --- sprites -------------------------------------------------------------
   const missingWarned = new Set<number>();
 
-  function buildSprites(viewX: number, viewY: number): number {
-    const { sim } = cur.level;
-    let n = 0;
-    for (const sec of sim.sectors) {
-      let mo = sec.thingList;
-      while (mo) {
-        if (n >= MAX_SPRITES) break;
-        if (mo.player) { mo = mo.snext; continue; } // don't draw yourself
-        const st = states[mo.state];
-        const def = spriteDefs.get(sprNames[st.sprite]);
-        const sf = def?.frames[st.frame];
-        if (!sf) { mo = mo.snext; continue; }
-
-        const rot = sf.rotate
-          ? spriteRotation(mo.angle / 4294967296 * Math.PI * 2, Math.atan2(mo.y - viewY, mo.x - viewX))
-          : 0;
-        const lump = sf.lump[rot];
-        const layer = lump >= 0 ? renderer.spriteLayerOf(wad.lumps[lump].name) : undefined;
-        if (layer === undefined) {
-          // A frame with no atlas layer used to just vanish — which reads as
-          // flicker, not as a bug. Say so once per lump instead.
-          if (lump >= 0 && !missingWarned.has(lump)) {
-            missingWarned.add(lump);
-            console.warn(`sprite lump ${wad.lumps[lump].name} has no atlas layer — frame will not draw`);
-          }
-          mo = mo.snext;
-          continue;
+  function buildSprites(viewX: number, viewY: number): { opaqueCount: number; fuzzCount: number } {
+    return buildSpriteList(
+      cur.level.sim.sectors,
+      spriteDefs,
+      wad,
+      (name) => renderer.spriteLayerOf(name),
+      viewX,
+      viewY,
+      instances,
+      MAX_SPRITES,
+      (lump, name) => {
+        // A frame with no atlas layer used to just vanish — which reads as
+        // flicker, not as a bug. Say so once per lump instead.
+        if (!missingWarned.has(lump)) {
+          missingWarned.add(lump);
+          console.warn(`sprite lump ${name} has no atlas layer — frame will not draw`);
         }
-
-        const o = n * 6;
-        instances[o + 0] = mo.x / FRACUNIT;
-        instances[o + 1] = mo.z / FRACUNIT;
-        instances[o + 2] = mapYToWorldZ(mo.y / FRACUNIT);
-        instances[o + 3] = layer;
-        // flags field (packed into a f32, all integer, < 2^24 so exact):
-        //   bit 0     = mirrored, bit 1 = MF_SHADOW (spectre fuzz)
-        //   bits 2-4  = G-buffer category (SID_*) for post-process recolouring
-        //   bits 5-7  = sprite rotation 0..7 (which of the 8 facings is shown)
-        //   bits 8-15 = mobj type (MT_*, ~0..137) for per-type effects
-        const sid = mo.flags & MF.MF_COUNTKILL ? SID_ENEMY : mo.flags & MF.MF_SPECIAL ? SID_POWERUP : SID_EFFECT;
-        instances[o + 4] = (sf.flip[rot] ? 1 : 0) | ((mo.flags & MF.MF_SHADOW) ? 2 : 0) | (sid << 2) | (rot << 5) | (mo.type << 8);
-        instances[o + 5] = st.fullbright ? -1 : Math.max(0, Math.min(15, (mo.sector?.lightLevel ?? 255) >> 4));
-        n++;
-        mo = mo.snext;
-      }
-    }
-    return n; // the render loop uploads `instances` via renderer.drawSprites
+      },
+    );
   }
 
   // --- frame ---------------------------------------------------------------
@@ -1046,13 +1017,19 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     // Feed the camera to the post-process pass so effects can reconstruct world
     // position from depth (iWorldPos). tanHalfY already folds in the aspect.
     renderer.postProcess?.setCamera(eye, right, up, fwd, Math.tan(FOV_X / 2), tanHalfY);
-    const spriteCount = buildSprites(mo.x, mo.y);
+    const { opaqueCount, fuzzCount } = buildSprites(mo.x, mo.y);
 
     // Automap: build its lines from the live level. The mobj walk is lazy — only
-    // used with iddt.
+    // used with iddt; skip S_NULL/MF_NOSECTOR markers (e.g. MT_TELEPORTMAN).
     if (renderer.automap.active) {
       renderer.automap.prepare(sim.lines, mo, (function* () {
-        for (const sec of sim.sectors) { let m = sec.thingList; while (m) { yield m; m = m.snext; } }
+        for (const sec of sim.sectors) {
+          let m = sec.thingList;
+          while (m) {
+            if (isRenderableMobj(m)) yield m;
+            m = m.snext;
+          }
+        }
       })(), aspect, player.powers[4 /* pw_allmap */] > 0, statusBarVisible,
         sim.source.blockMap.originX, sim.source.blockMap.originY);
     }
@@ -1091,7 +1068,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
 
         if (!devMagenta) renderer.drawSky(right, up, fwd, drawTanHalfY, drawAspect, cur.geo.skyLayer);
         renderer.drawWorld(drawMvp, paletteRow(player), fixedMap, player.extraLight, sectorLight, texTrans);
-        if (spriteCount > 0) renderer.drawSprites(instances, spriteCount, right);
+        if (opaqueCount + fuzzCount > 0) renderer.drawSprites(instances, opaqueCount, fuzzCount, right, P_LevelTime());
 
         // The player's weapon: both overlays (gun, then flash) at their psprite
         // position. sx/sy are fixed_t; the patch offsets are applied inside the

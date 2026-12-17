@@ -14,7 +14,7 @@ import type { WebGL2PostProcessFactory } from './postprocess.js';
 import { decodePatch, decodeFlat, type IndexedImage } from '../patch.js';
 import { buildPaletteRGBA } from '../palette.js';
 import { spriteTextures } from '../things.js';
-import { initSpriteDefs } from '../sprites.js';
+import { initSpriteDefs, FUZZ_DY, FUZZ_DARKEN } from '../sprites.js';
 import { statusBarLumps, weaponSpriteLumps, fontLumps } from '../st_stuff.js';
 import { menuLumps } from '../m_menu.js';
 import { wiLumps } from '../wi_stuff.js';
@@ -107,13 +107,12 @@ precision highp float;
 layout(location=0) in vec3 a_pos; layout(location=1) in float a_layer;
 layout(location=2) in float a_flip; layout(location=3) in float a_light;
 uniform mat4 u_mvp; uniform vec3 u_camRight; uniform sampler2D u_texInfo;
-out vec2 v_uv; flat out float v_light; out float v_depth; flat out int v_layer; flat out int v_shadow;
+out vec2 v_uv; flat out float v_light; out float v_depth; flat out int v_layer;
 ${gb ? 'flat out vec3 v_nrm; flat out int v_meta; flat out int v_type;' : ''}
 void main(){
   vec4 info=texelFetch(u_texInfo,ivec2(int(a_layer),0),0);
   vec2 size=info.xy; float leftOff=info.z, topOff=info.w;
-  float lift=max(0.0,size.y-topOff);
-  float top=a_pos.y+topOff+lift, bottom=top-size.y, left=-leftOff, right=left+size.x;
+  float top=a_pos.y+topOff, bottom=top-size.y, left=-leftOff, right=left+size.x;
   ivec2 corners[6]=ivec2[6](ivec2(0,0),ivec2(1,0),ivec2(1,1),ivec2(0,0),ivec2(1,1),ivec2(0,1));
   ivec2 cs=corners[gl_VertexID];
   int flags=int(a_flip);
@@ -122,7 +121,7 @@ void main(){
   float x=cs.x==1?right:left; float y=cs.y==1?bottom:top;
   vec3 world=vec3(a_pos.x,0.0,a_pos.z)+u_camRight*x+vec3(0.0,y,0.0);
   vec4 c=u_mvp*vec4(world,1.0); gl_Position=c;
-  v_uv=uv; v_light=a_light; v_depth=c.w; v_layer=int(a_layer); v_shadow=(flags>>1)&1;
+  v_uv=uv; v_light=a_light; v_depth=c.w; v_layer=int(a_layer);
   ${gb ? 'v_nrm=normalize(cross(u_camRight, vec3(0.0,1.0,0.0))); v_meta=((flags>>2)&7) | ((flags&1)<<3) | (((flags>>5)&7)<<4); v_type=(flags>>8)&255;' : ''}  // unit normal; category/type/flip -> rgba16uint meta
 }`;
 
@@ -130,7 +129,7 @@ const SPRITE_FS = (gb: boolean): string => `#version 300 es
 precision highp float; precision highp int; precision highp usampler2DArray; precision highp usampler2D;
 uniform highp usampler2DArray u_atlas; uniform sampler2D u_texInfo; uniform highp usampler2D u_colormap;
 uniform sampler2D u_palette; uniform int u_fixedMap; uniform int u_paletteRow; uniform float u_extralight;
-in vec2 v_uv; flat in float v_light; in float v_depth; flat in int v_layer; flat in int v_shadow; ${gbDecl(gb)}
+in vec2 v_uv; flat in float v_light; in float v_depth; flat in int v_layer; ${gbDecl(gb)}
 ${gb ? 'flat in vec3 v_nrm; flat in int v_meta; flat in int v_type;' : ''}
 void main(){
   vec2 size=texelFetch(u_texInfo,ivec2(v_layer,0),0).xy;
@@ -145,16 +144,36 @@ void main(){
     int j=int(clamp(floor(2560.0/max(v_depth,1.0)),0.0,47.0));
     row=clamp((15-lightnum)*4-(j/2),0,31);
   }
-  if(v_shadow!=0){
-    int dark=min(row+12,31);
-    uint remap=texelFetch(u_colormap,ivec2(int(idx.r),dark),0).r;
-    vec3 rgb=texelFetch(u_palette,ivec2(int(remap),u_paletteRow),0).rgb;
-    ivec2 p=ivec2(gl_FragCoord.xy);
-    float shimmer=((p.x+p.y)&1)==0?0.18:0.0;
-    fragColor=vec4(rgb,0.34+shimmer); ${gb ? 'o_nd=vec4(v_nrm, v_depth); o_meta=uvec4(uvec2(clamp(v_uv,0.0,1.0)*65535.0), uint(v_type), uint(v_meta));' : ''} return;
-  }
   uint remap=texelFetch(u_colormap,ivec2(int(idx.r),row),0).r;
   fragColor=vec4(texelFetch(u_palette,ivec2(int(remap),u_paletteRow),0).rgb,1.0);
+  ${gb ? 'o_nd=vec4(v_nrm, v_depth); o_meta=uvec4(uvec2(clamp(v_uv,0.0,1.0)*65535.0), uint(v_type), uint(v_meta));' : ''}
+}`;
+
+const SPRITE_FUZZ_FS = (gb: boolean): string => `#version 300 es
+precision highp float; precision highp int; precision highp usampler2DArray;
+uniform highp usampler2DArray u_atlas; uniform sampler2D u_texInfo;
+uniform sampler2D u_fuzzBg; uniform int u_fuzzTick;
+in vec2 v_uv; flat in float v_light; in float v_depth; flat in int v_layer; ${gbDecl(gb)}
+${gb ? 'flat in vec3 v_nrm; flat in int v_meta; flat in int v_type;' : ''}
+const int FUZZ_DY[50] = int[50](${FUZZ_DY.join(', ')});
+const float FUZZ_DARKEN[50] = float[50](${FUZZ_DARKEN.join(', ')});
+void main(){
+  vec2 size=texelFetch(u_texInfo,ivec2(v_layer,0),0).xy;
+  ivec2 texel=ivec2(clamp(v_uv*size,vec2(0.0),size-vec2(1.0)));
+  uvec2 idx=texelFetch(u_atlas,ivec3(texel,v_layer),0).rg;
+  if(idx.g==0u) discard;
+  ivec2 texSize=textureSize(u_fuzzBg,0);
+  float cellSize=max(1.0,float(texSize.y)/200.0);
+  uint vx=uint(max(0.0,gl_FragCoord.x)/cellSize);
+  uint vy=uint(max(0.0,float(texSize.y)-gl_FragCoord.y)/cellSize);
+  uint colHash=(vx*1664525u+1013904223u)^(uint(u_fuzzTick)*2246822519u);
+  uint phase=(colHash^(colHash>>16u))%50u;
+  int fuzzIdx=int((vy+phase)%50u);
+  int dyPx=int(round(float(FUZZ_DY[fuzzIdx])*cellSize));
+  int px=clamp(int(gl_FragCoord.x),0,texSize.x-1);
+  int py=clamp(int(gl_FragCoord.y)-dyPx,0,texSize.y-1);
+  vec3 bg=texelFetch(u_fuzzBg,ivec2(px,py),0).rgb;
+  fragColor=vec4(bg*FUZZ_DARKEN[fuzzIdx],1.0);
   ${gb ? 'o_nd=vec4(v_nrm, v_depth); o_meta=uvec4(uvec2(clamp(v_uv,0.0,1.0)*65535.0), uint(v_type), uint(v_meta));' : ''}
 }`;
 
@@ -200,10 +219,6 @@ export function createWebGL2Backend(
   if (gb && !gl.getExtension('EXT_color_buffer_float')) {
     console.warn('EXT_color_buffer_float unavailable — post-process G-buffer may fail');
   }
-  // Per-draw-buffer blend control. WebGL2's global BLEND enable would blend the
-  // sprite pass's normal/depth MRT target too (depth is that target's .a, so
-  // SRC_ALPHA blending corrupts it); this lets us blend only the colour target.
-  const drawBuffersIndexed = gb ? gl.getExtension('OES_draw_buffers_indexed') : null;
 
   // Every atlas is tightly packed with no per-row padding. The default
   // UNPACK_ALIGNMENT of 4 would corrupt any RG8UI patch of odd width (row =
@@ -223,6 +238,7 @@ export function createWebGL2Backend(
   const worldProg = createProgram(gl, WORLD_VS(gb), WORLD_FS(gb));
   const skyProg = createProgram(gl, SKY_VS, SKY_FS(gb));
   const spriteProg = createProgram(gl, SPRITE_VS(gb), SPRITE_FS(gb));
+  const spriteFuzzProg = createProgram(gl, SPRITE_VS(gb), SPRITE_FUZZ_FS(gb));
   const hudProg = createProgram(gl, HUD_VS, HUD_FS(gb));
   const U = (p: WebGLProgram, n: string): WebGLUniformLocation | null => gl.getUniformLocation(p, n);
 
@@ -287,6 +303,8 @@ export function createWebGL2Backend(
   // Post-process G-buffer: colour + normal/depth, both sampled by the filter.
   let gFbo: WebGLFramebuffer | null = null;
   let gColorTex: WebGLTexture | null = null, gNdTex: WebGLTexture | null = null, gUvTex: WebGLTexture | null = null, gDepthRb: WebGLRenderbuffer | null = null;
+  // Snapshot of the rendered opaque scene colour, sampled by MF_SHADOW fuzz sprites.
+  let fuzzBgTex: WebGLTexture | null = null;
 
   const emptyVao = gl.createVertexArray()!;
   const spriteVao = gl.createVertexArray()!;
@@ -310,6 +328,8 @@ export function createWebGL2Backend(
     width = canvas.width = Math.max(1, Math.floor(canvas.clientWidth * dpr));
     height = canvas.height = Math.max(1, Math.floor(canvas.clientHeight * dpr));
     wipe.resize(width, height);
+    if (fuzzBgTex) gl.deleteTexture(fuzzBgTex);
+    fuzzBgTex = makeColorTex(gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, gl.NEAREST);
     if (postprocess) {
       if (gColorTex) gl.deleteTexture(gColorTex);
       if (gNdTex) gl.deleteTexture(gNdTex);
@@ -467,39 +487,56 @@ export function createWebGL2Backend(
       gl.bindVertexArray(worldVao); gl.drawArrays(gl.TRIANGLES, 0, vertexCount);
       lastMvp = mvp; lastPalRow = paletteRow; lastFixed = fixedMap; lastExtra = extralight;
     },
-    drawSprites(inst, count, cameraRight) {
-      if (count <= 0) return;
+    drawSprites(inst, opaqueCount, fuzzCount, cameraRight, fuzzTick) {
+      const total = opaqueCount + fuzzCount;
+      if (total <= 0) return;
       gl.bindVertexArray(spriteVao); gl.bindBuffer(gl.ARRAY_BUFFER, spriteVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, inst.subarray(0, count * 6), gl.DYNAMIC_DRAW);
+      gl.bufferData(gl.ARRAY_BUFFER, inst.subarray(0, total * 6), gl.DYNAMIC_DRAW);
       for (let i = 0; i < 4; i++) { gl.enableVertexAttribArray(i); gl.vertexAttribDivisor(i, 1); }
-      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
-      gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 24, 12);
-      gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 24, 16);
-      gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 24, 20);
-      gl.enable(gl.DEPTH_TEST); gl.depthMask(true);
-      if (drawBuffersIndexed) {
-        // Blend the colour target (0) for spectre-fuzz translucency; leave the
-        // normal/depth (1) and uv (2) targets unblended so their data stays intact.
-        drawBuffersIndexed.enableiOES(gl.BLEND, 0);
-        drawBuffersIndexed.disableiOES(gl.BLEND, 1);
-        drawBuffersIndexed.disableiOES(gl.BLEND, 2);
-        gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-      } else if (gb) {
-        // No per-buffer blend: keep depth/normal correct by drawing opaque (fuzz
-        // sprites lose translucency).
-        gl.disable(gl.BLEND);
-      } else {
-        gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+
+      if (opaqueCount > 0) {
+        gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+        gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 24, 12);
+        gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 24, 16);
+        gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 24, 20);
+        gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(true); gl.disable(gl.BLEND);
+        gl.useProgram(spriteProg);
+        gl.uniformMatrix4fv(U(spriteProg, 'u_mvp'), false, lastMvp);
+        gl.uniform3fv(U(spriteProg, 'u_camRight'), cameraRight);
+        gl.uniform1i(U(spriteProg, 'u_fixedMap'), lastFixed); gl.uniform1i(U(spriteProg, 'u_paletteRow'), lastPalRow); gl.uniform1f(U(spriteProg, 'u_extralight'), lastExtra);
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas); gl.uniform1i(U(spriteProg, 'u_atlas'), 0);
+        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texInfo); gl.uniform1i(U(spriteProg, 'u_texInfo'), 1);
+        gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, cmapTex); gl.uniform1i(U(spriteProg, 'u_colormap'), 4);
+        gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, palTex); gl.uniform1i(U(spriteProg, 'u_palette'), 5);
+        gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, opaqueCount);
       }
-      gl.useProgram(spriteProg);
-      gl.uniformMatrix4fv(U(spriteProg, 'u_mvp'), false, lastMvp);
-      gl.uniform3fv(U(spriteProg, 'u_camRight'), cameraRight);
-      gl.uniform1i(U(spriteProg, 'u_fixedMap'), lastFixed); gl.uniform1i(U(spriteProg, 'u_paletteRow'), lastPalRow); gl.uniform1f(U(spriteProg, 'u_extralight'), lastExtra);
-      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas); gl.uniform1i(U(spriteProg, 'u_atlas'), 0);
-      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texInfo); gl.uniform1i(U(spriteProg, 'u_texInfo'), 1);
-      gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, cmapTex); gl.uniform1i(U(spriteProg, 'u_colormap'), 4);
-      gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, palTex); gl.uniform1i(U(spriteProg, 'u_palette'), 5);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
+
+      if (fuzzCount > 0) {
+        // Snapshot current FBO COLOR_ATTACHMENT0 (gColorTex in post-process, or
+        // wipe's sceneTex in plain mode), then draw MF_SHADOW fuzz sprites with
+        // depthMask(false) and no blending so they refract the scene behind them
+        // without erasing behind-actors or requiring OES_draw_buffers_indexed.
+        gl.readBuffer(gl.COLOR_ATTACHMENT0);
+        gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D, fuzzBgTex);
+        gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+
+        const base = opaqueCount * 24;
+        gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, base + 0);
+        gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 24, base + 12);
+        gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 24, base + 16);
+        gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 24, base + 20);
+        gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(false); gl.disable(gl.BLEND);
+        gl.useProgram(spriteFuzzProg);
+        gl.uniformMatrix4fv(U(spriteFuzzProg, 'u_mvp'), false, lastMvp);
+        gl.uniform3fv(U(spriteFuzzProg, 'u_camRight'), cameraRight);
+        gl.uniform1i(U(spriteFuzzProg, 'u_fuzzTick'), fuzzTick | 0);
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas); gl.uniform1i(U(spriteFuzzProg, 'u_atlas'), 0);
+        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texInfo); gl.uniform1i(U(spriteFuzzProg, 'u_texInfo'), 1);
+        gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D, fuzzBgTex); gl.uniform1i(U(spriteFuzzProg, 'u_fuzzBg'), 6);
+        gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, fuzzCount);
+        gl.depthMask(true);
+      }
+
       for (let i = 0; i < 4; i++) gl.vertexAttribDivisor(i, 0);
       gl.bindVertexArray(null);
     },

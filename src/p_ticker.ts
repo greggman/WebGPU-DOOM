@@ -7,6 +7,7 @@
 
 import { P_RunThinkers } from './p_tick.js';
 import { P_PlayerThink } from './p_user.js';
+import { P_PlayerInSpecialSector, P_UpdateLineSpecials } from './p_spec.js';
 import { P_UpdateButtons } from './p_switch.js';
 import type { PPlayer } from './p_local.js';
 
@@ -31,9 +32,10 @@ export function P_Ticker(players: PPlayer[]): void {
 
   P_RunThinkers();
 
-  // P_UpdateSpecials: switch-button timers flip repeatable switches back.
-  // (Texture animation and P_RespawnSpecials still land here too.)
+  // P_UpdateSpecials: switch-button timers flip repeatable switches back, and
+  // special-48 scrolling walls advance 1px/tic left.
   P_UpdateButtons();
+  P_UpdateLineSpecials();
 
   levelTime++;
 }

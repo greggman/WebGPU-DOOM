@@ -81,7 +81,9 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
   // not a color between them.
   let layer = texTrans[in.layer];   // resolve the animation frame for this tic
   let size = texInfo[layer].xy;
-  let texel = vec2i(fract(in.uv) * size);
+  // Clamp to size - 1: in IEEE-754 float32, fract(-1e-8) rounds to 1.0, which
+  // would read padded texel size (coverage 0 -> discarded 1px hairline seam).
+  let texel = clamp(vec2i(fract(in.uv) * size), vec2i(0), vec2i(size) - vec2i(1));
   let idx = textureLoad(atlas, texel, layer, 0);
 
   if (idx.g == 0u) { discard; }   // uncovered texel: grates, fences

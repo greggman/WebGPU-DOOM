@@ -8,6 +8,7 @@ import { EV_LightTurnOn, EV_TurnTagLightsOff, EV_StartLightStrobing } from './p_
 import { P_Random } from './m_random.js';
 import { P_ChangeSwitchTexture } from './p_switch.js';
 import type { PLine, PMobj, PPlayer } from './p_local.js';
+import type { SideDef } from './map.js';
 
 export interface SpecEnv {
   /** g_game.c G_ExitLevel / G_SecretExitLevel. */
@@ -20,6 +21,39 @@ export interface SpecEnv {
 let env: SpecEnv = {};
 export function P_SetSpecEnv(e: SpecEnv): void {
   env = e;
+}
+
+// Scrolling walls (p_spec.c linespeciallist[], linedef special 48: Scroll
+// Texture Left). Mutates only renderer-side SideDef.textureOffset (+1 px/tic
+// at 35Hz) and never touches P_Random or playsim state, so demos stay exact.
+let scrollSides: SideDef[] = [];
+let scrollDirty = false;
+
+/** p_spec.c P_SpawnSpecials (line specials portion): collect special-48 lines. */
+export function P_SpawnLineSpecials(lines: readonly PLine[], sideDefs: readonly SideDef[]): void {
+  scrollSides = [];
+  scrollDirty = false;
+  for (const line of lines) {
+    if (line.special !== 48) continue;
+    const side = sideDefs[line.sideNum[0]];
+    if (side) scrollSides.push(side);
+  }
+}
+
+/** p_spec.c P_UpdateSpecials (line specials portion): scroll walls 1px/tic left. */
+export function P_UpdateLineSpecials(): void {
+  if (scrollSides.length === 0) return;
+  for (const side of scrollSides) {
+    side.textureOffset += 1;
+  }
+  scrollDirty = true;
+}
+
+/** True once when any scrolling wall advanced and geometry must be rebuilt. */
+export function P_ConsumeScrollDirty(): boolean {
+  const d = scrollDirty;
+  scrollDirty = false;
+  return d;
 }
 
 /**

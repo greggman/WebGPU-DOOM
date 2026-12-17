@@ -381,12 +381,12 @@ test('Menu UI: Main Menu items, SAVEDEAD when on title/dead, typing isolation, o
   menu.key('Enter');
   assert.equal(menu.hasMessage(), true);
   assert.equal(menu.currentMessage(), SAVEDEAD_MSG);
-  assert.notEqual(menu.currentMenuId(), 'save');
+  assert.notEqual(menu.currentMenuId, 'save');
   // Dismiss message with any key -> back on main menu.
   menu.key('Space');
   assert.equal(menu.hasMessage(), false);
   assert.equal(menu.active, true);
-  assert.equal(menu.currentMenuId(), 'main');
+  assert.equal(menu.currentMenuId, 'main');
   menu.close();
 
   // Title screen F2 & F6 also block with SAVEDEAD.
@@ -413,7 +413,7 @@ test('Menu UI: Main Menu items, SAVEDEAD when on title/dead, typing isolation, o
   currentLevel.player.state = PST_LIVE;
   currentLevel.player.health = 88;
   assert.equal(menu.key('F2'), true);
-  assert.equal(menu.currentMenuId(), 'save');
+  assert.equal(menu.currentMenuId, 'save');
   assert.equal(menu.slotLabels()[0], EMPTY_SLOT_TEXT);
 
   // Enter typing mode on slot 0 -> empty slot clears to "".
@@ -436,7 +436,7 @@ test('Menu UI: Main Menu items, SAVEDEAD when on title/dead, typing isolation, o
   // Test Escape cancels typing and restores 'empty slot' while staying in save menu!
   menu.key('Escape', 'Escape', patchOf);
   assert.equal(menu.isTyping(), false);
-  assert.equal(menu.currentMenuId(), 'save');
+  assert.equal(menu.currentMenuId, 'save');
   assert.equal(menu.slotLabels()[0], EMPTY_SLOT_TEXT);
 
   // Type a real slot name (including length cap check) and press Enter to save!
@@ -454,7 +454,7 @@ test('Menu UI: Main Menu items, SAVEDEAD when on title/dead, typing isolation, o
 
   // Verify Save/Load quads render borders and title cleanly.
   menu.key('F3');
-  assert.equal(menu.currentMenuId(), 'load');
+  assert.equal(menu.currentMenuId, 'load');
   const loadQuads = menu.build(patchOf);
   assert.ok(loadQuads.some((q) => q.name === 'M_LGTTL'));
   assert.ok(loadQuads.some((q) => q.name === 'M_LSLEFT'));
@@ -464,7 +464,7 @@ test('Menu UI: Main Menu items, SAVEDEAD when on title/dead, typing isolation, o
   menu.key('ArrowDown');
   menu.key('Enter');
   assert.equal(menu.active, true);
-  assert.equal(menu.currentMenuId(), 'load');
+  assert.equal(menu.currentMenuId, 'load');
   menu.close();
 
   // Simulate full browser reload: brand new Menu reading the same storage!
@@ -484,7 +484,7 @@ test('Menu UI: Main Menu items, SAVEDEAD when on title/dead, typing isolation, o
   // Overwrite existing slot 0 via F6 (first F6 picks slot, second F6 prompts Y/N!).
   currentLevel.player.health = 64;
   reloadedMenu.key('F6');
-  assert.equal(reloadedMenu.currentMenuId(), 'save');
+  assert.equal(reloadedMenu.currentMenuId, 'save');
   reloadedMenu.key('Enter'); // enters edit mode with existing name preserved
   assert.equal(reloadedMenu.slotLabels()[0], 'HANGAR CHECKPOINT');
   reloadedMenu.key('Enter'); // confirms overwrite with same name, sets quickSaveSlot = 0!

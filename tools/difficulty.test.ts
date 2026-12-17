@@ -819,9 +819,10 @@ describe('5. Nightmare! confirmation menu prompt and cheat disabling', () => {
     const started: number[] = [];
     const menu = new Menu({ newGame: (sk) => started.push(sk) });
 
-    // Non-Nightmare skill starts immediately without prompt.
+    // Non-Nightmare skill starts immediately without prompt (Main -> Episode 1 -> Skill).
     menu.open();
-    assert.equal(menu.key('Enter'), true); // New Game -> skillDef (itemOn = 2: HMP)
+    assert.equal(menu.key('Enter'), true); // New Game -> episodeDef
+    assert.equal(menu.key('Enter'), true); // Episode 1 -> skillDef (itemOn = 2: HMP)
     assert.equal(menu.key('Enter'), true); // Choose HMP
     assert.deepEqual(started, [SK_MEDIUM]);
     assert.equal(menu.active, false);
@@ -829,7 +830,8 @@ describe('5. Nightmare! confirmation menu prompt and cheat disabling', () => {
 
     // Selecting Nightmare! opens confirmation prompt instead of starting immediately.
     menu.open();
-    menu.key('Enter'); // New Game -> skillDef (itemOn = 2)
+    menu.key('Enter'); // New Game -> episodeDef
+    menu.key('Enter'); // Episode 1 -> skillDef (itemOn = 2)
     menu.key('ArrowDown'); // 3 (UV)
     menu.key('ArrowDown'); // 4 (Nightmare!)
     menu.key('Enter'); // Triggers Nightmare! prompt
@@ -856,18 +858,14 @@ describe('5. Nightmare! confirmation menu prompt and cheat disabling', () => {
     assert.equal(menu.messageText, NIGHTMARE_PROMPT);
     assert.deepEqual(started, [SK_MEDIUM]);
 
-    // Pressing N cancels cleanly without starting Nightmare!.
+    // Pressing N dismisses prompt cleanly and stays on Skill menu without starting Nightmare!.
     assert.equal(menu.key('KeyN'), true);
-    assert.equal(menu.active, false);
+    assert.equal(menu.active, true);
     assert.equal(menu.messageText, null);
     assert.deepEqual(started, [SK_MEDIUM]);
 
-    // Re-open, select Nightmare!, and press Y -> starts skill 4!
-    menu.open();
-    menu.key('Enter');
-    menu.key('ArrowDown');
-    menu.key('ArrowDown');
-    menu.key('Enter');
+    // Press Enter on Nightmare! again and press Y -> starts skill 4!
+    assert.equal(menu.key('Enter'), true);
     assert.equal(menu.messageText, NIGHTMARE_PROMPT);
     assert.equal(menu.key('KeyY'), true);
     assert.equal(menu.active, false);

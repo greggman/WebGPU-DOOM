@@ -11,13 +11,18 @@ import { buildLevelGeometry, mapYToWorldZ } from './level.js';
 import { initSpriteDefs, spriteRotation } from './sprites.js';
 import { perspective, lookAt, multiply } from './mat4.js';
 import { type Quad } from './hud2d.js';
-import { createIntermission } from './wi_stuff.js';
-import { S_ChangeMusic } from './s_sound.js';
+import { createIntermission, parTimeForMap, nextMapName, intermissionPercent } from './wi_stuff.js';
+import { createFinale } from './f_finale.js';
+import { loadOptions, saveOptions } from './options.js';
+import { computeViewRect, buildViewBorder } from './viewborder.js';
+import { attractStep, isBrowserChord, isModifierOnlyKey } from './attract.js';
+import { showEndoomOverlay } from './endoom.js';
+import { S_ChangeMusic, S_StopMusic } from './s_sound.js';
 import { createAudio } from './sound.js';
 import { buildStatusBar, pspriteLump, drawText } from './st_stuff.js';
 import { Menu } from './m_menu.js';
 import { wireControlsUI, type ControlsUIHandle } from './controls-ui.js';
-import { PauseController, TICRATE, type GameMode } from './pause.js';
+import { PauseController, TICRATE, MS_PER_TIC, type GameMode } from './pause.js';
 import { G_LoadLevel, type Level, type LevelOptions } from './g_level.js';
 import {
   ADVANCE_KEYS,
@@ -60,9 +65,6 @@ document.body.appendChild( stats.dom );
 
 const MAP = 'E1M1';
 
-/** Episode-1 par times in seconds (E1M1..E1M9), from g_game.c's pars table. */
-const PAR_E1 = [30, 75, 120, 90, 90, 165, 105, 30, 135];
-
 /** Vanilla's field of view is 90 degrees horizontal. */
 const FOV_X = Math.PI / 2;
 
@@ -99,6 +101,10 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   const wallTex = loadTextures(wad);
   const spriteDefs = initSpriteDefs(wad);
   const intermission = createIntermission();
+  const finale = createFinale();
+  const hasHelp2 = wad.checkNumForName('HELP2') >= 0;
+  const isDoom2 = wad.checkNumForName('MAP01') >= 0;
+  const isShareware = wad.checkNumForName('E2M1') < 0 && !isDoom2;
 
   // Web Audio backend for sound effects and music (registers itself as the
   // s_sound.ts backend; the sim just calls S_StartSound).
@@ -151,12 +157,15 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   }
 
   let skill = 2;
+  let levelGen = 0; // bumped on every swap() so same-map restarts still trigger a wipe
+  let didSecret = false;
   let cur = loadLevel(MAP, skill); // a level must exist before the first frame;
   // the title screen freezes it and the attract loop swaps it for the demo maps.
 
   /** Switch levels. The renderer already released the old level's GPU resources
    *  when the new one's setLevel ran; here we just point at it and cue music. */
   function swap(next: LevelState): void {
+    levelGen++;
     cur = next;
     pendingWeaponSlot = null;
     interAdvance = false;
@@ -168,25 +177,6 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   // Game mode. 'play' runs the sim; 'intermission' shows the between-level
   // stats and waits for a key; the player keeps ticking while dead so the world
   // stays live behind the "press fire" prompt.
-  // d_englsh.h E1TEXT — the shareware episode-end screen.
-  const E1TEXT = [
-    "Once you beat the big badasses and",
-    "clean out the moon base you're supposed",
-    "to win, aren't you? Aren't you? Where's",
-    "your fat reward and ticket home? What",
-    "the hell is this? It's not supposed to",
-    "end this way!",
-    "",
-    "It stinks like rotten meat, but looks",
-    "like the lost Deimos base.  Looks like",
-    "you're stuck on The Shores of Hell.",
-    "The only way out is through.",
-    "",
-    "To continue the DOOM experience, play",
-    "The Shores of Hell and its amazing",
-    "sequel, Inferno!",
-  ];
-
   let mode: GameMode = 'title';
   const pause = new PauseController(performance.now());
   // Identifies "which screen" we're showing; when it changes, melt to the new one.
@@ -231,37 +221,33 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   }
   function advanceDemo(): void {
     demoSeq = (demoSeq + 1) % 6;
-    switch (demoSeq) {
-      case 0: showPage('TITLEPIC', 170); break;
-      case 1: playDemo(1); break;
-      case 2: showPage('CREDIT', 200); break;
-      case 3: playDemo(2); break;
-      case 4: showPage('TITLEPIC', 170); break;
-      case 5: playDemo(3); break;
-    }
+    const step = attractStep(demoSeq, hasHelp2);
+    if (step.kind === 'page') showPage(step.name, step.tics);
+    else playDemo(step.num);
   }
   let pendingMap = '';                 // where the intermission leads
   let pendingFinale = false;           // after the E1M8 tally, roll the finale
   let interAdvance = false;
   let deadAdvance = false;
 
-  const pct = (n: number, total: number): number => total > 0 ? Math.floor((100 * n) / total) : 100;
-
   /** Parse "E1M3" -> 0-based level index 2. */
   const levelIndex = (name: string): number => (parseInt(name.slice(3), 10) || 1) - 1;
 
   function enterIntermission(secret: boolean): void {
     const p = cur.level.player;
-    pendingMap = nextMapName(cur.level.map.name, secret);
+    const finished = cur.level.map.name;
+    if (/^E\dM9$/i.test(finished)) didSecret = true;
+    pendingMap = nextMapName(finished, secret);
     intermission.start({
-      last: levelIndex(cur.level.map.name),
+      last: levelIndex(finished),
       next: levelIndex(pendingMap),
-      kills: pct(p.killCount, cur.level.totalKills),
-      items: pct(p.itemCount, cur.level.totalItems),
-      secret: pct(p.secretCount, cur.level.totalSecret),
+      kills: intermissionPercent(p.killCount, cur.level.totalKills),
+      items: intermissionPercent(p.itemCount, cur.level.totalItems),
+      secret: intermissionPercent(p.secretCount, cur.level.totalSecret),
       time: Math.floor(P_LevelTime() / TICRATE),
-      par: PAR_E1[levelIndex(cur.level.map.name)] ?? 0,
-      episodeEnd: /M8$/.test(cur.level.map.name) && !secret,
+      par: parTimeForMap(finished),
+      episodeEnd: /M8$/i.test(finished) && !secret,
+      didsecret: didSecret,
     });
     pause.setUserPaused(false, performance.now());
     mode = 'intermission';
@@ -355,24 +341,26 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     while (consoleLog.length > 6) consoleLog.shift();
   }
 
-  /**
-   * ExMy progression for episode 1. A normal exit advances the map number
-   * (M8 loops back to M1); a secret exit jumps to M9, which returns to M4.
-   */
-  function nextMapName(current: string, secret: boolean): string {
-    const m = /^E(\d)M(\d)$/.exec(current)!;
-    const ep = m[1];
-    const map = parseInt(m[2], 10);
-    if (secret) return `E${ep}M9`;
-    if (map === 9) return `E${ep}M4`;   // return from the secret level
-    if (map === 8) return `E${ep}M1`;   // episode end — loop for now
-    return `E${ep}M${map + 1}`;
+  // Transient pickup/HUD message shown at the top of the screen (HU_MSGTIMEOUT).
+  let hudMsg = '';
+  let lastHudMsg = '';
+  let hudMsgTimer = 0;
+  const HUD_MSG_MS = 4000;
+  function showHudMessage(msg: string, force = false): void {
+    if (!force && !messagesEnabled) return;
+    hudMsg = msg;
+    lastHudMsg = msg;
+    hudMsgTimer = HUD_MSG_MS;
   }
 
-  // Options state the in-game menu and top web UI drive, plus persistent browser save slots.
+  let dismissEndoom: (() => void) | null = null;
+
+  // Options state the in-game menu and top web UI drive (persisted in localStorage),
+  // plus persistent browser save slots.
   const saveStorage = defaultSaveStorage();
   let loadSerial = 0;
   let messagesEnabled = true;
+  let screenSize = 7;
   let statusBarVisible = true;
   let mouseFactor = 8; // mouse-look pixels->turn; the sensitivity slider scales it
   const input = new InputState();
@@ -412,12 +400,13 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     }
   }
   const menu = new Menu({
-    newGame: (chosen) => {
+    newGame: (chosen, ep = 1) => {
       skill = chosen;
+      didSecret = false;
       demo = null;                    // leave the attract demo
       pause.setUserPaused(false, performance.now());
       clearInput();
-      swap(loadLevel('E1M1', skill)); // fresh player, no carry
+      swap(loadLevel(`E${ep}M1`, skill)); // fresh player, no carry
       mode = 'play';
       pause.clock.freeze(performance.now());
       menu.close();
@@ -428,11 +417,45 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       if (shouldExitPointerLock) releasePointerLock();
       if (!active) input.clearMouse();
     },
+    endGame: () => {
+      didSecret = false;
+      pause.setUserPaused(false, performance.now());
+      clearInput();
+      demo = null;
+      releasePointerLock();
+      demoSeq = -1;
+      advanceDemo();
+    },
+    quitGame: () => {
+      didSecret = false;
+      pause.setUserPaused(false, performance.now());
+      clearInput();
+      demo = null;
+      releasePointerLock();
+      S_StopMusic();
+      demoSeq = -1;
+      advanceDemo();
+      if (wad.checkNumForName('ENDOOM') >= 0) {
+        dismissEndoom?.();
+        dismissEndoom = showEndoomOverlay(wad.lump('ENDOOM'), () => {
+          dismissEndoom = null;
+          demoSeq = -1;
+          advanceDemo();
+        });
+      }
+    },
+    isInGame: () => mode === 'play' || mode === 'intermission' || mode === 'finale',
+    hasEpisode: (ep) => wad.checkNumForName(`E${ep}M1`) >= 0,
+    hasLump: (name) => wad.checkNumForName(name) >= 0,
     setSfxVolume: (v) => audio.setSfxVolume(v),
     setMusicVolume: (v) => audio.setMusicVolume(v),
+    setScreenSize: (sz) => { screenSize = sz; statusBarVisible = sz < 8; },
     setStatusBar: (visible) => { statusBarVisible = visible; },
     setMessages: (on) => { messagesEnabled = on; },
+    setGamma: (level) => renderer.setGamma(level),
     setMouseSens: (v) => { mouseFactor = (8 * (v + 1)) / 6; }, // slider 5 -> the old fixed 8
+    showMessage: (msg, force) => showHudMessage(msg, force),
+    onOptionsChange: (opts) => saveOptions(opts),
     canSave: () => mode === 'play' && cur.level.player.state === PST_LIVE && cur.level.player.health > 0,
     getSaveSlots: () => listSaveSlots(saveStorage).map((m) => m?.description ?? null),
     saveGame: (slot, description) => saveCurrentGame(slot, description),
@@ -441,7 +464,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       clearInput();
       releasePointerLock();
     },
-  });
+  }, loadOptions());
 
   let controlsUi: ControlsUIHandle | null = null;
   controlsUi = wireControlsUI(canvas, {
@@ -503,13 +526,14 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
 
   addEventListener('keydown', (e) => {
     if (isTextInputTarget(e.target)) return;
-    // Allow OS/browser shortcuts (e.g. Cmd+R, Cmd+Tab, Ctrl+R) through unmodified;
+    // Allow OS/browser shortcuts (e.g. Cmd+R, Cmd+Tab, Ctrl+R, F12) through unmodified;
     // drop held keys on Meta so Cmd+Tab / Cmd+R can never stick movement.
     if (e.metaKey || isMetaKey(e.code)) {
       clearInput();
       return;
     }
     if (e.ctrlKey && e.code !== 'ControlLeft' && e.code !== 'ControlRight') return;
+    if (isBrowserChord(e)) return;
     audio.unlock(); // browsers only allow audio to start from a user gesture
     // Holding a toggle key shouldn't rapidly flicker the menu, pause or console.
     if (e.repeat && (e.code === 'Escape' || e.code === 'Pause' || e.code === 'Backquote')) {
@@ -544,15 +568,16 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     // Ignore held-key auto-repeat while a modal menu confirmation prompt is open
     // (e.g. holding Space to pick Nightmare! shouldn't immediately dismiss Y/N).
     if (menu.messageText !== null && e.repeat) { e.preventDefault(); return; }
-    // The menu eats keys while open (and Esc / F2 / F3 / F6 / F9 open it). Gameplay never sees them.
+    // The menu eats keys while open (and Esc / F1-F11 open/trigger it). Gameplay never sees them.
     if (menu.key(e.code, e.key, renderer.patchOf)) {
       if (menu.active) pendingWeaponSlot = null;
       e.preventDefault();
       return;
     }
     if (menu.active) return;
-    // Any non-repeat key during the title/attract loop brings up the menu (DOOM's behaviour).
+    // Any non-modifier key during the title/attract loop brings up the menu (DOOM's behaviour).
     if (mode === 'attract' || mode === 'title') {
+      if (isModifierOnlyKey(e.code)) return;
       if (!e.repeat) menu.open();
       e.preventDefault();
       return;
@@ -566,7 +591,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     }
 
     // Intermission, finale and death all wait for a single non-repeat "continue" press.
-    if ((mode === 'intermission' || mode === 'finale') && ADVANCE_KEYS.has(e.code)) {
+    if ((mode === 'intermission' || mode === 'finale') && (ADVANCE_KEYS.has(e.code) || (mode === 'finale' && e.code === 'KeyE'))) {
       if (!e.repeat) interAdvance = true;
       e.preventDefault();
       return;
@@ -585,6 +610,19 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       return;
     }
     if (renderer.automap.key(e.code)) { e.preventDefault(); return; }
+    // Screen size hotkeys (- / =) during gameplay (when automap is closed).
+    if (mode === 'play' && (e.code === 'Minus' || e.code === 'NumpadSubtract')) {
+      menu.adjustScreenSize(-1); e.preventDefault(); return;
+    }
+    if (mode === 'play' && (e.code === 'Equal' || e.code === 'NumpadAdd')) {
+      menu.adjustScreenSize(1); e.preventDefault(); return;
+    }
+    // Enter in gameplay repeats the last HUD message (hu_stuff.c).
+    if (mode === 'play' && (e.code === 'Enter' || e.code === 'NumpadEnter') && !e.repeat) {
+      if (lastHudMsg) { hudMsg = lastHudMsg; hudMsgTimer = HUD_MSG_MS; }
+      e.preventDefault();
+      return;
+    }
     // Cheat codes are watched only in live play (ignore auto-repeat and Alt/Ctrl chords).
     if (mode === 'play' && !e.repeat && !freeCam.active && !e.altKey && !e.ctrlKey && !e.metaKey) {
       const ch = cheatCharFromKeyEvent(e.key, e.code);
@@ -620,13 +658,30 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   });
   // Left mouse fires; it ALSO grabs the pointer on first click. Right mouse
   // uses (matching DOOM's mouse2 = use) and respawns when dead.
+  const canvasToVirtual = (e: MouseEvent): [number, number] => {
+    const rect = canvas.getBoundingClientRect();
+    const vx = rect.width > 0 ? ((e.clientX - rect.left) / rect.width) * 320 : 0;
+    const vy = rect.height > 0 ? ((e.clientY - rect.top) / rect.height) * 200 : 0;
+    return [vx, vy];
+  };
+  canvas.addEventListener('mousemove', (e) => {
+    if (!menu.active) return;
+    const [vx, vy] = canvasToVirtual(e);
+    menu.pointerMove(vx, vy, renderer.patchOf);
+  });
   canvas.addEventListener('mousedown', async (e) => {
     if (isTextInputTarget(document.activeElement)) (document.activeElement as HTMLElement).blur();
     audio.unlock();
-    if (menu.active || consoleOpen) return;
-    // On the intermission/finale a click just advances; don't grab the pointer.
+    // Never grab pointer lock or fire behind an open menu; route clicks to menu items/sliders.
+    if (menu.active) {
+      const [vx, vy] = canvasToVirtual(e);
+      menu.pointerDown(vx, vy, e.button, renderer.patchOf);
+      return;
+    }
+    if (consoleOpen) return;
+    // On intermission or finale, a click advances/skips; don't grab the pointer.
     if (mode === 'intermission' || mode === 'finale') { interAdvance = true; return; }
-    // Clicking during title/attract opens the menu (matching original DOOM).
+    // On title/credits/attract screens, clicking opens the menu instead of grabbing pointer lock.
     if (mode === 'title' || mode === 'attract') { menu.open(); return; }
     // Right mouse button = DOOM mouse2 (BT_USE) triggers death respawn (P_DeathThink).
     if (e.button === 2 && mode === 'play' && cur.level.player.state === PST_DEAD) {
@@ -774,14 +829,12 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   // --- frame ---------------------------------------------------------------
   addEventListener('resize', () => renderer.resize());
 
+  let menuTicAcc = 0; // dedicated 35Hz accumulator for M_Ticker (skull blink)
+  let finaleTicAcc = 0; // dedicated 35Hz accumulator for F_Ticker (finale crawl)
   // Per-frame scratch the renderer uploads: live sector light and the animated-
   // flat/texture redirect. Reallocated when the level's sector/layer count changes.
   let sectorLight = new Float32Array(0);
   let texTrans = new Uint32Array(0);
-  // Transient pickup/HUD message shown at the top of the screen (HU_MSGTIMEOUT).
-  let hudMsg = '';
-  let hudMsgTimer = 0;
-  const HUD_MSG_MS = 4000;
 
   const frame = (now: number): void => {
       stats.begin();
@@ -812,18 +865,39 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     const player = cur.level.player;
 
     // Consume any new pickup message (the sim just sets a string); show it for a
-    // few seconds, then let it fade (paused gameplay freezes the fade too).
-    if (player.message) { if (messagesEnabled) { hudMsg = player.message; hudMsgTimer = HUD_MSG_MS; } player.message = ''; }
-    if (!simFrozen && hudMsgTimer > 0) hudMsgTimer -= wipeDt;
+    // few seconds, then let it fade (paused or melting gameplay freezes the fade too).
+    if (player.message) { showHudMessage(player.message, false); player.message = ''; }
+    if (!pause.isPaused(mode, menu.active) && !renderer.isMelting() && hudMsgTimer > 0) {
+      hudMsgTimer -= wipeDt;
+    }
+
+    // Advance menu skull animation at vanilla 35Hz regardless of monitor refresh rate.
+    if (!renderer.isMelting()) {
+      menuTicAcc += wipeDt;
+      while (menuTicAcc >= MS_PER_TIC) {
+        menuTicAcc -= MS_PER_TIC;
+        menu.tick();
+      }
+    }
 
     if (simFrozen) {
-      // Finale waits for a continue press (while not blocked by menu/melt/toolbar pause).
-      if (mode === 'finale' && !menu.active && !pause.isToolbarPaused() && !renderer.isMelting() && interAdvance) {
-        interAdvance = false;
-        mode = 'play';
-        swap(loadLevel('E1M1', skill)); // after the episode, restart
-        menu.open();
-        return;
+      // Finale: authentic FLOOR4_8 typewriter ticks at 35Hz when not blocked by menu/melt/toolbar pause.
+      if (mode === 'finale' && !menu.active && !pause.isToolbarPaused() && !renderer.isMelting()) {
+        if (interAdvance) { interAdvance = false; finale.advance(); }
+        finaleTicAcc += wipeDt;
+        while (finaleTicAcc >= MS_PER_TIC) {
+          finaleTicAcc -= MS_PER_TIC;
+          finale.tick();
+        }
+        if (finale.consumeWipe()) renderer.requestWipe();
+        if (finale.done) {
+          finaleTicAcc = 0;
+          demoSeq = -1;
+          advanceDemo();
+          return;
+        }
+      } else {
+        finaleTicAcc = 0;
       }
     } else if (mode === 'intermission') {
       // Drive the wi_stuff state machine at 35Hz: animated map, the count-up
@@ -834,7 +908,13 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
         intermission.tick();
       }
       if (intermission.done) {
-        if (pendingFinale) { pendingFinale = false; mode = 'finale'; }
+        if (pendingFinale) {
+          const epMatch = /^E(\d)M/i.exec(cur.level.map.name);
+          const ep = epMatch ? parseInt(epMatch[1], 10) : 1;
+          pendingFinale = false;
+          finale.start({ episode: ep, shareware: isShareware });
+          mode = 'finale';
+        }
         else { swap(loadLevel(pendingMap, skill, player)); mode = 'play'; }
         return;
       }
@@ -953,26 +1033,40 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       })(), aspect, player.powers[4 /* pw_allmap */] > 0);
     }
 
-    // A melt on every screen change: entering/leaving a level, the intermission,
-    // the finale, or a new title/attract page — DOOM wipes on all of these.
-    const screenKey = `${mode}:${cur.level.map.name}:${pageName}:${loadSerial}`;
+    // A melt on every screen change: entering/leaving a level (including same-map
+    // restarts via levelGen), the intermission, finale stages, saves, or attract pages.
+    const screenKey = `${mode}:${levelGen}:${cur.level.map.name}:${pageName}:${finale.stage}:${loadSerial}`;
     if (screenKey !== lastScreenKey) {
       if (lastScreenKey !== '' && !devFrozen) renderer.requestWipe(); // no melt on dev warps
       lastScreenKey = screenKey;
       hudMsgTimer = 0; // a stale pickup message shouldn't carry across screens
+      if (mode === 'play') lastHudMsg = '';
     }
 
     renderer.beginFrame(devMagenta);
     renderer.hudBeginFrame();
 
     // The world renders while playing AND during the attract demo. Intermission
-    // and the finale are separate screens on black.
+    // and the finale are separate screens.
     if (mode === 'play' || mode === 'attract') {
+      const viewRect = computeViewRect(screenSize);
       if (renderer.automap.active) {
         renderer.drawAutomap(); // the overhead map replaces the 3D view
       } else {
-        if (!devMagenta) renderer.drawSky(right, up, fwd, tanHalfY, aspect, cur.geo.skyLayer);
-        renderer.drawWorld(mvp, paletteRow(player), fixedMap, player.extraLight, sectorLight, texTrans);
+        if (viewRect.bordered) {
+          renderer.drawHud(buildViewBorder(viewRect, renderer.patchOf, isDoom2), paletteRow(player));
+          renderer.setViewRect(viewRect.x, viewRect.y, viewRect.w, viewRect.h);
+        }
+        const drawAspect = viewRect.bordered
+          ? (renderer.width * (viewRect.w / 320)) / Math.max(1, renderer.height * (viewRect.h / 200))
+          : aspect;
+        const drawTanHalfY = Math.tan(FOV_X / 2) / drawAspect;
+        const drawMvp = viewRect.bordered
+          ? multiply(perspective(2 * Math.atan(drawTanHalfY), drawAspect, 8, 20000), lookAt(eye, target, [0, 1, 0]))
+          : mvp;
+
+        if (!devMagenta) renderer.drawSky(right, up, fwd, drawTanHalfY, drawAspect, cur.geo.skyLayer);
+        renderer.drawWorld(drawMvp, paletteRow(player), fixedMap, player.extraLight, sectorLight, texTrans);
         if (spriteCount > 0) renderer.drawSprites(instances, spriteCount, right);
 
         // The player's weapon: both overlays (gun, then flash) at their psprite
@@ -985,6 +1079,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
           if (lump) overlay.push({ name: lump, x: psp.sx / FRACUNIT, y: psp.sy / FRACUNIT, sid: SID_WEAPON });
         }
         renderer.drawHud(overlay, paletteRow(player));
+        if (viewRect.bordered) renderer.resetViewRect();
       }
 
       // Status bar over the world (and under the automap), with the damage tint.
@@ -997,33 +1092,28 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
         renderer.drawHud(drawText(renderer.patchOf, `X ${m.x >> 16} Y ${m.y >> 16} A ${a}`, 4, 4), 0);
       }
 
-      // Pickup notification along the top edge.
-      if (hudMsgTimer > 0) renderer.drawHud(drawText(renderer.patchOf, hudMsg, 0, 0), 0);
+      // Keyboard Pause banner (d_main.c: M_PAUSE centered at top of view window).
+      if (pause.showPauseBanner(mode, menu.active)) {
+        const pauseW = renderer.patchOf.get('M_PAUSE')?.width ?? 68;
+        const px = viewRect.bordered ? viewRect.x + ((viewRect.w - pauseW) >> 1) : ((320 - pauseW) >> 1);
+        const py = renderer.automap.active ? 4 : (viewRect.bordered ? viewRect.y + 4 : 4);
+        renderer.drawHud([{ name: 'M_PAUSE', x: px, y: py }], 0);
+      }
     }
 
     // Intermission: the animated map with the tally / next-level screens.
     if (mode === 'intermission') renderer.drawHud(intermission.draw(renderer.patchOf), 0);
 
-    // Title / credits: a single full-screen page over black.
+    // Title / credits / help2: a single full-screen page over black.
     if (mode === 'title') renderer.drawHud([{ name: pageName, x: 0, y: 0 }], 0);
 
-    // Finale: the episode-end text over black.
-    if (mode === 'finale') {
-      const fin: Quad[] = [];
-      E1TEXT.forEach((s, i) => fin.push(...drawText(renderer.patchOf, s, 12, 16 + i * 11)));
-      fin.push(...drawText(renderer.patchOf, 'PRESS SPACE', 120, 190));
-      renderer.drawHud(fin, 0);
-    }
+    // Finale: authentic FLOOR4_8 flat + 3-tic/char typewriter crawl -> HELP2/CREDIT splash.
+    if (mode === 'finale') renderer.drawHud(finale.draw(renderer.patchOf), 0);
 
-    // Pause banner (Pause key during gameplay, hidden while the menu is open).
-    if (pause.showPauseBanner(mode, menu.active)) {
-      const pauseImg = renderer.patchOf.get('M_PAUSE');
-      const pauseX = pauseImg ? ((320 - pauseImg.width) / 2) | 0 : 126;
-      renderer.drawHud([{ name: 'M_PAUSE', x: pauseX, y: 4 }], 0);
-    }
+    // Pickup / system notification along the top edge (F5/F8/F11 work on title & menu too).
+    if (hudMsgTimer > 0) renderer.drawHud(drawText(renderer.patchOf, hudMsg, 0, 0), 0);
 
-    // Menu over everything.
-    menu.tick();
+    // Menu over everything (skull blinked at 35Hz above).
     renderer.drawHud(menu.build(renderer.patchOf), 0);
 
     // Console on top of the menu.
@@ -1091,7 +1181,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
           secretCount: p.secretCount,
           hudMsg: hudMsgTimer > 0 ? hudMsg : '',
           menuActive: menu.active,
-          menuId: menu.currentMenuId(),
+          menuId: menu.currentMenuId,
           menuTyping: menu.isTyping(),
           menuMessage: menu.currentMessage(),
           menuSlots: [...menu.slotLabels()],

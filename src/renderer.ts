@@ -87,6 +87,12 @@ export interface Renderer {
   setLevel(geo: LevelGeometry, sectorCount: number): void;
   /** Re-upload the level vertices after a door/lift moved a sector. */
   updateGeometry(geo: LevelGeometry): void;
+  /** Re-upload PLAYPAL through vanilla gammatable[level] (0..4). */
+  setGamma(level: number): void;
+  /** Restrict subsequent scene/weapon draws to a 320x200 virtual view rect (screenblocks 3..9). */
+  setViewRect(vx: number, vy: number, vw: number, vh: number): void;
+  /** Restore full-canvas viewport and scissor rect. */
+  resetViewRect(): void;
   /** A screen melt is animating — the game freezes the sim while it plays. */
   isMelting(): boolean;
   /** Request a melt on the next present (a screen changed). */

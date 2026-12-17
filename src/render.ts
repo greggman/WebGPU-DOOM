@@ -75,9 +75,11 @@ fn vs(in : VsIn) -> VsOut {
 @fragment
 fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
   // Geometric normal from screen-space derivatives of world position — free, and
-  // correct for walls and floors alike. Computed before any discard so it stays
-  // in uniform control flow.
-  ${gb ? 'let normal = normalize(cross(dpdx(in.worldPos), dpdy(in.worldPos)));' : ''}
+  // correct for walls and floors alike. WebGPU framebuffer Y points DOWN (unlike
+  // WebGL's Y-up), so cross(dpdy, dpdx) produces outward wall normals and (0,+1,0)
+  // upward floor normals, matching WebGL2 and billboard.ts. Computed before any
+  // discard so it stays in uniform control flow.
+  ${gb ? 'let normal = normalize(cross(dpdy(in.worldPos), dpdx(in.worldPos)));' : ''}
   // Wrap against the layer's REAL size, not the padded array size. Manual wrap
   // is not a workaround here -- an indexed texture can never be filtered or
   // hardware-wrapped, because the average of palette index 3 and index 200 is

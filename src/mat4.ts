@@ -1,5 +1,5 @@
-// Just the 4x4 math this renderer uses: one perspective, one lookAt, one
-// multiply. Column-major, WebGPU clip space (z in [0,1], not GL's [-1,1]).
+// Just the 4x4 math this renderer uses: perspective (WebGPU [0,1] and WebGL2
+// [-1,1] clip-Z), lookAt, and multiply. Column-major.
 
 export type Mat4 = Float32Array;
 
@@ -7,16 +7,38 @@ export function identity(): Mat4 {
   return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
 }
 
-/** Right-handed perspective with a [0,1] depth range. */
-export function perspective(fovY: number, aspect: number, near: number, far: number): Mat4 {
-  const f = 1 / Math.tan(fovY / 2);
+/** Right-handed perspective from half-FOV tangents with WebGPU [0,1] clip-Z. */
+export function perspectiveTan(tanHalfX: number, tanHalfY: number, near: number, far: number): Mat4 {
   const nf = 1 / (near - far);
   return new Float32Array([
-    f / aspect, 0, 0,  0,
-    0,          f, 0,  0,
-    0,          0, far * nf,        -1,
-    0,          0, far * near * nf,  0,
+    1 / tanHalfX, 0,            0,                0,
+    0,            1 / tanHalfY, 0,                0,
+    0,            0,            far * nf,        -1,
+    0,            0,            far * near * nf,  0,
   ]);
+}
+
+/** Right-handed perspective from half-FOV tangents with WebGL2 [-1,1] clip-Z. */
+export function perspectiveTanGL(tanHalfX: number, tanHalfY: number, near: number, far: number): Mat4 {
+  const nf = 1 / (near - far);
+  return new Float32Array([
+    1 / tanHalfX, 0,            0,                      0,
+    0,            1 / tanHalfY, 0,                      0,
+    0,            0,            (far + near) * nf,     -1,
+    0,            0,            2 * far * near * nf,    0,
+  ]);
+}
+
+/** Right-handed perspective with a WebGPU [0,1] depth range. */
+export function perspective(fovY: number, aspect: number, near: number, far: number): Mat4 {
+  const tanHalfY = Math.tan(fovY / 2);
+  return perspectiveTan(tanHalfY * aspect, tanHalfY, near, far);
+}
+
+/** Right-handed perspective with a WebGL2 [-1,1] depth range. */
+export function perspectiveGL(fovY: number, aspect: number, near: number, far: number): Mat4 {
+  const tanHalfY = Math.tan(fovY / 2);
+  return perspectiveTanGL(tanHalfY * aspect, tanHalfY, near, far);
 }
 
 export function lookAt(eye: number[], target: number[], up: number[]): Mat4 {

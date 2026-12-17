@@ -50,8 +50,10 @@ export interface PostProcessControl {
   /** Cursor for iMouse (device px, button state). */
   setMouse(x: number, y: number, down: boolean): void;
   /** Per-frame camera, for world-position reconstruction (iWorldPos). Basis
-   *  vectors are the view matrix's rows; tanX/tanY are tan(halfFov) per axis. */
-  setCamera(pos: number[], right: number[], up: number[], fwd: number[], tanX: number, tanY: number): void;
+   *  vectors are the view matrix's rows; tanX/tanY are tan(halfFov) per axis;
+   *  viewOffsetY/viewScaleY map canvas top-down UV.y into the 3D viewport. */
+  setCamera(pos: number[], right: number[], up: number[], fwd: number[],
+    tanX: number, tanY: number, viewOffsetY?: number, viewScaleY?: number): void;
   /** The editable shader body for an effect (its `mainImage` + helpers). */
   sourceOf(name: string): string;
   /** Compile `source` and run it live as a "custom" effect. Resolves to an empty
@@ -86,6 +88,8 @@ export interface AutomapControl {
 }
 
 export interface Renderer {
+  /** True for WebGPU [0,1] clip-Z, false for WebGL2 [-1,1] clip-Z. */
+  readonly clipZeroToOne: boolean;
   /** Decoded HUD patches, so the game can size/position Quads (drawText etc.). */
   readonly patchOf: Map<string, IndexedImage>;
   /** Drawing-buffer size in device pixels, refreshed by resize(). */
@@ -116,10 +120,16 @@ export interface Renderer {
 
   /** Begin the scene pass (into the offscreen melt target). */
   beginFrame(clearMagenta: boolean): void;
+  /** Configure the 3D viewport (top-left pixel coords), centered 4:3 HUD scale,
+   *  and current 35Hz tic counter for animated weapon fuzz. */
+  setViewport(vpX: number, vpY: number, vpW: number, vpH: number,
+    hudScaleX: number, hudScaleY: number, fuzzTick: number): void;
   /** Reset the HUD batch cursor (once, after beginFrame, before HUD batches). */
   hudBeginFrame(): void;
-  /** Full-screen sky behind the world (skip by not calling it). */
-  drawSky(right: number[], up: number[], forward: number[], tanHalfY: number, aspect: number, skyLayer: number): void;
+  /** Depth-tested sky polygons (plus far-plane backdrop), tinted by paletteRow
+   *  but exempt from COLORMAP / Invulnerability fixedMap. */
+  drawSky(mvp: Float32Array, right: number[], up: number[], forward: number[],
+    tanHalfX: number, tanHalfY: number, skyLayer: number, paletteRow: number): void;
   /** Level geometry with live sector light and the animation redirect. */
   drawWorld(mvp: Float32Array, paletteRow: number, fixedMap: number, extralight: number,
     sectorLight: Float32Array<ArrayBuffer>, texTrans: Uint32Array<ArrayBuffer>): void;

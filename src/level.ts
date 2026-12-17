@@ -41,6 +41,11 @@ export interface LevelGeometry {
   /** pos.xyz, uv.xy, sector, layer, lightMod [, surface meta] — vertexStride() bytes. */
   vertices: Float32Array<ArrayBuffer>;
   count: number;
+  /** Depth-tested sky polygons (pos.xyz, 12 bytes/vert) for F_SKY1 ceilings,
+   *  floors, and sky-both-sides height steps — prevents tall rooms behind low
+   *  outdoor sky ceilings from bleeding through the sky. */
+  skyVertices: Float32Array<ArrayBuffer>;
+  skyCount: number;
   /** Every texture referenced, in layer order. */
   textures: Texture[];
   /** Array layer of the sky texture — no sidedef references it, so it's forced in. */
@@ -49,10 +54,18 @@ export interface LevelGeometry {
   anims: LayerAnim[];
 }
 
-/** g_game.c: sky is SKY1..SKY4 by episode; shareware only ships E1. */
+/** g_game.c: sky is SKY1..SKY4 by episode (Doom 1) or SKY1/2/3 by map (Doom II). */
 export function skyTextureName(mapName: string): string {
-  const m = /^E(\d)M\d$/.exec(mapName);
-  return m ? `SKY${m[1]}` : 'SKY1';
+  const ep = /^E(\d)M\d$/i.exec(mapName);
+  if (ep) return `SKY${ep[1]}`;
+  const d2 = /^MAP(\d{2})$/i.exec(mapName);
+  if (d2) {
+    const n = parseInt(d2[1], 10);
+    if (n < 12) return 'SKY1';
+    if (n < 21) return 'SKY2';
+    return 'SKY3';
+  }
+  return 'SKY1';
 }
 
 // Light is NOT baked into the vertex any more — the vertex carries the SECTOR
@@ -93,6 +106,7 @@ interface GeoCache {
   skyLayer: number;
   anims: LayerAnim[];
   scratch: Float32Array;
+  skyScratch: Float32Array;
   /** Per-sector/per-line SPC_* masks. Static for the level (see classifySurfaces),
    *  so a door/lift rebuild reuses them. Null when the build wants no meta. */
   surfaces: SurfaceClass | null;
@@ -181,6 +195,7 @@ function buildGeoCache(wad: Wad, map: DoomMap, wallTex: Map<string, Texture>, su
   const cache: GeoCache = {
     textures, flatLayerOf, wallLayerOf, cells: buildSubsectorPolys(map), skyLayer, anims,
     scratch: new Float32Array(1 << 17),
+    skyScratch: new Float32Array(1 << 14),
     surfaces: surfaceMeta ? classifySurfaces(map) : null,
     switches: surfaceMeta ? switchTextures(wallTex.keys()) : new Set(),
   };
@@ -223,6 +238,18 @@ export function buildLevelGeometry(
     n += F;
   };
 
+  let skyScratch = cache.skyScratch;
+  let sn = 0;
+  const skyVert = (x: number, y: number, z: number): void => {
+    if (sn + 3 > skyScratch.length) {
+      const grown = new Float32Array(skyScratch.length * 2);
+      grown.set(skyScratch);
+      skyScratch = cache.skyScratch = grown;
+    }
+    skyScratch[sn] = x; skyScratch[sn + 1] = y; skyScratch[sn + 2] = z;
+    sn += 3;
+  };
+
   // ---- floors and ceilings ------------------------------------------------
   for (let i = 0; i < cells.length; i++) {
     const poly = cells[i];
@@ -240,7 +267,16 @@ export function buildLevelGeometry(
       // you stand on, so it drops damage/secret (see SPC_FLOOR_ONLY).
       [sec.ceilingPic, sec.ceilingHeight, true, SURF_CEILING, secFlags & ~SPC_FLOOR_ONLY],
     ] as const) {
-      if (pic === 'F_SKY1') continue;
+      if (pic === 'F_SKY1') {
+        // Emit sky plane as depth-tested polygon (CCW facing inward: downward
+        // for ceilings, upward for floors) so sky occludes tall rooms behind it
+        // while back-face culling prevents viewing a low sky ceiling from above.
+        for (let k = 1; k < poly.length - 1; k++) {
+          const tri = flip ? [poly[k + 1], poly[k], poly[0]] : [poly[0], poly[k], poly[k + 1]];
+          for (const p of tri) skyVert(p.x, height, mapYToWorldZ(p.y));
+        }
+        continue;
+      }
       const layer = flatLayerOf.get(pic); // pre-registered by buildGeoCache
       if (layer === undefined) continue;
       const meta = packSurface(kind, flags);
@@ -348,8 +384,15 @@ export function buildLevelGeometry(
     //
     // Six lines on E1M1 alone rely on it, including the 192-unit STARTAN3 slab
     // that otherwise hangs over the hallway at (2488,-3648).
+    // Instead of skipping completely, emit a front-facing CCW sky quad so tall
+    // indoor geometry behind the lower outdoor sector is cleanly occluded.
     const skyBothSides = frontSec.ceilingPic === 'F_SKY1' && backSec.ceilingPic === 'F_SKY1';
-    if (!skyBothSides && frontSec.ceilingHeight > backSec.ceilingHeight && front.topTexture !== '-') {
+    if (skyBothSides && frontSec.ceilingHeight > backSec.ceilingHeight) {
+      const az = mapYToWorldZ(a.y), bz = mapYToWorldZ(b.y);
+      const topH = frontSec.ceilingHeight, botH = backSec.ceilingHeight;
+      skyVert(a.x, topH, az); skyVert(b.x, botH, bz); skyVert(b.x, topH, bz);
+      skyVert(a.x, topH, az); skyVert(a.x, botH, az); skyVert(b.x, botH, bz);
+    } else if (!skyBothSides && frontSec.ceilingHeight > backSec.ceilingHeight && front.topTexture !== '-') {
       const t = wallTex.get(front.topTexture);
       if (t) {
         const top = ld.flags & ML_DONTPEGTOP
@@ -359,11 +402,17 @@ export function buildLevelGeometry(
       }
     }
 
-    // Lower: front floor below back floor.
+    // Lower: front floor below back floor (likewise emit sky quad if both floors are F_SKY1).
     // r_segs.c R_StoreWallRange: when both ceilings are sky, vanilla sets
     // worldtop = worldhigh (backSec.ceilingHeight) before computing
     // rw_bottomtexturemid for ML_DONTPEGBOTTOM.
-    if (frontSec.floorHeight < backSec.floorHeight && front.bottomTexture !== '-') {
+    const skyFloorsBoth = frontSec.floorPic === 'F_SKY1' && backSec.floorPic === 'F_SKY1';
+    if (skyFloorsBoth && frontSec.floorHeight < backSec.floorHeight) {
+      const az = mapYToWorldZ(a.y), bz = mapYToWorldZ(b.y);
+      const topH = backSec.floorHeight, botH = frontSec.floorHeight;
+      skyVert(a.x, topH, az); skyVert(b.x, botH, bz); skyVert(b.x, topH, bz);
+      skyVert(a.x, topH, az); skyVert(a.x, botH, az); skyVert(b.x, botH, bz);
+    } else if (!skyFloorsBoth && frontSec.floorHeight < backSec.floorHeight && front.bottomTexture !== '-') {
       const t = wallTex.get(front.bottomTexture);
       if (t) {
         const worldTop = skyBothSides ? backSec.ceilingHeight : frontSec.ceilingHeight;
@@ -390,7 +439,10 @@ export function buildLevelGeometry(
 
   return {
     vertices: scratch.subarray(0, n) as Float32Array<ArrayBuffer>,
-    count: n / F, textures, skyLayer, anims,
+    count: n / F,
+    skyVertices: skyScratch.subarray(0, sn) as Float32Array<ArrayBuffer>,
+    skyCount: sn / 3,
+    textures, skyLayer, anims,
   };
 }
 

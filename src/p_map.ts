@@ -67,7 +67,7 @@ export interface MapEnv {
   useSpecialLine?: (thing: PMobj, line: PLine, side: number) => void;
   /** p_inter.c P_TouchSpecialThing — fired when a MF_PICKUP mobj overlaps an item. */
   touchSpecialThing?: (special: PMobj, toucher: PMobj) => void;
-  /** Current level tic, for crusher 4-tic damage cadence. */
+  /** Current leveltime tic counter (for crusher 4-tic damage cadence). */
   levelTime?: () => number;
 }
 let mapEnv: MapEnv;
@@ -699,7 +699,7 @@ function PIT_ChangeSector(thing: PMobj): boolean {
   noFit = true;
 
   // Damage every 4th tic while crushing and spray blood in a random XY direction
-  // (p_map.c PIT_ChangeSector).
+  // (p_map.c:1298-1309 PIT_ChangeSector).
   if (crushChange && !((mapEnv.levelTime?.() ?? 0) & 3)) {
     shootEnv.damageMobj?.(thing, null, null, 10);
 

@@ -9,7 +9,7 @@
 import type { Wad } from './wad.js';
 import { loadMap, type DoomMap } from './map.js';
 import { loadTextureHeights } from './textures.js';
-import { FRACBITS, FixedMul } from './m_fixed.js';
+import { FRACBITS, FRACUNIT, FixedMul } from './m_fixed.js';
 import { P_SetupLevel, type PlaysimMap } from './p_setup.js';
 import { P_InitThinkers } from './p_tick.js';
 import { P_InitBlockLinks } from './p_blockmap.js';
@@ -46,8 +46,11 @@ import { P_ResetLevelTime } from './p_ticker.js';
 import { M_ClearRandom, P_Random } from './m_random.js';
 import { ANG45 } from './r_point.js';
 import { PST_LIVE, PST_DEAD } from './p_user.js';
-import { byDoomedNum, mobjInfo, maxAmmo, ACTION_NAMES, MF, MT, WP } from './info.js';
-import { ONFLOORZ, ONCEILINGZ, VIEWHEIGHT, type PSector, type PPlayer, type PMobj, type PLine } from './p_local.js';
+import { byDoomedNum, mobjInfo, states, maxAmmo, ACTION_NAMES, MF, MT, S, WP } from './info.js';
+import {
+  ONFLOORZ, ONCEILINGZ, VIEWHEIGHT, SK_BABY, SK_MEDIUM, SK_NIGHTMARE,
+  type PSector, type PPlayer, type PMobj, type PLine,
+} from './p_local.js';
 
 /**
  * Every mobj action, by the name the state table uses. Built from the module
@@ -94,10 +97,22 @@ const WEAPON_ACTIONS: Record<string, (p: PPlayer, psp: W.PSprite) => void> = {
   A_Light0: W.A_Light0, A_Light1: W.A_Light1, A_Light2: W.A_Light2,
 };
 
+export interface LevelOptions {
+  /** -fast: fast demons/spectres, fast enemy projectiles, aggressive monster fire. */
+  fastMonsters?: boolean;
+  /** -respawn: killed monsters respawn at their map spawn point after delay. */
+  respawnMonsters?: boolean;
+  /** -nomonsters: skip spawning MF_COUNTKILL monsters and Lost Souls. */
+  noMonsters?: boolean;
+}
+
 export interface Level {
   map: DoomMap;
   sim: PlaysimMap;
   player: PPlayer;
+  skill: number;
+  fastMonsters: boolean;
+  respawnMonsters: boolean;
   /** BSP lookups, exposed because the renderer wants them too. */
   subSectorAt: (x: number, y: number) => number;
   sectorAt: (x: number, y: number) => PSector;
@@ -108,6 +123,32 @@ export interface Level {
   totalKills: number;
   totalItems: number;
   totalSecret: number;
+}
+
+// Snapshot vanilla base state tics and projectile speeds once so fast-monster
+// mode can be toggled idempotently across repeated Nightmare! / -fast / normal
+// level loads without vanilla's double-shift corruption bug (g_game.c:1421-1436).
+const BASE_SARG_TICS: readonly number[] = Array.from(
+  { length: S.S_SARG_PAIN2 - S.S_SARG_RUN1 + 1 },
+  (_, i) => states[S.S_SARG_RUN1 + i].tics,
+);
+const BASE_BRUISERSHOT_SPEED = mobjInfo[MT.MT_BRUISERSHOT].speed; // 15 * FRACUNIT
+const BASE_HEADSHOT_SPEED = mobjInfo[MT.MT_HEADSHOT].speed;       // 10 * FRACUNIT
+const BASE_TROOPSHOT_SPEED = mobjInfo[MT.MT_TROOPSHOT].speed;     // 10 * FRACUNIT
+
+/**
+ * Apply or clear vanilla DOOM's -fast / Nightmare! monster speed mutations
+ * (g_game.c:1421-1436): Pinky/Spectre run/attack/pain states run at 2x speed
+ * (tics >> 1), and Imp/Cacodemon/Baron fireballs fly at 20 * FRACUNIT.
+ */
+export function P_ApplyFastMonsters(fast: boolean): void {
+  for (let i = S.S_SARG_RUN1; i <= S.S_SARG_PAIN2; i++) {
+    const base = BASE_SARG_TICS[i - S.S_SARG_RUN1];
+    states[i].tics = fast ? (base >> 1) : base;
+  }
+  mobjInfo[MT.MT_BRUISERSHOT].speed = fast ? 20 * FRACUNIT : BASE_BRUISERSHOT_SPEED;
+  mobjInfo[MT.MT_HEADSHOT].speed = fast ? 20 * FRACUNIT : BASE_HEADSHOT_SPEED;
+  mobjInfo[MT.MT_TROOPSHOT].speed = fast ? 20 * FRACUNIT : BASE_TROOPSHOT_SPEED;
 }
 
 /** r_main.c R_PointInSubsector / R_PointOnSide. The point is fixed-point and the
@@ -164,7 +205,25 @@ function makeSectorOfSubSector(map: DoomMap): (ss: number) => number {
  * Every P_SpawnMobj draws P_Random, so the RNG state after load is a pure
  * function of spawn order — get it wrong and nothing else can be right.
  */
-export function G_LoadLevel(wad: Wad, mapName: string, skill = 2, carry?: PPlayer): Level {
+export function G_LoadLevel(
+  wad: Wad,
+  mapName: string,
+  skill = SK_MEDIUM,
+  carryOrOpts?: PPlayer | LevelOptions,
+  maybeOpts: LevelOptions = {},
+): Level {
+  const isCarry = carryOrOpts !== undefined && 'health' in carryOrOpts;
+  const carry: PPlayer | undefined = isCarry ? carryOrOpts : undefined;
+  const opts: LevelOptions = isCarry ? maybeOpts : (carryOrOpts ?? maybeOpts);
+  // Clamp skill to vanilla range sk_baby (0) .. sk_nightmare (4) (g_game.c:1379).
+  skill = Math.max(SK_BABY, Math.min(SK_NIGHTMARE, skill | 0));
+  const fastMonsters = Boolean(opts.fastMonsters || skill === SK_NIGHTMARE);
+  const respawnMonsters = Boolean(opts.respawnMonsters || skill === SK_NIGHTMARE);
+  const noMonsters = Boolean(opts.noMonsters);
+
+  // Apply fast-monster state tics & projectile speeds BEFORE spawning things
+  // so initial tics/speeds match vanilla G_InitNew (g_game.c:1416-1436).
+  P_ApplyFastMonsters(fastMonsters);
   // Forward-declared: the enemy env needs a players() getter before the player
   // object exists.
   let playerRef: PPlayer | null = null;
@@ -187,6 +246,10 @@ export function G_LoadLevel(wad: Wad, mapName: string, skill = 2, carry?: PPlaye
     slideMove: P_SlideMove,
     explodeMissile: P_ExplodeMissile,
     ceilingLine: () => ceilingLine,
+    checkPosition: P_CheckPosition,
+    skill: () => skill,
+    respawnMonsters: () => respawnMonsters,
+    levelTime: P_LevelTime,
   });
   P_SetMapLevel(sim, {
     sectorAt,
@@ -232,6 +295,8 @@ export function G_LoadLevel(wad: Wad, mapName: string, skill = 2, carry?: PPlaye
     unsetThingPosition: P_UnsetThingPosition,
     gameTic: P_LevelTime,
     lines: () => sim.lines,
+    skill: () => skill,
+    fastMonsters: () => fastMonsters,
     floatOk: () => floatOk,
     tmFloorZ: () => tmFloorZ,
     checkPosition: P_CheckPosition,
@@ -411,8 +476,13 @@ export function G_LoadLevel(wad: Wad, mapName: string, skill = 2, carry?: PPlaye
     if (mi === undefined) continue; // teleport destinations, unknown editor nums
 
     const info = mobjInfo[mi];
+    // -nomonsters skips MF_COUNTKILL things and Lost Souls (p_mobj.c:768).
+    if (noMonsters && (mi === MT.MT_SKULL || (info.flags & MF.MF_COUNTKILL))) continue;
+
     const z = (info.flags & MF.MF_SPAWNCEILING) ? ONCEILINGZ : ONFLOORZ;
     const mobj = P_SpawnMobj(x << FRACBITS, y << FRACBITS, z, mi);
+    // Record original mapthing_t so Nightmare! / -respawn can respawn killed monsters.
+    mobj.spawnPoint = { x, y, angle, type, options };
 
     // Randomise the initial animation phase — this P_Random draw is part of the
     // sequence, so it must happen even for things that don't visibly animate.
@@ -499,5 +569,9 @@ export function G_LoadLevel(wad: Wad, mapName: string, skill = 2, carry?: PPlaye
   P_SetLightLevel(sim);
   const totalSecret = P_SpawnLightSpecials();
 
-  return { map, sim, player, subSectorAt, sectorAt, exitRequested: () => exitRequested, totalKills, totalItems, totalSecret };
+  return {
+    map, sim, player, skill, fastMonsters, respawnMonsters,
+    subSectorAt, sectorAt, exitRequested: () => exitRequested,
+    totalKills, totalItems, totalSecret,
+  };
 }

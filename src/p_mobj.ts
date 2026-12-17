@@ -1,9 +1,9 @@
 // Map objects. Ported from linuxdoom-1.10/p_mobj.c.
 
-import { FixedMul, FRACUNIT } from './m_fixed.js';
+import { FixedMul, FRACBITS, FRACUNIT } from './m_fixed.js';
 import { P_Random } from './m_random.js';
 import { states, mobjInfo, MF, MT, S } from './info.js';
-import { R_PointToAngle2 } from './r_point.js';
+import { ANG45, R_PointToAngle2 } from './r_point.js';
 import { finesine, finecosine, FINEMASK, ANGLETOFINESHIFT } from './tables.js';
 import { P_AddThinker, P_RemoveThinker, type Thinker } from './p_tick.js';
 import { P_AproxDistance } from './p_maputl.js';
@@ -11,7 +11,10 @@ import { S_StartSound } from './s_sound.js';
 import { P_SetThingPosition, P_UnsetThingPosition } from './p_blockmap.js';
 import { P_CallAction } from './p_action.js';
 import { DI_EAST, MAXPLAYERS } from './p_enemy.js';
-import { ONFLOORZ, ONCEILINGZ, VIEWHEIGHT, FLOATSPEED, type PMobj, type PSector, type PLine } from './p_local.js';
+import {
+  ONFLOORZ, ONCEILINGZ, VIEWHEIGHT, FLOATSPEED, SK_MEDIUM, SK_NIGHTMARE,
+  type PMobj, type PSector, type PLine,
+} from './p_local.js';
 
 /** p_local.h / p_mobj.c. */
 export const GRAVITY = FRACUNIT;
@@ -39,6 +42,14 @@ export interface MobjEnv {
   explodeMissile: (mo: PMobj) => void;
   /** p_map.c ceilingline — last line that narrowed tmCeilingZ in P_CheckPosition. */
   ceilingLine?: () => PLine | null;
+  /** p_map.c P_CheckPosition — guards Nightmare! monster respawns. */
+  checkPosition?: (mo: PMobj, x: number, y: number) => boolean;
+  /** Current gameskill (0..4); Nightmare! spawns monsters with reactionTime = 0. */
+  skill?: () => number;
+  /** True on Nightmare! or -respawn. */
+  respawnMonsters?: () => boolean;
+  /** Current leveltime tic counter (for Nightmare! respawn cadence). */
+  levelTime?: () => number;
 }
 
 let env: MobjEnv;
@@ -124,7 +135,9 @@ export function P_SpawnMobj(x: number, y: number, z: number, type: number): PMob
     target: null,
     tracer: null,
     lastLook: 0,
-    reactionTime: info.reactionTime,
+    // p_mobj.c:503 — Nightmare! monsters spawn with reactiontime = 0 so they
+    // attack immediately upon waking instead of waiting 8 A_Chase calls.
+    reactionTime: (env.skill?.() ?? SK_MEDIUM) === SK_NIGHTMARE ? 0 : info.reactionTime,
     threshold: 0,
     // Vanilla P_SpawnMobj memsets the whole mobj to 0, so movedir starts at
     // DI_EAST (0), NOT DI_NODIR. P_NewChaseDir reads this initial value the first
@@ -132,6 +145,7 @@ export function P_SpawnMobj(x: number, y: number, z: number, type: number): PMob
     // picks — and the P_Random it draws — desyncing demos once monsters engage.
     moveDir: DI_EAST,
     moveCount: 0,
+    spawnPoint: { x: 0, y: 0, angle: 0, type: 0, options: 0 },
   };
 
   // `lastlook = P_Random() % MAXPLAYERS` — which player this monster checks
@@ -174,7 +188,7 @@ export function P_RemoveMobj(mo: PMobj): void {
 export function P_XYMovement(mo: PMobj): void {
   if (mo.momx === 0 && mo.momy === 0) {
     if (mo.flags & MF.MF_SKULLFLY) {
-      // The skull slammed into something — drop out of its charge back to idle.
+      // The charging lost soul slammed into something (p_mobj.c:124).
       mo.flags &= ~MF.MF_SKULLFLY;
       mo.momx = mo.momy = mo.momz = 0;
       P_SetMobjState(mo, mobjInfo[mo.type].spawnState);
@@ -282,7 +296,7 @@ export function P_ZMovement(mo: PMobj): void {
 
   if (mo.z <= mo.floorZ) {
     if (mo.flags & MF.MF_SKULLFLY) {
-      // The skull slammed into the floor — bounce upward (p_mobj.c).
+      // The charging skull slammed into the floor (p_mobj.c:291).
       mo.momz = (-mo.momz) | 0;
     }
     if (mo.momz < 0) {
@@ -312,7 +326,7 @@ export function P_ZMovement(mo: PMobj): void {
     mo.z = (mo.ceilingZ - mo.height) | 0;
 
     if (mo.flags & MF.MF_SKULLFLY) {
-      // Vanilla p_mobj.c negates momz here (after zeroing positive momz).
+      // Vanilla p_mobj.c:337 negates momz here (after zeroing positive momz).
       mo.momz = (-mo.momz) | 0;
     }
 
@@ -321,6 +335,46 @@ export function P_ZMovement(mo: PMobj): void {
       return;
     }
   }
+}
+
+const MTF_AMBUSH = 8;
+
+/**
+ * P_NightmareRespawn (p_mobj.c:357-409). Respawns a killed monster at its
+ * original map spawn point with teleport fog at both the corpse and the new
+ * spawn location, unless the destination is currently occupied.
+ */
+export function P_NightmareRespawn(mobj: PMobj): void {
+  const x = (mobj.spawnPoint.x << FRACBITS) | 0;
+  const y = (mobj.spawnPoint.y << FRACBITS) | 0;
+
+  // Something is occupying its spawn position — wait for it to clear.
+  if (env.checkPosition && !env.checkPosition(mobj, x, y)) return;
+
+  // Spawn a teleport fog at the old corpse spot.
+  const oldFloorZ = mobj.sector ? mobj.sector.floorHeight : mobj.floorZ;
+  const oldFog = P_SpawnMobj(mobj.x, mobj.y, oldFloorZ, MT.MT_TFOG);
+  S_StartSound(oldFog, 'sfx_telept');
+
+  // Spawn a teleport fog at the original map spawn spot.
+  const destSec = env.sectorAt(x, y);
+  const newFog = P_SpawnMobj(x, y, destSec.floorHeight, MT.MT_TFOG);
+  S_StartSound(newFog, 'sfx_telept');
+
+  // Spawn the fresh monster inheriting attributes from the deceased one.
+  const mthing = mobj.spawnPoint;
+  const info = mobjInfo[mobj.type];
+  const z = (info.flags & MF.MF_SPAWNCEILING) ? ONCEILINGZ : ONFLOORZ;
+
+  const mo = P_SpawnMobj(x, y, z, mobj.type);
+  mo.spawnPoint = { ...mthing };
+  mo.angle = (ANG45 * ((mthing.angle / 45) | 0)) >>> 0;
+  if (mthing.options & MTF_AMBUSH) mo.flags |= MF.MF_AMBUSH;
+  // Brief post-teleport pause (18 tics ≈ 0.5s), even on Nightmare! (p_mobj.c:405).
+  mo.reactionTime = 18;
+
+  // Remove the old corpse.
+  P_RemoveMobj(mobj);
 }
 
 /** P_MobjThinker. */
@@ -335,11 +389,23 @@ export function P_MobjThinker(mo: PMobj): void {
     if (mo.removed) return;
   }
 
-  // State cycling. tics === -1 means "stay here forever".
-  if (mo.tics === -1) return;
-  mo.tics--;
-  if (mo.tics <= 0) {
-    P_SetMobjState(mo, states[mo.state].nextState);
+  // State cycling. tics === -1 means "stay here forever" — or wait for Nightmare respawn.
+  if (mo.tics !== -1) {
+    mo.tics--;
+    if (mo.tics <= 0) {
+      P_SetMobjState(mo, states[mo.state].nextState);
+    }
+  } else {
+    // Check for Nightmare! / -respawn monster respawning (p_mobj.c:452-471).
+    if (!(mo.flags & MF.MF_COUNTKILL)) return;
+    if (!env.respawnMonsters?.()) return;
+
+    mo.moveCount++;
+    if (mo.moveCount < 12 * 35) return;
+    if ((env.levelTime?.() ?? 0) & 31) return;
+    if (P_Random() > 4) return;
+
+    P_NightmareRespawn(mo);
   }
 }
 

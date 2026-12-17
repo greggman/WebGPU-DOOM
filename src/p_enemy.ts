@@ -16,7 +16,10 @@ import { R_PointToAngle2, ANG90, ANG180, ANG270 } from './r_point.js';
 import { finesine, finecosine, FINEMASK, ANGLETOFINESHIFT } from './tables.js';
 import { MAPBLOCKSHIFT } from './map.js';
 import { P_BlockThingsIterator } from './p_blockmap.js';
-import { FLOATSPEED, MAXRADIUS, type PMobj, type PPlayer, type PLine, type PSector } from './p_local.js';
+import {
+  FLOATSPEED, MAXRADIUS, SK_MEDIUM, SK_NIGHTMARE,
+  type PMobj, type PPlayer, type PLine, type PSector,
+} from './p_local.js';
 
 /** doomdata.h line flags used by the sound flood. */
 const ML_TWOSIDED = 4;
@@ -91,6 +94,10 @@ export interface EnemyEnv {
   blockMapOrigin?: () => { x: number; y: number };
   /** Blockmap thing iterator (defaults to P_BlockThingsIterator). */
   blockThingsIterator?: (bx: number, by: number, fn: (m: PMobj) => boolean) => boolean;
+  /** Current gameskill (0..4). */
+  skill?: () => number;
+  /** True on Nightmare! or -fast. */
+  fastMonsters?: () => boolean;
 }
 let env: EnemyEnv;
 export function P_SetEnemyEnv(e: EnemyEnv): void {
@@ -250,7 +257,7 @@ export function P_CheckMissileRange(actor: PMobj): boolean {
 
   dist >>= 16;
 
-  // Per-monster tuning, straight from the C (p_enemy.c P_CheckMissileRange).
+  // Per-monster tuning, straight from linuxdoom-1.10/p_enemy.c:224-251.
   if (actor.type === MT.MT_VILE) {
     if (dist > 14 * 64) return false; // too far away
   }
@@ -260,9 +267,7 @@ export function P_CheckMissileRange(actor: PMobj): boolean {
     dist >>= 1;
   }
 
-  if (actor.type === MT.MT_CYBORG ||
-      actor.type === MT.MT_SPIDER ||
-      actor.type === MT.MT_SKULL) {
+  if (actor.type === MT.MT_CYBORG || actor.type === MT.MT_SPIDER || actor.type === MT.MT_SKULL) {
     dist >>= 1;
   }
 
@@ -398,7 +403,7 @@ export function A_FaceTarget(actor: PMobj): void {
   if (!actor.target) return;
   actor.flags &= ~MF.MF_AMBUSH;
   actor.angle = R_PointToAngle2(actor.x, actor.y, actor.target.x, actor.target.y);
-  // Partial invisibility / Spectres (MF_SHADOW) scatter monster aim (p_enemy.c).
+  // Partial invisibility / Spectres (MF_SHADOW) scatter monster aim (p_enemy.c:794).
   if (actor.target.flags & MF.MF_SHADOW) {
     actor.angle = (actor.angle + ((P_Random() - P_Random()) << 21)) >>> 0;
   }
@@ -964,10 +969,16 @@ export function A_Chase(actor: PMobj): void {
     return;
   }
 
-  // Just attacked: take a step before attacking again.
+  const skill = env.skill?.() ?? SK_MEDIUM;
+  const fast = env.fastMonsters?.() ?? (skill === SK_NIGHTMARE);
+
+  // Just attacked: take a step before attacking again — skipped on Nightmare! / -fast
+  // (p_enemy.c:716-722), so monsters immediately re-engage without wandering off.
   if (actor.flags & MF.MF_JUSTATTACKED) {
     actor.flags &= ~MF.MF_JUSTATTACKED;
-    P_NewChaseDir(actor);
+    if (skill !== SK_NIGHTMARE && !fast) {
+      P_NewChaseDir(actor);
+    }
     return;
   }
 
@@ -980,9 +991,9 @@ export function A_Chase(actor: PMobj): void {
   }
 
   if (info.missileState) {
-    // movecount gates missile attacks: a monster that recently changed
-    // direction won't fire. On skills below nightmare this is a hard skip.
-    if (!actor.moveCount && P_CheckMissileRange(actor)) {
+    // movecount gates missile attacks below Nightmare! (unless -fast is enabled);
+    // on Nightmare! / -fast monsters ignore movecount and fire relentlessly (p_enemy.c:738).
+    if ((skill >= SK_NIGHTMARE || fast || !actor.moveCount) && P_CheckMissileRange(actor)) {
       P_SetMobjState(actor, info.missileState);
       actor.flags |= MF.MF_JUSTATTACKED;
       return;

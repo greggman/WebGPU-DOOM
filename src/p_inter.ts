@@ -392,9 +392,9 @@ export function P_DamageMobj(
   const player = target.player;
   if (player && env.skill() === 0) damage >>= 1; // sk_baby: half damage
 
-  // Thrust: getting shot pushes you. Thrust is inversely proportional to MASS,
-  // which is why a cacodemon barely flinches and a zombie flies. Chainsaw hits
-  // suppress knockback so victims stay in melee range (p_inter.c).
+  // Thrust: getting shot pushes you (except chainsaw, which pulls instead of
+  // knocking victims out of reach — p_inter.c:808). Thrust is inversely
+  // proportional to MASS, which is why a cacodemon barely flinches and a zombie flies.
   if (inflictor && !(target.flags & MF.MF_NOCLIP) &&
       (!source || !source.player || source.player.readyWeapon !== WP.wp_chainsaw)) {
     let ang = R_PointToAngle2(inflictor.x, inflictor.y, target.x, target.y);
@@ -414,7 +414,7 @@ export function P_DamageMobj(
   }
 
   if (player) {
-    // End-of-game hell hack (p_inter.c): in E1M8's dark finale exit room
+    // End-of-game hell hack (p_inter.c:838): in E1M8's dark finale exit room
     // (sector special 11), clamp lethal damage to leave 1 HP so monsters or
     // floor ticks cannot kill the player before P_PlayerInSpecialSector exits.
     if (target.sector && target.sector.special === 11 && damage >= target.health) {

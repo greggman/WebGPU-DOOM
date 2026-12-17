@@ -9,7 +9,7 @@
     "watch": "node build.js --watch",
     "serve": "node build.js --serve",
     "typecheck": "tsc --noEmit",
-    "test": "npm run test:validcount && npm run test:specials && npm run test:combat",
+    "test": "npm run test:validcount && npm run test:specials && npm run test:combat && npm run test:difficulty",
     "test:validcount": "esbuild tests/validcount.test.ts --bundle --platform=node --format=esm --log-level=error | node --input-type=module",
     "test:specials": "esbuild tests/p_specials.test.ts --bundle --platform=node --format=esm | node --input-type=module",
     "test:combat": "esbuild tests/combat-ai-parity.test.ts --bundle --platform=node --format=esm --outfile=.combat.test.mjs --log-level=error && node --test .combat.test.mjs && rm -f .combat.test.mjs",
@@ -17,7 +17,8 @@
     "demotrace": "esbuild tools/demotrace.ts --bundle --platform=node --format=esm --outfile=.demotrace.mjs --log-level=error && node .demotrace.mjs",
     "gen": "node tools/gen-info.js && node tools/gen-tables.js",
     "musictest": "esbuild tools/musictest.ts --bundle --platform=node --format=esm --outfile=.musictest.mjs --log-level=error && node .musictest.mjs",
-    "oplcap": "esbuild tools/oplcap.ts --bundle --platform=node --format=esm --outfile=.oplcap.mjs --log-level=error && node .oplcap.mjs"
+    "oplcap": "esbuild tools/oplcap.ts --bundle --platform=node --format=esm --outfile=.oplcap.mjs --log-level=error && node .oplcap.mjs",
+    "test:difficulty": "esbuild tools/difficulty.test.ts --bundle --platform=node --format=esm --outfile=.difficulty.test.mjs --log-level=error && node --test .difficulty.test.mjs && rm -f .difficulty.test.mjs"
   },
   "devDependencies": {
     "@webgpu/types": "^0.1.60",

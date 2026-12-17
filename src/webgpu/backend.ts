@@ -13,6 +13,16 @@ import { createAutomap, automapLumps } from '../automap.js';
 import { createPaletteResources } from '../palette.js';
 import type { PostProcess } from './postprocess.js';
 import { buildTextureArray, type TextureArray } from '../textures.js';
+import {
+  ATLAS_MIP_LEVELS,
+  createEmptyHdInfo,
+  renderAtlasPages,
+  UpscaledPackLoader,
+  type AssetRequest,
+  type PackedAtlasLayout,
+  type UpscaledControl,
+  type UpscaledStatus,
+} from '../upscaled.js';
 
 // Second render target for post-processing: geometric normal (xyz) + linear view
 // depth (w). Only allocated when a post-process factory is supplied, so the plain
@@ -34,8 +44,8 @@ export type PostProcessFactory = (device: GPUDevice, format: GPUTextureFormat) =
 import { spriteTextures } from '../things.js';
 import { initSpriteDefs } from '../sprites.js';
 import { statusBarLumps, weaponSpriteLumps, fontLumps } from '../st_stuff.js';
-import { STBAR_SIDE_NAME, createStbarSidePatch } from '../stbar_side.js';
 import { CROSSHAIR_PATCH_NAME, createCrosshairPatch } from '../crosshair.js';
+import { STBAR_SIDE_NAME, createStbarSidePatch } from '../stbar_side.js';
 import { menuLumps } from '../m_menu.js';
 import { wiLumps } from '../wi_stuff.js';
 import { finaleLumps, finaleFlats } from '../f_finale.js';
@@ -59,6 +69,11 @@ interface LevelGpu {
   skyBindGroup: GPUBindGroup;
   spriteBindGroup: GPUBindGroup;
   spriteLayer: Map<string, number>;
+  worldTextures: LevelGeometry['textures'];
+  skyLayer: number;
+  worldHdTex: GPUTexture | null;
+  worldHdInfoBuf: GPUBuffer;
+  spriteHdInfoBuf: GPUBuffer;
 }
 
 export async function createWebGPUBackend(
@@ -108,6 +123,7 @@ export async function createWebGPUBackend(
   const spritePass = createBillboardPass(device, format, gbf);
   const spriteDefs = initSpriteDefs(wad);
   const sprTex = spriteTextures(wad, spriteDefs); // same for every level; decode once
+  const weaponSet = new Set(weaponSpriteLumps());
   const hud = createHud2D(
     device, format, paletteTex.createView(), colormapTex.createView(), wad,
     [
@@ -118,10 +134,243 @@ export async function createWebGPUBackend(
     gbf,
     [...finaleFlats(), ...borderFlats()],
     [
-      { name: STBAR_SIDE_NAME, img: createStbarSidePatch() },
       { name: CROSSHAIR_PATCH_NAME, img: createCrosshairPatch() },
+      { name: STBAR_SIDE_NAME, img: createStbarSidePatch() },
     ],
   );
+
+  // Upscaled HD texture atlas support (shared sampler + dummy fallback + cached sprite/HUD atlases).
+  const hdLoader = new UpscaledPackLoader();
+  const hdSampler = device.createSampler({
+    label: 'hd-sampler',
+    magFilter: 'linear',
+    minFilter: 'linear',
+    mipmapFilter: 'linear',
+    maxAnisotropy: 8,
+    lodMaxClamp: ATLAS_MIP_LEVELS - 1,
+  });
+  const dummyHdTex = device.createTexture({
+    label: 'hd-dummy',
+    size: [1, 1, 1],
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+  });
+
+  function uploadPackedHdTexture(
+    label: string,
+    layout: PackedAtlasLayout,
+    bitmaps: Map<number, ImageBitmap>,
+  ): GPUTexture {
+    const pages = renderAtlasPages(layout, bitmaps, ATLAS_MIP_LEVELS);
+    const tex = device.createTexture({
+      label,
+      size: [layout.pageSize, layout.pageSize, layout.pageCount],
+      mipLevelCount: ATLAS_MIP_LEVELS,
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    for (let p = 0; p < pages.length; p++) {
+      for (let m = 0; m < pages[p].levels.length; m++) {
+        const c = pages[p].levels[m];
+        device.queue.copyExternalImageToTexture(
+          { source: c },
+          { texture: tex, origin: [0, 0, p], mipLevel: m },
+          [c.width, c.height],
+        );
+      }
+    }
+    return tex;
+  }
+
+  let spriteHdTex: GPUTexture | null = null;
+  let spriteHdLayoutInfo: Float32Array<ArrayBuffer> | null = null;
+  let hudHdLoaded = false;
+  let sharedHdPromise: Promise<boolean> | null = null;
+
+  let upscaledWant = false;
+  let upscaledEnabled = false;
+  let upscaledStatus: UpscaledStatus = 'off';
+  const upscaledListeners = new Set<(enabled: boolean, status: UpscaledStatus) => void>();
+  let levelGen = 0;
+
+  function notifyUpscaled(): void {
+    for (const fn of upscaledListeners) fn(upscaledEnabled, upscaledStatus);
+  }
+
+  function makeStorageBuffer(label: string, data: Float32Array<ArrayBuffer>): GPUBuffer {
+    const buf = device.createBuffer({
+      label,
+      size: Math.max(32, data.byteLength),
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(buf, 0, data);
+    return buf;
+  }
+
+  function buildSpriteHdInfoForLevel(worldCount: number): Float32Array<ArrayBuffer> {
+    const total = worldCount + sprTex.length;
+    const out = createEmptyHdInfo(total);
+    if (spriteHdLayoutInfo) {
+      out.set(spriteHdLayoutInfo, worldCount * 8);
+    }
+    return out;
+  }
+
+  function rebuildLevelBindGroups(cur: LevelGpu): void {
+    const worldView = (cur.worldHdTex ?? dummyHdTex).createView({ dimension: '2d-array' });
+    const sprView = (spriteHdTex ?? dummyHdTex).createView({ dimension: '2d-array' });
+    cur.bindGroup = device.createBindGroup({
+      layout: pass.layout,
+      entries: [
+        { binding: 0, resource: { buffer: pass.globals } },
+        { binding: 1, resource: paletteTex.createView() },
+        { binding: 2, resource: colormapTex.createView() },
+        { binding: 3, resource: cur.atlas.texture.createView() },
+        { binding: 4, resource: { buffer: cur.atlas.sizes } },
+        { binding: 5, resource: { buffer: cur.sectorLightBuf } },
+        { binding: 6, resource: { buffer: cur.texTransBuf } },
+        { binding: 7, resource: worldView },
+        { binding: 8, resource: hdSampler },
+        { binding: 9, resource: { buffer: cur.worldHdInfoBuf } },
+      ],
+    });
+    cur.skyBindGroup = device.createBindGroup({
+      layout: skyPass.layout,
+      entries: [
+        { binding: 0, resource: { buffer: skyPass.globals } },
+        { binding: 1, resource: paletteTex.createView() },
+        { binding: 2, resource: cur.atlas.texture.createView() },
+        { binding: 3, resource: { buffer: cur.atlas.sizes } },
+        { binding: 4, resource: worldView },
+        { binding: 5, resource: hdSampler },
+        { binding: 6, resource: { buffer: cur.worldHdInfoBuf } },
+      ],
+    });
+    cur.spriteBindGroup = device.createBindGroup({
+      layout: spritePass.layout,
+      entries: [
+        { binding: 0, resource: { buffer: pass.globals } },
+        { binding: 1, resource: paletteTex.createView() },
+        { binding: 2, resource: colormapTex.createView() },
+        { binding: 3, resource: cur.atlas.texture.createView() },
+        { binding: 4, resource: { buffer: cur.atlas.sizes } },
+        { binding: 5, resource: { buffer: spritePass.camera } },
+        { binding: 6, resource: sprView },
+        { binding: 7, resource: hdSampler },
+        { binding: 8, resource: { buffer: cur.spriteHdInfoBuf } },
+      ],
+    });
+  }
+
+  async function ensureSharedHdLoaded(): Promise<boolean> {
+    if (spriteHdTex && hudHdLoaded) return true;
+    if (!sharedHdPromise) {
+      sharedHdPromise = (async () => {
+        const manifest = await hdLoader.loadManifest();
+        if (!manifest) return false;
+
+        const sprReqs: AssetRequest[] = sprTex.map((t, i) => ({
+          layer: i,
+          category: 'sprites',
+          name: t.name,
+        }));
+        const hudReqs: AssetRequest[] = hud.patchNames.map((name, i) => ({
+          layer: i,
+          category: weaponSet.has(name) ? 'sprites' : 'hud',
+          name,
+        }));
+
+        const [sprPacked, hudPacked] = await Promise.all([
+          hdLoader.loadAndPack(sprTex.length, sprReqs),
+          hdLoader.loadAndPack(hud.patchNames.length, hudReqs),
+        ]);
+        if (!sprPacked || !hudPacked) return false;
+        if (sprPacked.loadedCount === 0 && hudPacked.loadedCount === 0) return false;
+
+        spriteHdTex = uploadPackedHdTexture('hd-sprites', sprPacked.layout, sprPacked.bitmaps);
+        spriteHdLayoutInfo = sprPacked.layout.infoData;
+        const hudHdTex = uploadPackedHdTexture('hd-hud', hudPacked.layout, hudPacked.bitmaps);
+        hud.setHdAtlas(hudHdTex, hudPacked.layout.infoData);
+        hudHdLoaded = true;
+        return true;
+      })();
+    }
+    const ok = await sharedHdPromise;
+    if (!ok) sharedHdPromise = null;
+    return ok;
+  }
+
+  async function loadWorldHdForCurrentLevel(gen: number): Promise<boolean> {
+    const cur = gpu;
+    if (!cur) return true;
+    const reqs: AssetRequest[] = cur.worldTextures.map((t, i) => ({
+      layer: i,
+      category: t.category === 'flats' ? 'flats' : 'walls',
+      name: t.name,
+      skyWrapX: i === cur.skyLayer,
+    }));
+    const packed = await hdLoader.loadAndPack(cur.worldTextures.length, reqs);
+    if (!packed || gen !== levelGen || gpu !== cur) return false;
+    const nextTex = uploadPackedHdTexture('hd-world', packed.layout, packed.bitmaps);
+    if (gen !== levelGen || gpu !== cur) {
+      nextTex.destroy();
+      return false;
+    }
+    cur.worldHdTex?.destroy();
+    cur.worldHdInfoBuf.destroy();
+    cur.spriteHdInfoBuf.destroy();
+    cur.worldHdTex = nextTex;
+    cur.worldHdInfoBuf = makeStorageBuffer('hd-world-info', packed.layout.infoData);
+    cur.spriteHdInfoBuf = makeStorageBuffer('hd-sprite-info', buildSpriteHdInfoForLevel(cur.worldTextures.length));
+    rebuildLevelBindGroups(cur);
+    return true;
+  }
+
+  const upscaled: UpscaledControl = {
+    get enabled() { return upscaledEnabled; },
+    get status() { return upscaledStatus; },
+    get manifest() { return hdLoader.manifest; },
+    async setEnabled(on: boolean): Promise<boolean> {
+      upscaledWant = on;
+      if (!on) {
+        upscaledEnabled = false;
+        upscaledStatus = 'off';
+        hud.setUpscaled(false);
+        notifyUpscaled();
+        return false;
+      }
+      if (upscaledEnabled && upscaledStatus === 'on' && (!gpu || gpu.worldHdTex)) {
+        return true;
+      }
+      upscaledStatus = 'loading';
+      notifyUpscaled();
+      const sharedOk = await ensureSharedHdLoaded();
+      if (!upscaledWant) return false;
+      if (!sharedOk) {
+        upscaledEnabled = false;
+        upscaledStatus = 'error';
+        hud.setUpscaled(false);
+        notifyUpscaled();
+        return false;
+      }
+      if (gpu && !gpu.worldHdTex) {
+        await loadWorldHdForCurrentLevel(levelGen);
+      }
+      if (!upscaledWant) return false;
+      upscaledEnabled = true;
+      upscaledStatus = 'on';
+      hud.setUpscaled(true);
+      notifyUpscaled();
+      return true;
+    },
+    toggle(): Promise<boolean> {
+      return this.setEnabled(!upscaledWant);
+    },
+    onChange(listener) {
+      upscaledListeners.add(listener);
+      return () => { upscaledListeners.delete(listener); };
+    },
+  };
 
   const MAX_SPRITES = 1024;
   const instanceBuf = device.createBuffer({
@@ -173,9 +422,11 @@ export async function createWebGPUBackend(
   }
 
   function setLevel(geo: LevelGeometry, sectorCount: number): void {
+    levelGen++;
     if (gpu) {
       gpu.atlas.texture.destroy(); gpu.atlas.sizes.destroy();
       gpu.vbo.destroy(); gpu.skyVbo.destroy(); gpu.sectorLightBuf.destroy(); gpu.texTransBuf.destroy();
+      gpu.worldHdTex?.destroy(); gpu.worldHdInfoBuf.destroy(); gpu.spriteHdInfoBuf.destroy();
     }
     const spriteLayer = new Map<string, number>();
     for (let i = 0; i < sprTex.length; i++) spriteLayer.set(sprTex[i].name, geo.textures.length + i);
@@ -196,40 +447,30 @@ export async function createWebGPUBackend(
     const texTransBuf = device.createBuffer({ label: 'tex-translation', size: Math.max(16, texTransData.byteLength), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     device.queue.writeBuffer(texTransBuf, 0, texTransData);
 
-    const bindGroup = device.createBindGroup({
-      layout: pass.layout,
-      entries: [
-        { binding: 0, resource: { buffer: pass.globals } },
-        { binding: 1, resource: paletteTex.createView() },
-        { binding: 2, resource: colormapTex.createView() },
-        { binding: 3, resource: atlas.texture.createView() },
-        { binding: 4, resource: { buffer: atlas.sizes } },
-        { binding: 5, resource: { buffer: sectorLightBuf } },
-        { binding: 6, resource: { buffer: texTransBuf } },
-      ],
-    });
-    const skyBindGroup = device.createBindGroup({
-      layout: skyPass.layout,
-      entries: [
-        { binding: 0, resource: { buffer: skyPass.globals } },
-        { binding: 1, resource: paletteTex.createView() },
-        { binding: 2, resource: atlas.texture.createView() },
-        { binding: 3, resource: { buffer: atlas.sizes } },
-      ],
-    });
-    const spriteBindGroup = device.createBindGroup({
-      layout: spritePass.layout,
-      entries: [
-        { binding: 0, resource: { buffer: pass.globals } },
-        { binding: 1, resource: paletteTex.createView() },
-        { binding: 2, resource: colormapTex.createView() },
-        { binding: 3, resource: atlas.texture.createView() },
-        { binding: 4, resource: { buffer: atlas.sizes } },
-        { binding: 5, resource: { buffer: spritePass.camera } },
-      ],
-    });
+    const worldHdInfoBuf = makeStorageBuffer('hd-world-info', createEmptyHdInfo(geo.textures.length));
+    const spriteHdInfoBuf = makeStorageBuffer('hd-sprite-info', buildSpriteHdInfoForLevel(geo.textures.length));
 
-    gpu = { atlas, vbo, vboCapacity, count: geo.count, skyVbo, skyVboCapacity, skyCount: geo.skyCount, sectorLightBuf, texTransBuf, bindGroup, skyBindGroup, spriteBindGroup, spriteLayer };
+    gpu = {
+      atlas, vbo, vboCapacity, count: geo.count,
+      skyVbo, skyVboCapacity, skyCount: geo.skyCount,
+      sectorLightBuf, texTransBuf,
+      bindGroup: null as unknown as GPUBindGroup,
+      skyBindGroup: null as unknown as GPUBindGroup,
+      spriteBindGroup: null as unknown as GPUBindGroup,
+      spriteLayer,
+      worldTextures: geo.textures,
+      skyLayer: geo.skyLayer,
+      worldHdTex: null,
+      worldHdInfoBuf,
+      spriteHdInfoBuf,
+    };
+    rebuildLevelBindGroups(gpu);
+    if (upscaledWant) {
+      const gen = levelGen;
+      void ensureSharedHdLoaded().then((ok) => {
+        if (ok && upscaledWant && gen === levelGen) void loadWorldHdForCurrentLevel(gen);
+      });
+    }
     console.log(`${geo.count / 3} tris, ${atlas.layerCount} layers, ${allThinkers().length} thinkers`);
   }
 
@@ -279,6 +520,7 @@ export async function createWebGPUBackend(
     get height() { return height; },
     automap,
     postProcess: postprocess ?? undefined,
+    upscaled,
     spriteLayerOf: (name) => gpu?.spriteLayer.get(name),
     resize,
     setLevel,
@@ -333,7 +575,7 @@ export async function createWebGPUBackend(
     },
     hudBeginFrame: () => hud.beginFrame(),
     drawSky(mvp, right, _up, forward, tanHalfX, tanHalfY, skyLayer, paletteRow) {
-      writeSkyGlobals(device, skyPass, mvp, right, forward, tanHalfX, tanHalfY, vpX, vpY, vpW, vpH, skyLayer, paletteRow);
+      writeSkyGlobals(device, skyPass, mvp, right, forward, tanHalfX, tanHalfY, vpX, vpY, vpW, vpH, skyLayer, paletteRow, upscaledEnabled);
       rp!.setViewport(vpX, vpY, vpW, vpH, 0, 1);
       rp!.setBindGroup(0, gpu!.skyBindGroup);
       if (gpu!.skyCount > 0) {
@@ -345,7 +587,7 @@ export async function createWebGPUBackend(
       rp!.draw(3);
     },
     drawWorld(mvp, paletteRow, fixedMap, extralight, sectorLight, texTrans) {
-      writeGlobals(device, pass, mvp, paletteRow, fixedMap, extralight);
+      writeGlobals(device, pass, mvp, paletteRow, fixedMap, extralight, upscaledEnabled);
       device.queue.writeBuffer(gpu!.sectorLightBuf, 0, sectorLight);
       device.queue.writeBuffer(gpu!.texTransBuf, 0, texTrans);
       rp!.setViewport(vpX, vpY, vpW, vpH, 0, 1);

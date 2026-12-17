@@ -82,7 +82,7 @@ function flatToTexture(name: string, lump: Uint8Array): Texture {
     data[i * 2 + 1] = 255;
   }
   // Flats anchor at their corner, not a sprite-style offset.
-  return { name, width: 64, height: 64, data, masked: false, leftOffset: 0, topOffset: 0 };
+  return { name, width: 64, height: 64, data, masked: false, leftOffset: 0, topOffset: 0, category: 'flats' };
 }
 
 /** Switch partner: SW1* <-> SW2*, matching p_switch.ts P_InitSwitchList. */

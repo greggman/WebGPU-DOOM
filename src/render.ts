@@ -8,14 +8,16 @@
 // group, one draw for the whole level.
 
 import { vertexStride } from './level.js';
+import { WGSL_DOOM_SHADE_HELPERS } from './upscaled.js';
 
 const shader = (gb: boolean): string => /* wgsl */ `
+${WGSL_DOOM_SHADE_HELPERS}
 struct Globals {
-  mvp        : mat4x4f,
-  paletteRow : u32,   // PLAYPAL index: damage/pickup/radsuit (vanilla swaps the palette outright)
-  fixedMap   : i32,   // -1 = distance shading, >=0 = force COLORMAP row (32 = invulnerability)
-  extralight : f32,   // weapon flash / light-amp visor
-  _pad       : f32,
+  mvp         : mat4x4f,
+  paletteRow  : u32,   // PLAYPAL index: damage/pickup/radsuit (vanilla swaps the palette outright)
+  fixedMap    : i32,   // -1 = distance shading, >=0 = force COLORMAP row (32 = invulnerability)
+  extralight  : f32,   // weapon flash / light-amp visor
+  useUpscaled : u32,   // 0 = classic indexed WAD textures, 1 = AI-upscaled HD RGBA atlas
 };
 
 @group(0) @binding(0) var<uniform> g : Globals;
@@ -32,6 +34,9 @@ struct Globals {
 // animation frame shows this tic (identity for non-animated layers). DOOM's
 // flattranslation[]/texturetranslation[] — animates without a rebuild.
 @group(0) @binding(6) var<storage, read> texTrans : array<u32>;
+@group(0) @binding(7) var hdAtlas   : texture_2d_array<f32>;
+@group(0) @binding(8) var hdSampler : sampler;
+@group(0) @binding(9) var<storage, read> hdInfo : array<HdEntry>;
 
 struct VsIn {
   @location(0) pos      : vec3f,
@@ -78,20 +83,12 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
   // correct for walls and floors alike. WebGPU framebuffer Y points DOWN (unlike
   // WebGL's Y-up), so cross(dpdy, dpdx) produces outward wall normals and (0,+1,0)
   // upward floor normals, matching WebGL2 and billboard.ts. Computed before any
-  // discard so it stays in uniform control flow.
+  // discard so it stays in uniform control flow, alongside continuous uv derivatives.
   ${gb ? 'let normal = normalize(cross(dpdy(in.worldPos), dpdx(in.worldPos)));' : ''}
-  // Wrap against the layer's REAL size, not the padded array size. Manual wrap
-  // is not a workaround here -- an indexed texture can never be filtered or
-  // hardware-wrapped, because the average of palette index 3 and index 200 is
-  // not a color between them.
-  let layer = texTrans[in.layer];   // resolve the animation frame for this tic
-  let size = texInfo[layer].xy;
-  // Clamp to size - 1: in IEEE-754 float32, fract(-1e-8) rounds to 1.0, which
-  // would read padded texel size (coverage 0 -> discarded 1px hairline seam).
-  let texel = clamp(vec2i(fract(in.uv) * size), vec2i(0), vec2i(size) - vec2i(1));
-  let idx = textureLoad(atlas, texel, layer, 0);
+  let duvdx = dpdx(in.uv);
+  let duvdy = dpdy(in.uv);
 
-  if (idx.g == 0u) { discard; }   // uncovered texel: grates, fences
+  let layer = texTrans[in.layer];   // resolve the animation frame for this tic
 
   var row : i32;
   if (g.fixedMap >= 0) {
@@ -118,8 +115,25 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
     row = clamp(startMap - brighten, 0, 31);
   }
 
-  let remap = textureLoad(colormap, vec2i(i32(idx.r), row), 0).r;
-  let rgb = textureLoad(palette, vec2i(i32(remap), i32(g.paletteRow)), 0).rgb;
+  var rgb : vec3f;
+  let hd = hdInfo[layer];
+  if (g.useUpscaled != 0u && hd.info.x >= 0.0) {
+    let tiled = fract(in.uv);
+    let sampleUV = hd.rect.xy + tiled * hd.rect.zw;
+    let hdTex = textureSampleGrad(hdAtlas, hdSampler, sampleUV, i32(hd.info.x), duvdx * hd.rect.zw, duvdy * hd.rect.zw);
+    if (hdTex.a < 0.5) { discard; }
+    rgb = applyDoomShade(hdTex.rgb, row, g.paletteRow);
+  } else {
+    // Wrap against the layer's REAL size, not the padded array size.
+    // Clamp to size - 1: in IEEE-754 float32, fract(-1e-8) rounds to 1.0, which
+    // would read padded texel size (coverage 0 -> discarded 1px hairline seam).
+    let size = texInfo[layer].xy;
+    let texel = clamp(vec2i(fract(in.uv) * size), vec2i(0), vec2i(size) - vec2i(1));
+    let idx = textureLoad(atlas, texel, layer, 0);
+    if (idx.g == 0u) { discard; }   // uncovered texel: grates, fences
+    let remap = textureLoad(colormap, vec2i(i32(idx.r), row), 0).r;
+    rgb = textureLoad(palette, vec2i(i32(remap), i32(g.paletteRow)), 0).rgb;
+  }
   // meta: per-surface uv (wrapped to a tile), the packed surface kind|flags,
   // category = SID_WORLD (1).
   ${gb ? 'var o : FsOut; o.color = vec4f(rgb, 1.0); o.nd = vec4f(normal, in.viewDepth); let uvw = fract(in.uv); o.mval = vec4u(u32(uvw.x * 65535.0), u32(uvw.y * 65535.0), in.surface, 1u); return o;' : 'return vec4f(rgb, 1.0);'}
@@ -147,6 +161,9 @@ export function createPass(device: GPUDevice, format: GPUTextureFormat, gbufferF
       { binding: 4, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
       { binding: 5, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
       { binding: 6, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+      { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+      { binding: 8, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 9, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
     ],
   });
 
@@ -196,10 +213,12 @@ export function writeGlobals(
   paletteRow: number,
   fixedMap: number,
   extralight: number,
+  useUpscaled = false,
 ): void {
   globalsF32.set(mvp);
   globalsView.setUint32(64, paletteRow, true);
   globalsView.setInt32(68, fixedMap, true);
   globalsView.setFloat32(72, extralight, true);
+  globalsView.setUint32(76, useUpscaled ? 1 : 0, true);
   device.queue.writeBuffer(pass.globals, 0, globalsScratch);
 }

@@ -20,18 +20,21 @@
 // fixedMap == 32), while still respecting PLAYPAL paletteRow tints (pain,
 // berserk, pickup, radsuit).
 
+import { WGSL_DOOM_SHADE_HELPERS } from './upscaled.js';
+
 const shader = (gb: boolean): string => /* wgsl */ `
+${WGSL_DOOM_SHADE_HELPERS}
 struct SkyGlobals {
-  mvp        : mat4x4f,
-  right      : vec3f,
-  tanHalfX   : f32,
-  forward    : vec3f,
-  tanHalfY   : f32,
-  vpRect     : vec4f,   // x, y, w, h of the 3D viewport in canvas pixels (top-left origin)
-  layer      : u32,
-  paletteRow : u32,
-  _p0        : u32,
-  _p1        : u32,
+  mvp         : mat4x4f,
+  right       : vec3f,
+  tanHalfX    : f32,
+  forward     : vec3f,
+  tanHalfY    : f32,
+  vpRect      : vec4f,   // x, y, w, h of the 3D viewport in canvas pixels (top-left origin)
+  layer       : u32,
+  paletteRow  : u32,
+  useUpscaled : u32,
+  _p1         : u32,
 };
 
 @group(0) @binding(0) var<uniform> s : SkyGlobals;
@@ -40,6 +43,9 @@ struct SkyGlobals {
 // vec4f: xy = real size, zw = sprite anchor (unused here). Shared layout with
 // render.ts and billboard.ts.
 @group(0) @binding(3) var<storage, read> texInfo : array<vec4f>;
+@group(0) @binding(4) var hdAtlas   : texture_2d_array<f32>;
+@group(0) @binding(5) var hdSampler : sampler;
+@group(0) @binding(6) var<storage, read> hdInfo : array<HdEntry>;
 
 struct VsOut {
   @builtin(position) clip : vec4f,
@@ -88,23 +94,31 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
   let rawV = texY / size.y;
   let v = clamp(rawV, 0.0, 1.0);
 
-  // Clamp texel coordinates strictly to [0, size - 1] so v = 1.0 never reads
-  // out-of-bounds black row 128.
-  let maxTexel = vec2i(size) - vec2i(1);
-  let texel = clamp(vec2i(i32(floor(u * size.x)), i32(floor(texY))), vec2i(0), maxTexel);
-  let idx = textureLoad(atlas, texel, s.layer, 0);
+  var rgb : vec3f;
+  let hd = hdInfo[s.layer];
+  if (s.useUpscaled != 0u && hd.info.x >= 0.0) {
+    let sampleUV = hd.rect.xy + vec2f(u, v) * hd.rect.zw;
+    let hdRgb = textureSampleLevel(hdAtlas, hdSampler, sampleUV, i32(hd.info.x), 0.0).rgb;
+    rgb = applyDoomPaletteTint(hdRgb, s.paletteRow);
+  } else {
+    // Clamp texel coordinates strictly to [0, size - 1] so v = 1.0 never reads
+    // out-of-bounds black row 128.
+    let maxTexel = vec2i(size) - vec2i(1);
+    let texel = clamp(vec2i(i32(floor(u * size.x)), i32(floor(texY))), vec2i(0), maxTexel);
+    let idx = textureLoad(atlas, texel, s.layer, 0);
 
-  // Full bright (no COLORMAP / exempt from Invulnerability fixedMap), tinted by PLAYPAL row.
-  var rgb = textureLoad(palette, vec2i(i32(idx.r), i32(s.paletteRow)), 0).rgb;
-  // Smooth sky-dome cap when pitching steeply upward past row 0 so the top row
-  // doesn't stretch into radial zenith streaks.
-  if (rawV < 0.08) {
-    var cap = vec3f(0.0);
-    for (var k = 0; k < 8; k++) {
-      let ci = textureLoad(atlas, vec2i(i32((f32(k) + 0.5) * 0.125 * size.x), 0), s.layer, 0);
-      cap += textureLoad(palette, vec2i(i32(ci.r), i32(s.paletteRow)), 0).rgb;
+    // Full bright (no COLORMAP / exempt from Invulnerability fixedMap), tinted by PLAYPAL row.
+    rgb = textureLoad(palette, vec2i(i32(idx.r), i32(s.paletteRow)), 0).rgb;
+    // Smooth sky-dome cap when pitching steeply upward past row 0 so the top row
+    // doesn't stretch into radial zenith streaks.
+    if (rawV < 0.08) {
+      var cap = vec3f(0.0);
+      for (var k = 0; k < 8; k++) {
+        let ci = textureLoad(atlas, vec2i(i32((f32(k) + 0.5) * 0.125 * size.x), 0), s.layer, 0);
+        cap += textureLoad(palette, vec2i(i32(ci.r), i32(s.paletteRow)), 0).rgb;
+      }
+      rgb = mix(rgb, cap * 0.125, smoothstep(0.08, -0.08, rawV));
     }
-    rgb = mix(rgb, cap * 0.125, smoothstep(0.08, -0.08, rawV));
   }
   ${gb ? 'var o : FsOut; o.color = vec4f(rgb, 1.0); o.nd = vec4f(0.0, 0.0, 0.0, 20000.0); o.mval = vec4u(u32(u * 65535.0), u32(v * 65535.0), 0u, 0u); return o;' : 'return vec4f(rgb, 1.0);'}
 }
@@ -128,6 +142,9 @@ export function createSkyPass(device: GPUDevice, format: GPUTextureFormat, gbuff
       { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
       { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'uint', viewDimension: '2d-array' } },
       { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+      { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+      { binding: 5, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 6, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
     ],
   });
   const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
@@ -187,6 +204,7 @@ export function writeSkyGlobals(
   vpH: number,
   layer: number,
   paletteRow: number,
+  useUpscaled = false,
 ): void {
   f32.set(mvp, 0);
   f32.set(right, 16);   f32[19] = tanHalfX;
@@ -194,5 +212,6 @@ export function writeSkyGlobals(
   f32[24] = vpX; f32[25] = vpY; f32[26] = vpW; f32[27] = vpH;
   u32[28] = layer;
   u32[29] = paletteRow;
+  u32[30] = useUpscaled ? 1 : 0;
   device.queue.writeBuffer(pass.globals, 0, scratch);
 }

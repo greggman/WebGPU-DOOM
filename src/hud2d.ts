@@ -11,6 +11,7 @@ import { decodePatch, decodeFlat, type IndexedImage } from './patch.js';
 import type { Wad } from './wad.js';
 import { SID_HUD } from './spriteid.js';
 import { VIRT_W, VIRT_H, clipHudQuad } from './view.js';
+import { createEmptyHdInfo, WGSL_DOOM_SHADE_HELPERS } from './upscaled.js';
 
 export { VIRT_W, VIRT_H };
 
@@ -18,17 +19,21 @@ export { VIRT_W, VIRT_H };
 // multiple HUD batches per frame (weapon, status bar, messages, menu) share
 // one instance buffer without clobbering each other's state.
 const shader = (gb: boolean): string => /* wgsl */ `
+${WGSL_DOOM_SHADE_HELPERS}
 struct HudGlobals {
-  scale    : vec2f,   // centered 4:3 NDC scale (hudScaleX, hudScaleY)
-  fuzzTick : u32,     // 35Hz tic counter for animated Partial Invisibility fuzz
-  _pad     : u32,
+  scale       : vec2f,   // centered 4:3 NDC scale (hudScaleX, hudScaleY)
+  fuzzTick    : u32,     // 35Hz tic counter for animated Partial Invisibility fuzz
+  useUpscaled : u32,     // 1 when Retro Upscale / HD HUD atlas is active
 };
 
-@group(0) @binding(0) var palette  : texture_2d<f32>;
-@group(0) @binding(1) var atlas    : texture_2d_array<u32>;
+@group(0) @binding(0) var palette   : texture_2d<f32>;
+@group(0) @binding(1) var atlas     : texture_2d_array<u32>;
 @group(0) @binding(2) var<storage, read> sizes : array<vec2f>;
-@group(0) @binding(3) var colormap : texture_2d<u32>;
+@group(0) @binding(3) var colormap  : texture_2d<u32>;
 @group(0) @binding(4) var<uniform> hud : HudGlobals;
+@group(0) @binding(5) var hdAtlas   : texture_2d_array<f32>;
+@group(0) @binding(6) var hdSampler : sampler;
+@group(0) @binding(7) var<storage, read> hdInfo : array<HdEntry>;
 
 struct Inst {
   @location(0) rect : vec4f,  // clipped x, y, w, h in 320x200 virtual space
@@ -74,27 +79,46 @@ ${gb ? 'struct FsOut { @location(0) color : vec4f, @location(1) nd : vec4f, @loc
 
 @fragment
 fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
-  let size = sizes[in.layer];
-  let texel = vec2i(clamp(in.uv * size, vec2f(0.0), size - vec2f(1.0)));
-  let idx = textureLoad(atlas, texel, in.layer, 0);
-  if (idx.g == 0u) { discard; }   // patch transparency
+  let duvdx = dpdx(in.uv);
+  let duvdy = dpdy(in.uv);
 
-  var palIdx = i32(idx.r);
+  let hd = hdInfo[in.layer];
+  let useHd = hud.useUpscaled != 0u && hd.info.x >= 0.0;
+  var rgb : vec3f;
   var alpha = 1.0;
-  if (in.fuzz != 0u) {
-    // Partial Invisibility animated fuzz quantized to DOOM's 320x200 virtual
-    // pixel grid, advancing at 35Hz (hud.fuzzTick).
-    let cell = vec2u(max(floor(in.virtPos), vec2f(0.0)));
-    let h = (cell.x * 374761393u) ^ (cell.y * 668265263u) ^ (hud.fuzzTick * 2147483647u);
-    let n = (h ^ (h >> 13u)) * 1274126177u;
-    let grain = f32((n >> 24u) & 255u) / 255.0;
-    let darkRow = clamp(18 + i32(grain * 14.0), 18, 31);
-    palIdx = i32(textureLoad(colormap, vec2i(palIdx, darkRow), 0).r);
-    alpha = 0.28 + grain * 0.56;
-  } else if (in.cmapRow >= 0) {
-    palIdx = i32(textureLoad(colormap, vec2i(palIdx, in.cmapRow), 0).r);
+
+  if (useHd && in.fuzz == 0u) {
+    let halfTexel = vec2f(0.5) / max(hd.info.zw, vec2f(1.0));
+    let sampleUV = hd.rect.xy + clamp(in.uv, halfTexel, vec2f(1.0) - halfTexel) * hd.rect.zw;
+    let hdTex = textureSampleGrad(hdAtlas, hdSampler, sampleUV, i32(hd.info.x), duvdx * hd.rect.zw, duvdy * hd.rect.zw);
+    if (hdTex.a < 0.5) { discard; }
+    if (in.cmapRow >= 0) {
+      rgb = applyDoomShade(hdTex.rgb, in.cmapRow, in.palRow);
+    } else {
+      rgb = applyDoomPaletteTint(hdTex.rgb, in.palRow);
+    }
+  } else {
+    let size = sizes[in.layer];
+    let texel = vec2i(clamp(in.uv * size, vec2f(0.0), size - vec2f(1.0)));
+    let idx = textureLoad(atlas, texel, in.layer, 0);
+    if (idx.g == 0u) { discard; }   // patch transparency
+
+    var palIdx = i32(idx.r);
+    if (in.fuzz != 0u) {
+      // Partial Invisibility animated fuzz quantized to DOOM's 320x200 virtual
+      // pixel grid, advancing at 35Hz (hud.fuzzTick).
+      let cell = vec2u(max(floor(in.virtPos), vec2f(0.0)));
+      let h = (cell.x * 374761393u) ^ (cell.y * 668265263u) ^ (hud.fuzzTick * 2147483647u);
+      let n = (h ^ (h >> 13u)) * 1274126177u;
+      let grain = f32((n >> 24u) & 255u) / 255.0;
+      let darkRow = clamp(18 + i32(grain * 14.0), 18, 31);
+      palIdx = i32(textureLoad(colormap, vec2i(palIdx, darkRow), 0).r);
+      alpha = 0.28 + grain * 0.56;
+    } else if (in.cmapRow >= 0) {
+      palIdx = i32(textureLoad(colormap, vec2i(palIdx, in.cmapRow), 0).r);
+    }
+    rgb = textureLoad(palette, vec2i(palIdx, i32(in.palRow)), 0).rgb;
   }
-  let rgb = textureLoad(palette, vec2i(palIdx, i32(in.palRow)), 0).rgb;
   ${gb ? 'var o : FsOut; o.color = vec4f(rgb, alpha); o.nd = vec4f(0.0, 0.0, 0.0, 0.0); o.mval = vec4u(u32(clamp(in.uv.x, 0.0, 1.0) * 65535.0), u32(clamp(in.uv.y, 0.0, 1.0) * 65535.0), 0u, in.sid); return o;' : 'return vec4f(rgb, alpha);'}
 }
 `;
@@ -105,10 +129,16 @@ const INSTANCE_STRIDE = FLOATS * 4; // 32 bytes
 export interface Hud2D {
   /** Layer index for a patch, by lump name. */
   layerOf: Map<string, number>;
+  /** Ordered lump names matching layer indices 0..N-1. */
+  patchNames: string[];
   /** Patch dimensions and anchor, by lump name (for right/centre alignment). */
   patchOf: Map<string, IndexedImage>;
   /** Update the centered 4:3 NDC scale and 35Hz fuzz tic counter. */
   setGlobals(scaleX: number, scaleY: number, fuzzTick: number): void;
+  /** Toggle sampling from the upscaled HD HUD atlas. */
+  setUpscaled(on: boolean): void;
+  /** Bind a loaded HD HUD atlas texture + HdEntry table. */
+  setHdAtlas(hdTexture: GPUTexture, hdInfoData: Float32Array<ArrayBuffer>): void;
   /** Reset the per-frame instance cursor (and free any buffers retired last frame). */
   beginFrame(): void;
   /** Append a batch of quads and record a draw. Grows dynamically with no 512 cap. */
@@ -156,8 +186,10 @@ export function createHud2D(
     seen.add(n);
     patches.push({ name: n, img: decodeFlat(wad.lump(n)) });
   }
-  for (const p of extraPatches) {
-    patches.push(p);
+  for (const ep of extraPatches) {
+    if (seen.has(ep.name)) continue;
+    seen.add(ep.name);
+    patches.push(ep);
   }
 
   let maxW = 1, maxH = 1;
@@ -213,6 +245,9 @@ export function createHud2D(
       { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
       { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'uint' } },
       { binding: 4, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+      { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+      { binding: 6, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 7, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
     ],
   });
 
@@ -247,7 +282,29 @@ export function createHud2D(
     depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
   });
 
-  const bindGroup = device.createBindGroup({
+  const hdSampler = device.createSampler({
+    label: 'hud-hd-sampler',
+    magFilter: 'linear',
+    minFilter: 'linear',
+    mipmapFilter: 'linear',
+    lodMaxClamp: 3,
+  });
+
+  let hdAtlasTex = device.createTexture({
+    label: 'hud-hd-dummy',
+    size: [1, 1, 1],
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+  });
+  const emptyHdInfo = createEmptyHdInfo(patches.length);
+  let hdInfoBuf = device.createBuffer({
+    label: 'hud-hd-info',
+    size: Math.max(32, emptyHdInfo.byteLength),
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  device.queue.writeBuffer(hdInfoBuf, 0, emptyHdInfo);
+
+  const makeBindGroup = (): GPUBindGroup => device.createBindGroup({
     layout,
     entries: [
       { binding: 0, resource: paletteView },
@@ -255,8 +312,12 @@ export function createHud2D(
       { binding: 2, resource: { buffer: sizes } },
       { binding: 3, resource: colormapView },
       { binding: 4, resource: { buffer: hudGlobalsBuf } },
+      { binding: 5, resource: hdAtlasTex.createView({ dimension: '2d-array' }) },
+      { binding: 6, resource: hdSampler },
+      { binding: 7, resource: { buffer: hdInfoBuf } },
     ],
   });
+  let bindGroup = makeBindGroup();
 
   let capacity = 512;
   let instanceData = new Float32Array(capacity * FLOATS);
@@ -289,12 +350,29 @@ export function createHud2D(
 
   return {
     layerOf,
+    patchNames: patches.map((p) => p.name),
     patchOf,
     setGlobals(scaleX, scaleY, fuzzTick) {
       hudGlobalsF32[0] = scaleX;
       hudGlobalsF32[1] = scaleY;
       hudGlobalsU32[2] = fuzzTick >>> 0;
       device.queue.writeBuffer(hudGlobalsBuf, 0, hudGlobalsScratch);
+    },
+    setUpscaled(on: boolean) {
+      hudGlobalsU32[3] = on ? 1 : 0;
+      device.queue.writeBuffer(hudGlobalsBuf, 0, hudGlobalsScratch);
+    },
+    setHdAtlas(nextTex: GPUTexture, nextInfo: Float32Array<ArrayBuffer>) {
+      hdAtlasTex.destroy();
+      hdInfoBuf.destroy();
+      hdAtlasTex = nextTex;
+      hdInfoBuf = device.createBuffer({
+        label: 'hud-hd-info',
+        size: Math.max(32, nextInfo.byteLength),
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      device.queue.writeBuffer(hdInfoBuf, 0, nextInfo);
+      bindGroup = makeBindGroup();
     },
     beginFrame() {
       cursor = 0;

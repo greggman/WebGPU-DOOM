@@ -13,6 +13,7 @@ import type { LevelGeometry } from './level.js';
 import type { PLine, PMobj } from './p_local.js';
 import type { EffectScope } from './effects/effect.js';
 import type { FilterConfig, ObjectCategoryId } from './filter-config.js';
+import type { UpscaledControl } from './upscaled.js';
 
 /** Sprite instance = 6 floats: worldX, worldY(up), worldZ, atlasLayer, flip bits
  *  (bit0 mirror, bit1 MF_SHADOW), light row (-1 = fullbright). Shared by both
@@ -122,6 +123,8 @@ export interface Renderer {
   readonly automap: AutomapControl;
   /** Post-process filter control, when the backend was built with it enabled. */
   readonly postProcess?: PostProcessControl;
+  /** Optional AI-upscaled HD texture toggle & override hook. */
+  readonly upscaled?: UpscaledControl;
 
   /** Atlas layer for a sprite lump name, or undefined if absent. */
   spriteLayerOf(name: string): number | undefined;

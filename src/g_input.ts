@@ -1,6 +1,9 @@
-// Player input state, weapon switching, and ticcmd construction. Ported from
-// linuxdoom-1.10/g_game.c (G_BuildTiccmd).
+// Player input state, weapon switching, Alt/Option strafe, and ticcmd construction.
+// Ported from linuxdoom-1.10/g_game.c (G_BuildTiccmd / G_Responder).
 // Kept DOM-minimal so it can be unit-tested in Node alongside the playsim.
+//
+// Keys are tracked strictly by physical KeyboardEvent.code (never event.key) so
+// macOS Option-key dead/composed characters and non-US layouts release cleanly.
 
 import { BT_ATTACK, BT_CHANGE, BT_USE, BT_WEAPONSHIFT } from './p_user.js';
 import type { PPlayer } from './p_local.js';
@@ -15,7 +18,9 @@ export interface KeyEventTargetLike {
 
 export interface KeyEventLike {
   code: string;
-  key: string;
+  key?: string;
+  altKey?: boolean;
+  ctrlKey?: boolean;
   metaKey?: boolean;
   repeat?: boolean;
   target?: EventTarget | KeyEventTargetLike | null;
@@ -71,7 +76,7 @@ export function weaponSlotFromKeyEvent(e: KeyEventLike): number | null {
     return DIGIT_CODE_TO_SLOT[e.code] ?? null;
   }
   // Fallback for virtual/synthetic keyboards that leave `event.code` empty.
-  if (e.key >= '1' && e.key <= '7' && e.key.length === 1) {
+  if (e.key && e.key >= '1' && e.key <= '7' && e.key.length === 1) {
     return e.key.charCodeAt(0) - 49;
   }
   return null;
@@ -110,6 +115,40 @@ export const ANGLE_TURN = [640, 1280, 320] as const;
 export const SLOW_TURN_TICS = 6;
 /** g_game.c MAXPLMOVE — maximum forward/side magnitude per tic. */
 export const MAX_PL_MOVE = FORWARD_MOVE[1];
+/** Pointer-lock movementX spike threshold in pixels (cursor warp, not a hand). */
+export const MOUSE_SPIKE_PX = 200;
+
+/** Physical key codes that activate DOOM's strafe-on modifier (Alt / macOS Option). */
+export const STRAFE_MODIFIER_CODES: ReadonlySet<string> = new Set(['AltLeft', 'AltRight']);
+
+/** Gameplay keys whose browser defaults (menu focus, Back/Forward, scroll) are suppressed. */
+const PREVENT_DEFAULT_CODES: ReadonlySet<string> = new Set([
+  'AltLeft', 'AltRight',
+  'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+  'Space',
+]);
+
+/** Letter movement/use keys whose Alt/Option combos trigger browser chrome (Alt+D/E) or macOS dead keys. */
+const ALT_COMBO_GAME_CODES: ReadonlySet<string> = new Set([
+  'KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyE',
+]);
+
+/**
+ * Returns true if the browser's default action for this gameplay key event
+ * should be prevented (Windows/Linux Alt menu focus, Alt+Arrow Back/Forward,
+ * Alt+D/E browser chrome shortcuts, macOS Option dead keys, Space scroll).
+ * Leaves Meta (Cmd) and Ctrl+letter browser shortcuts intact.
+ */
+export function shouldPreventGameKeyDefault(
+  e: KeyEventLike,
+  type: 'keydown' | 'keyup' = 'keydown',
+): boolean {
+  if (e.metaKey) return false;
+  if (type === 'keyup') return STRAFE_MODIFIER_CODES.has(e.code);
+  if (PREVENT_DEFAULT_CODES.has(e.code)) return true;
+  if (!e.ctrlKey && e.altKey && ALT_COMBO_GAME_CODES.has(e.code)) return true;
+  return false;
+}
 
 export type TicCmd = PPlayer['cmd'];
 
@@ -135,17 +174,23 @@ export class InputState {
   mouseFire = false;
   mouseUse = false;
   mouseTurn = 0;
+  mouseRawX = 0;
   /** Consecutive tics with a keyboard turn key held (g_game.c turnheld). */
   turnHeld = 0;
   /** Optional autorun toggle; OFF by default to match original DOOM. */
   alwaysRun = false;
 
   keyDown(code: string): void {
+    if (!code) return;
     this.keys.add(code);
   }
 
   keyUp(code: string): void {
     this.keys.delete(code);
+  }
+
+  isStrafeHeld(): boolean {
+    return this.keys.has('AltLeft') || this.keys.has('AltRight');
   }
 
   setMouseButton(button: number, down: boolean): void {
@@ -157,6 +202,11 @@ export class InputState {
     this.mouseTurn += delta;
   }
 
+  addMouseMove(movementX: number): void {
+    if (!Number.isFinite(movementX) || Math.abs(movementX) > MOUSE_SPIKE_PX) return;
+    this.mouseRawX += movementX;
+  }
+
   setAlwaysRun(on: boolean): void {
     this.alwaysRun = on;
   }
@@ -166,36 +216,48 @@ export class InputState {
     return speedIndex(this.keys, this.alwaysRun);
   }
 
+  /** Clear mouse buttons and accumulated mouse motion (e.g. on pointer-lock exit). */
+  clearMouse(): void {
+    this.mouseFire = false;
+    this.mouseUse = false;
+    this.mouseTurn = 0;
+    this.mouseRawX = 0;
+  }
+
   /**
    * Release all held keys, mouse buttons, and accumulated turn state — called
-   * on window blur / visibility loss so Shift or movement keys never stick.
+   * on window blur / visibility loss so Shift, Alt, or movement keys never stick.
    * Preserves user preferences like `alwaysRun`.
    */
   clearHeld(): void {
     this.keys.clear();
-    this.mouseFire = false;
-    this.mouseUse = false;
-    this.mouseTurn = 0;
+    this.clearMouse();
     this.turnHeld = 0;
   }
 
-  /** g_game.c G_BuildTiccmd. */
-  buildTicCmd(cmd: TicCmd, freeCamActive = false): void {
+  /**
+   * g_game.c G_BuildTiccmd (walk/Shift-run + Alt/Option strafe-on modifier).
+   * When strafe is held, Left/Right turn keys strafe at `SIDE_MOVE[speed]` and
+   * raw mouse movementX strafes at `mouseFactor / 4` (matching vanilla `mousex * 2`
+   * at default sensitivity).
+   */
+  buildTicCmd(cmd: TicCmd, freeCamActive = false, mouseFactor = 8): void {
     cmd.forwardMove = 0;
     cmd.sideMove = 0;
     cmd.angleTurn = 0;
     cmd.buttons = 0;
     if (freeCamActive) {
-      this.mouseTurn = 0;
+      this.clearMouse();
       this.turnHeld = 0;
       return; // player idles while the free camera flies
     }
 
     const speed = this.speed();
+    const strafe = this.isStrafeHeld();
 
-    // Two-stage accelerative keyboard turning (g_game.c SLOWTURNTICS).
-    const turnLeft = this.keys.has('ArrowLeft');
-    const turnRight = this.keys.has('ArrowRight');
+    // Two-stage accelerative keyboard turning (g_game.c SLOWTURNTICS) when not strafing.
+    const turnLeft = !strafe && this.keys.has('ArrowLeft');
+    const turnRight = !strafe && this.keys.has('ArrowRight');
     if (turnLeft || turnRight) this.turnHeld++;
     else this.turnHeld = 0;
     const tspeed = this.turnHeld < SLOW_TURN_TICS ? 2 : speed;
@@ -206,17 +268,30 @@ export class InputState {
     if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) forward -= FORWARD_MOVE[speed];
     if (this.keys.has('KeyD')) side += SIDE_MOVE[speed];
     if (this.keys.has('KeyA')) side -= SIDE_MOVE[speed];
-    if (turnLeft) cmd.angleTurn += ANGLE_TURN[tspeed];
-    if (turnRight) cmd.angleTurn -= ANGLE_TURN[tspeed];
+
+    if (strafe) {
+      if (this.keys.has('ArrowRight')) side += SIDE_MOVE[speed];
+      if (this.keys.has('ArrowLeft')) side -= SIDE_MOVE[speed];
+    } else {
+      if (turnLeft) cmd.angleTurn += ANGLE_TURN[tspeed];
+      if (turnRight) cmd.angleTurn -= ANGLE_TURN[tspeed];
+    }
+
     if (this.keys.has('Space') || this.keys.has('KeyE') || this.mouseUse) cmd.buttons |= BT_USE;
     if (this.keys.has('ControlLeft') || this.mouseFire) cmd.buttons |= BT_ATTACK;
 
-    cmd.forwardMove = clamp(forward, -MAX_PL_MOVE, MAX_PL_MOVE);
-    cmd.sideMove = clamp(side, -MAX_PL_MOVE, MAX_PL_MOVE);
+    if (strafe) {
+      side += Math.round(this.mouseRawX * (mouseFactor / 4));
+      this.mouseTurn = 0;
+    } else {
+      const turn = this.mouseTurn - this.mouseRawX * mouseFactor;
+      const t = clamp(Math.round(turn), -32768, 32767);
+      cmd.angleTurn = clamp(cmd.angleTurn + t, -32768, 32767);
+      this.mouseTurn = 0;
+    }
+    this.mouseRawX = 0;
 
-    // Drain accumulated mouse motion. angleturn is a signed short in vanilla.
-    const t = clamp(Math.round(this.mouseTurn), -32768, 32767);
-    cmd.angleTurn = clamp(cmd.angleTurn + t, -32768, 32767);
-    this.mouseTurn = 0;
+    cmd.forwardMove = clamp(forward, -MAX_PL_MOVE, MAX_PL_MOVE) || 0;
+    cmd.sideMove = clamp(side, -MAX_PL_MOVE, MAX_PL_MOVE) || 0;
   }
 }

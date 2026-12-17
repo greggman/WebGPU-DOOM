@@ -23,7 +23,7 @@ import {
 import {
   createAudio, titleMusicFor, intermissionMusicFor, finaleMusicFor, levelMusicFor,
 } from './sound.js';
-import { buildStatusBar, pspriteLump, drawText } from './st_stuff.js';
+import { createStatusBar, pspriteLump, drawText } from './st_stuff.js';
 import { Menu } from './m_menu.js';
 import { wireControlsUI, type ControlsUIHandle } from './controls-ui.js';
 import { PauseController, TICRATE, MS_PER_TIC, type GameMode } from './pause.js';
@@ -106,6 +106,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   const spriteDefs = initSpriteDefs(wad);
   const intermission = createIntermission();
   const finale = createFinale();
+  const statusBar = createStatusBar();
   const hasHelp2 = wad.checkNumForName('HELP2') >= 0;
   const isDoom2 = wad.checkNumForName('MAP01') >= 0;
   const isShareware = wad.checkNumForName('E2M1') < 0 && !isDoom2;
@@ -166,6 +167,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   let didSecret = false;
   let cur = loadLevel(MAP, skill); // a level must exist before the first frame;
   // the title screen freezes it and the attract loop swaps it for the demo maps.
+  statusBar.reset(cur.level.player);
 
   /** Switch levels. The renderer already released the old level's GPU resources
    *  when the new one's setLevel ran; here we just point at it and cue music. */
@@ -175,6 +177,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     pendingWeaponSlot = null;
     interAdvance = false;
     deadAdvance = false;
+    statusBar.reset(next.level.player);
     // Reset active SFX channels & update E1M8 boss-map attenuation rule.
     S_Start(next.level.map.name);
     if (next.level.player.mo) S_UpdateSounds(next.level.player.mo);
@@ -965,6 +968,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
           if (player.mo) S_UpdateSounds(player.mo);
           P_Ticker([player]);
           if (player.mo) S_UpdateSounds(player.mo);
+          statusBar.tick(player);
           pause.clock.consumeTic();
           continue;
         }
@@ -974,6 +978,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
         buildTicCmd();
         P_Ticker([player]);
         if (player.mo) S_UpdateSounds(player.mo);
+        statusBar.tick(player);
         // Reveal is a side effect of drawing the 3D view (as in DOOM, where the
         // renderer flags each wall it draws). With the automap up the world isn't
         // rendered, so nothing fills in while you walk it — matching vanilla.
@@ -1112,7 +1117,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       }
 
       // Status bar over the world (and under the automap), with the damage tint.
-      if (statusBarVisible) renderer.drawHud(buildStatusBar(player), paletteRow(player));
+      if (statusBarVisible) renderer.drawHud(statusBar.build(player), paletteRow(player));
 
       // Dev overlay: live player X/Y/angle so you can read off a spot to warp to.
       if (devPlayerPos && player.mo) {

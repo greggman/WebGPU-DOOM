@@ -6,6 +6,7 @@
 
 import { P_AddThinker, P_RemoveThinker, type Thinker } from './p_tick.js';
 import {
+  getNextSector,
   P_FindLowestFloorSurrounding, P_FindHighestFloorSurrounding,
   P_FindNextHighestFloor, P_FindLowestCeilingSurrounding,
 } from './p_sectors.js';
@@ -25,6 +26,8 @@ export const CEILING = 1;
 export interface FloorEnv {
   /** p_map.c P_ChangeSector — true if a mobj is being crushed. */
   changeSector: (sector: PSector, crunch: boolean) => boolean;
+  /** Wall texture height in map units, for FloorType.RaiseToTexture. */
+  textureHeight?: (name: string) => number | undefined;
 }
 let env: FloorEnv;
 export function P_SetFloorEnv(e: FloorEnv): void {
@@ -285,17 +288,36 @@ export function EV_DoFloor(line: PLine, floorType: FloorType): boolean {
         floor.direction = -1;
         floor.floorDestHeight = P_FindLowestFloorSurrounding(level, sec);
         floor.texture = sec.floorPic;
-        // Vanilla scans the neighbours for a sector at the destination height
-        // and copies its flat/special. Needs the line list; approximated by
-        // keeping our own until the donut/lowerAndChange maps need it.
+        for (const li of sec.lineIndices) {
+          const other = getNextSector(level.lines[li], sec);
+          if (other && other.floorHeight === floor.floorDestHeight) {
+            floor.texture = other.floorPic;
+            floor.newSpecial = other.special;
+            break;
+          }
+        }
         break;
 
-      case FloorType.RaiseToTexture:
-        // Raises by the shortest lower texture around the sector. Needs sidedef
-        // texture heights; not used by any shareware map.
+      case FloorType.RaiseToTexture: {
+        // Raises by the shortest lower texture around the sector's two-sided lines.
+        let minSize = 0x7fffffff;
+        for (const li of sec.lineIndices) {
+          const l = level.lines[li];
+          if (!(l.flags & 4 /* ML_TWOSIDED */)) continue;
+          for (const sn of l.sideNum) {
+            if (sn < 0) continue;
+            const sd = level.source.sideDefs[sn];
+            if (!sd || !sd.bottomTexture || sd.bottomTexture === '-') continue;
+            const h = env.textureHeight?.(sd.bottomTexture);
+            if (h !== undefined && h < minSize) minSize = h;
+          }
+        }
         floor.direction = 1;
-        floor.floorDestHeight = sec.floorHeight;
+        floor.floorDestHeight = minSize < 0x7fffffff
+          ? (sec.floorHeight + (minSize << 16)) | 0
+          : sec.floorHeight;
         break;
+      }
 
       default:
         break;
@@ -366,6 +388,66 @@ export function EV_BuildStairs(line: PLine, type: StairType): boolean {
         ok = true;
         break;
       }
+    }
+  }
+  return rtn;
+}
+
+/**
+ * EV_DoDonut: special 9 (e.g. E1M2 outdoor Chainsaw pillar). Lowers the tagged
+ * central pillar (s1) while raising its surrounding ring (s2) to the outer
+ * neighbour's (s3) floor height at FLOORSPEED/2, copying s3's floor flat and
+ * clearing s2's sector special (removing nukage damage).
+ */
+export function EV_DoDonut(line: PLine): boolean {
+  let rtn = false;
+
+  for (const s1 of level.sectors) {
+    if (s1.tag !== line.tag) continue;
+    if (s1.specialData) continue; // already moving
+    if (s1.lineIndices.length === 0) continue;
+
+    rtn = true;
+    const s2 = getNextSector(level.lines[s1.lineIndices[0]], s1);
+    if (!s2) continue;
+
+    for (const li of s2.lineIndices) {
+      const l = level.lines[li];
+      const s3 = getNextSector(l, s2);
+      if (!s3 || s3 === s1) continue;
+
+      // Spawn rising surrounding ring (e.g. nukage turning to solid floor).
+      const rise: FloorMove = {
+        thinker: { removed: false, tick: null },
+        type: FloorType.DonutRaise,
+        crush: false,
+        sector: s2,
+        direction: 1,
+        newSpecial: 0,
+        texture: s3.floorPic,
+        floorDestHeight: s3.floorHeight,
+        speed: FLOORSPEED / 2,
+      };
+      rise.thinker.tick = () => T_MoveFloor(rise);
+      s2.specialData = rise;
+      P_AddThinker(rise.thinker);
+
+      // Spawn lowering central pillar (donut-hole).
+      const lower: FloorMove = {
+        thinker: { removed: false, tick: null },
+        type: FloorType.LowerFloor,
+        crush: false,
+        sector: s1,
+        direction: -1,
+        newSpecial: 0,
+        texture: s1.floorPic,
+        floorDestHeight: s3.floorHeight,
+        speed: FLOORSPEED / 2,
+      };
+      lower.thinker.tick = () => T_MoveFloor(lower);
+      s1.specialData = lower;
+      P_AddThinker(lower.thinker);
+      break;
     }
   }
   return rtn;

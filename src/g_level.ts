@@ -8,6 +8,7 @@
 
 import type { Wad } from './wad.js';
 import { loadMap, type DoomMap } from './map.js';
+import { loadTextureHeights } from './textures.js';
 import { FRACBITS, FixedMul } from './m_fixed.js';
 import { P_SetupLevel, type PlaysimMap } from './p_setup.js';
 import { P_InitThinkers } from './p_tick.js';
@@ -32,14 +33,15 @@ import { P_SetFloorEnv, P_SetFloorLevel, EV_DoFloor, FloorType } from './p_floor
 import { P_SetPlatLevel } from './p_plats.js';
 import { P_SetCeilingLevel } from './p_ceilng.js';
 import { P_SetLightLevel, P_SpawnLightSpecials } from './p_lights.js';
-import { P_SetDoorLevel } from './p_doors.js';
+import { P_SetDoorLevel, EV_DoDoor, DoorType } from './p_doors.js';
 import { P_SetSightLevel } from './p_sight.js';
 import { P_SetEnemyEnv, P_NoiseAlert } from './p_enemy.js';
 import * as E from './p_enemy.js';
 import * as W from './p_pspr.js';
 import { P_DamageMobj, P_TouchSpecialThing, P_SetInterEnv } from './p_inter.js';
 import { P_RegisterActions } from './p_action.js';
-import { P_UseSpecialLine, P_CrossSpecialLine, P_SetSpecEnv } from './p_spec.js';
+import { P_UseSpecialLine, P_CrossSpecialLine, P_ShootSpecialLine, P_SetSpecEnv } from './p_spec.js';
+import { P_InitSwitchList } from './p_switch.js';
 import { P_ResetLevelTime } from './p_ticker.js';
 import { M_ClearRandom, P_Random } from './m_random.js';
 import { ANG45 } from './r_point.js';
@@ -169,6 +171,7 @@ export function G_LoadLevel(wad: Wad, mapName: string, skill = 2): Level {
   let exitRequested: 'normal' | 'secret' | null = null;
   const map = loadMap(wad, mapName);
   const sim = P_SetupLevel(map);
+  const texHeights = loadTextureHeights(wad);
 
   const subSectorAt = makeSubSectorAt(map);
   const sectorOfSS = makeSectorOfSubSector(map);
@@ -176,6 +179,7 @@ export function G_LoadLevel(wad: Wad, mapName: string, skill = 2): Level {
 
   // Wire every module's environment before anything spawns.
   P_InitBlockLinks(map, { sectorAt, subSectorAt });
+  P_InitSwitchList(new Set(texHeights.keys()), map.sideDefs);
   P_SetMobjEnv({
     sectorAt,
     subSectorAt,
@@ -190,8 +194,12 @@ export function G_LoadLevel(wad: Wad, mapName: string, skill = 2): Level {
       P_CrossSpecialLine(sim.lines[lineIndex], side, thing);
     },
     touchSpecialThing: P_TouchSpecialThing,
+    levelTime: P_LevelTime,
   });
-  P_SetFloorEnv({ changeSector: P_ChangeSector });
+  P_SetFloorEnv({
+    changeSector: P_ChangeSector,
+    textureHeight: (name) => texHeights.get(name),
+  });
   P_SetFloorLevel(sim);
   P_SetPlatLevel(sim);
   P_SetCeilingLevel(sim);
@@ -223,20 +231,90 @@ export function G_LoadLevel(wad: Wad, mapName: string, skill = 2): Level {
     unsetThingPosition: P_UnsetThingPosition,
     gameTic: P_LevelTime,
     lines: () => sim.lines,
-    // A_BossDeath (p_enemy.c): on E1M8, when the LAST Baron of Hell dies, lower
-    // the tag-666 floor to open the exit. Only fires with a player still alive.
+    // A_BossDeath (p_enemy.c): full vanilla DOOM / DOOM II boss death triggers
+    // (E1M8, E2M8, E3M8, E4M6, E4M8, MAP07 tag 666/667). Only fires when a
+    // player is alive and all bosses of `mo.type` on the level are dead.
     bossDeath: (mo: PMobj) => {
-      if (!/M8$/.test(map.name) || mo.type !== MT.MT_BRUISER) return;
+      const upper = map.name.toUpperCase();
+      const commercial = /^MAP(\d{2})$/.exec(upper);
+      const episodic = /^E(\d)M(\d)$/.exec(upper);
+
+      if (commercial) {
+        if (Number(commercial[1]) !== 7) return;
+        if (mo.type !== MT.MT_FATSO && mo.type !== MT.MT_BABY) return;
+      } else if (episodic) {
+        const ep = Number(episodic[1]);
+        const mp = Number(episodic[2]);
+        if (ep === 1) {
+          if (mp !== 8 || mo.type !== MT.MT_BRUISER) return;
+        } else if (ep === 2) {
+          if (mp !== 8 || mo.type !== MT.MT_CYBORG) return;
+        } else if (ep === 3) {
+          if (mp !== 8 || mo.type !== MT.MT_SPIDER) return;
+        } else if (ep === 4) {
+          if (mp === 6) {
+            if (mo.type !== MT.MT_CYBORG) return;
+          } else if (mp === 8) {
+            if (mo.type !== MT.MT_SPIDER) return;
+          } else {
+            return;
+          }
+        } else {
+          if (mp !== 8) return;
+        }
+      } else {
+        return;
+      }
+
       if (!playerRef || playerRef.health <= 0) return;
+
       for (const sec of sim.sectors) {
         for (let m = sec.thingList; m; m = m.snext) {
-          if (m !== mo && m.type === MT.MT_BRUISER && m.health > 0) return; // another boss lives
+          if (m !== mo && m.type === mo.type && m.health > 0) return; // another boss lives
         }
       }
-      EV_DoFloor({ tag: 666 } as PLine, FloorType.LowerFloorToLowest);
+
+      if (commercial) {
+        if (mo.type === MT.MT_FATSO) {
+          EV_DoFloor({ tag: 666 } as PLine, FloorType.LowerFloorToLowest);
+          return;
+        }
+        if (mo.type === MT.MT_BABY) {
+          EV_DoFloor({ tag: 667 } as PLine, FloorType.RaiseToTexture);
+          return;
+        }
+      } else if (episodic) {
+        const ep = Number(episodic[1]);
+        const mp = Number(episodic[2]);
+        if (ep === 1) {
+          EV_DoFloor({ tag: 666 } as PLine, FloorType.LowerFloorToLowest);
+          return;
+        }
+        if (ep === 4) {
+          if (mp === 6) {
+            EV_DoDoor({ tag: 666 } as PLine, DoorType.BlazeOpen);
+            return;
+          }
+          if (mp === 8) {
+            EV_DoFloor({ tag: 666 } as PLine, FloorType.LowerFloorToLowest);
+            return;
+          }
+        }
+      }
+
+      exitRequested = 'normal';
+    },
+    // A_KeenDie (p_enemy.c): opens tag-666 doors once every Commander Keen is dead.
+    keenDie: (mo: PMobj) => {
+      for (const sec of sim.sectors) {
+        for (let m = sec.thingList; m; m = m.snext) {
+          if (m !== mo && m.type === mo.type && m.health > 0) return;
+        }
+      }
+      EV_DoDoor({ tag: 666 } as PLine, DoorType.Open);
     },
   });
-  P_SetShootEnv({ damageMobj: P_DamageMobj });
+  P_SetShootEnv({ damageMobj: P_DamageMobj, shootSpecialLine: P_ShootSpecialLine });
   P_SetInterEnv({ skill: () => skill, player: () => playerRef });
   P_SetMissileEnv({ aimLineAttack: P_AimLineAttack, lineTarget: () => lineTarget });
 

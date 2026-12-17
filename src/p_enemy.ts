@@ -71,8 +71,10 @@ export interface EnemyEnv {
   unsetThingPosition: (mo: PMobj) => void;
   /** The global tic counter — A_Tracer only steers every 4th. */
   gameTic: () => number;
-  /** p_spec.c: end-of-episode trigger. Doom 2's Keen/Brain use it too. */
+  /** p_enemy.c A_BossDeath: end-of-episode / MAP07 boss trigger. */
   bossDeath?: (mo: PMobj) => void;
+  /** p_enemy.c A_KeenDie: Doom 2 Commander Keen tag-666 door open. */
+  keenDie?: (mo: PMobj) => void;
   /** p_enemy.c A_PainShootSkull. Doom 2 only. */
   painShootSkull?: (actor: PMobj, angle: number) => void;
   /** The level's linedefs, for P_RecursiveSound to flood through. */
@@ -685,7 +687,7 @@ export function A_BossDeath(mo: PMobj): void {
 /** A_KeenDie: Commander Keen. Doom 2 only. */
 export function A_KeenDie(mo: PMobj): void {
   A_Fall(mo);
-  env.bossDeath?.(mo);
+  env.keenDie?.(mo);
 }
 
 // --- Arch-vile. Doom 2 only, but the states exist in the shared table. ---

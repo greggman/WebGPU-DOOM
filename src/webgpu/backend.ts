@@ -9,7 +9,7 @@ import { createSkyPass, writeSkyGlobals } from '../sky.js';
 import { createBillboardPass, INSTANCE_STRIDE } from '../billboard.js';
 import { createHud2D } from '../hud2d.js';
 import { createWipe } from '../wipe.js';
-import { createAutomap } from '../automap.js';
+import { createAutomap, automapLumps } from '../automap.js';
 import { createPaletteResources } from '../palette.js';
 import type { PostProcess } from './postprocess.js';
 import { buildTextureArray, type TextureArray } from '../textures.js';
@@ -92,7 +92,7 @@ export async function createWebGPUBackend(
   const postprocess: PostProcess | null = opts.postProcessFactory ? opts.postProcessFactory(device, format) : null;
 
   const wipe = createWipe(device, format);
-  const automapCtl = createAutomap(device, format);
+  const automapCtl = createAutomap(device, format, gbf);
   const paletteRes = createPaletteResources(device, wad);
   const { paletteTex, colormapTex } = paletteRes;
   const pass = createPass(device, format, gbf);
@@ -105,7 +105,7 @@ export async function createWebGPUBackend(
     [
       'TITLEPIC', 'CREDIT', 'HELP1', 'HELP2', 'HELP',
       ...statusBarLumps(), ...weaponSpriteLumps(), ...menuLumps(),
-      ...fontLumps(), ...wiLumps(), ...finaleLumps(), ...borderLumps(),
+      ...fontLumps(), ...wiLumps(), ...finaleLumps(), ...borderLumps(), ...automapLumps(),
     ],
     gbf,
     [...finaleFlats(), ...borderFlats()],
@@ -214,10 +214,18 @@ export async function createWebGPUBackend(
 
   const automap: AutomapControl = {
     get active() { return automapCtl.active; },
+    get followMode() { return automapCtl.followMode; },
     toggle: () => automapCtl.toggle(),
-    key: (c) => automapCtl.key(c),
+    stop: () => automapCtl.stop(),
+    resetLevel: () => automapCtl.resetLevel(),
+    key: (c, down, repeat) => automapCtl.key(c, down, repeat),
+    clearHeldKeys: () => automapCtl.clearHeldKeys(),
+    tick: () => automapCtl.tick(),
     cheatCycle: () => automapCtl.cheatCycle(),
-    prepare: (lines, player, things, aspect, allmap) => automapCtl.prepare(lines, player, things, aspect, allmap),
+    consumeMessage: () => automapCtl.consumeMessage(),
+    prepare: (lines, player, things, aspect, allmap, statusBarVisible, gridOriginX, gridOriginY) =>
+      automapCtl.prepare(lines, player, things, aspect, allmap, statusBarVisible, gridOriginX, gridOriginY),
+    hudQuads: (patchOf, mapName, statusBarVisible) => automapCtl.hudQuads(patchOf, mapName, statusBarVisible),
   };
 
   resize();

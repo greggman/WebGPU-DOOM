@@ -1,10 +1,17 @@
-// The automap (am_map.c): a top-down line drawing of the level, player as an
-// arrow, walls coloured by type. Toggled with Tab; +/- zoom. Draws coloured
-// lines (not textured quads), so it owns a tiny line-list pipeline and rebuilds
-// a vertex buffer each frame from the live line/sector data.
+// WebGPU automap renderer + AM_Reveal. All state, controls, wall classification,
+// clipping, and HUD overlays live in backend-agnostic src/am_map.ts; this module
+// owns the WebGPU line-list pipeline (supporting both 1-target plain mode and
+// 3-target G-buffer MRT post-process mode) and uploads the per-frame vertex buffer.
 
 import type { PLine, PMobj } from './p_local.js';
-import { P_PathTraverse, PT_ADDLINES, PT_AUTOMAP } from './p_maputl.js';
+import type { Quad } from './hud2d.js';
+import type { IndexedImage } from './patch.js';
+import type { AutomapControl } from './renderer.js';
+import { P_PathTraverse, P_PointOnLineSide, PT_ADDLINES, PT_AUTOMAP } from './p_maputl.js';
+import { createAutomapCore, automapLumps, levelTitle } from './am_map.js';
+import { SID_HUD } from './spriteid.js';
+
+export { automapLumps, levelTitle };
 
 // Reveal lines the player can currently see: cast rays across the view and mark
 // each line a ray crosses up to the first blocker (a solid wall or a shut door),
@@ -12,7 +19,7 @@ import { P_PathTraverse, PT_ADDLINES, PT_AUTOMAP } from './p_maputl.js';
 // uses PT_AUTOMAP (separate amValidCount and trace/intercept buffers) and draws
 // no P_Random, so playsim validCount and demo determinism are untouched.
 // Runs each tic whether or not the map is open, so you reveal as you explore.
-const REVEAL_RAYS = 60;
+const REVEAL_RAYS = 160;                // ~0.68° spacing so narrow pillars/doors aren't skipped
 const REVEAL_FOV = Math.PI * 0.6;       // a touch wider than the 90° view
 const REVEAL_DIST = 2400 << 16;         // fixed_t reach
 
@@ -26,8 +33,16 @@ export function AM_Reveal(player: PMobj): void {
     P_PathTraverse(x1, y1, x2, y2, PT_ADDLINES | PT_AUTOMAP, (ic) => {
       const ld = ic.line;
       if (!ld) return true;
+      if (!ld.backSector || !ld.frontSector) {
+        // One-sided walls are only visible from their front side and when their
+        // sector has positive height (stops corner-grazing rays from revealing
+        // interior jambs behind closed secret doors).
+        if (P_PointOnLineSide(x1, y1, ld) === 1) return true;
+        if (ld.frontSector && ld.frontSector.ceilingHeight <= ld.frontSector.floorHeight) return true;
+        ld.seen = true;
+        return false; // solid wall stops the ray
+      }
       ld.seen = true;
-      if (!ld.backSector || !ld.frontSector) return false; // solid wall stops the ray
       // A shut door / no vertical opening also blocks the view beyond.
       const openTop = Math.min(ld.frontSector.ceilingHeight, ld.backSector.ceilingHeight);
       const openBot = Math.max(ld.frontSector.floorHeight, ld.backSector.floorHeight);
@@ -36,46 +51,50 @@ export function AM_Reveal(player: PMobj): void {
   }
 }
 
-const SHADER = /* wgsl */ `
+const shader = (gb: boolean): string => /* wgsl */ `
 struct VSOut { @builtin(position) pos: vec4f, @location(0) color: vec3f };
 @vertex fn vs(@location(0) p: vec2f, @location(1) c: vec3f) -> VSOut {
   var o: VSOut; o.pos = vec4f(p, 0.0, 1.0); o.color = c; return o;
 }
+${gb ? `
+@vertex fn bgVs(@builtin(vertex_index) i: u32) -> VSOut {
+  var p = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+  var o: VSOut; o.pos = vec4f(p[i], 0.0, 1.0); o.color = vec3f(0.0); return o;
+}
+struct FsOut { @location(0) color: vec4f, @location(1) nd: vec4f, @location(2) mval: vec4u };
+@fragment fn fs(in: VSOut) -> FsOut {
+  var o: FsOut;
+  o.color = vec4f(in.color, 1.0);
+  o.nd = vec4f(0.0, 0.0, 0.0, 0.0);
+  o.mval = vec4u(0u, 0u, 0u, ${SID_HUD}u);
+  return o;
+}
+` : `
 @fragment fn fs(in: VSOut) -> @location(0) vec4f { return vec4f(in.color, 1.0); }
+`}
 `;
 
-// Line colours (plain RGB — not palette indices). Roughly am_map.c's scheme.
-const C_ONESIDED = [0.75, 0.0, 0.0];   // solid wall
-const C_FLOORDIFF = [0.60, 0.40, 0.20]; // two-sided, floor step
-const C_CEILDIFF = [0.85, 0.72, 0.15];  // two-sided, ceiling step
-const C_TWOSIDED = [0.42, 0.42, 0.42];  // two-sided, no step
-const C_ARROW = [1.0, 1.0, 1.0];        // the player
-const C_THING = [0.4, 0.85, 0.4];       // things (iddt)
-
-const ML_DONTDRAW = 0x80;
-
-// Player arrow in local space (points +X), as line segments.
-const ARROW: [number, number][][] = [
-  [[-1, 0], [1, 0]], [[1, 0], [0.5, 0.35]], [[1, 0], [0.5, -0.35]],
-];
-
-export interface Automap {
-  active: boolean;
-  toggle(): void;
-  /** iddt: cycle showing things on/off. */
-  cheatCycle(): void;
-  /** Handle a keydown (zoom). Returns true if consumed. */
-  key(code: string): boolean;
-  /** Build the frame's line vertices (call before the render pass). `allmap` is
-   *  the computer-area-map powerup: it reveals every line like the iddt cheat. */
-  prepare(lines: PLine[], player: PMobj, things: Iterable<PMobj>, aspect: number, allmap: boolean): void;
+export interface Automap extends AutomapControl {
   /** Draw into the current render pass. */
   draw(pass: GPURenderPassEncoder): void;
 }
 
-export function createAutomap(device: GPUDevice, format: GPUTextureFormat): Automap {
-  const module = device.createShaderModule({ code: SHADER });
+export function createAutomap(
+  device: GPUDevice,
+  format: GPUTextureFormat,
+  gbufferFormat?: GPUTextureFormat,
+): Automap {
+  const gb = !!gbufferFormat;
+  const module = device.createShaderModule({ label: 'automap', code: shader(gb) });
+  const targets: GPUColorTargetState[] = gbufferFormat
+    ? [{ format }, { format: gbufferFormat }, { format: 'rgba16uint' }]
+    : [{ format }];
+  const depthStencil: GPUDepthStencilState = {
+    format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always',
+  };
+
   const pipeline = device.createRenderPipeline({
+    label: 'automap-lines',
     layout: 'auto',
     vertex: {
       module, entryPoint: 'vs',
@@ -87,84 +106,61 @@ export function createAutomap(device: GPUDevice, format: GPUTextureFormat): Auto
         ],
       }],
     },
-    fragment: { module, entryPoint: 'fs', targets: [{ format }] },
+    fragment: { module, entryPoint: 'fs', targets },
     primitive: { topology: 'line-list' },
     // The scene pass carries a depth attachment; opt out of testing/writing.
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
+    depthStencil,
   });
 
-  let buf = device.createBuffer({ size: 1 << 18, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
-  let data = new Float32Array(buf.size / 4);
-  let count = 0;         // vertices
-  let zoom = 0.00125;    // NDC per map unit
-  let reveal = 0;        // iddt cycle: 0 = only seen, 1 = all lines, 2 = + things
+  // In post-process mode, fill the backdrop with black + depth=0 + SID_HUD so
+  // G-buffer effects (materials, chrome, dof) treat the automap as 2D UI rather
+  // than far-plane sky.
+  const bgPipeline = gb ? device.createRenderPipeline({
+    label: 'automap-bg',
+    layout: 'auto',
+    vertex: { module, entryPoint: 'bgVs' },
+    fragment: { module, entryPoint: 'fs', targets },
+    primitive: { topology: 'triangle-list' },
+    depthStencil,
+  }) : null;
 
-  const state = {
-    active: false,
-    toggle(): void { state.active = !state.active; },
-    cheatCycle(): void { reveal = (reveal + 1) % 3; },
-    key(code: string): boolean {
-      if (!state.active) return false;
-      if (code === 'Equal' || code === 'NumpadAdd') { zoom *= 1.3; return true; }
-      if (code === 'Minus' || code === 'NumpadSubtract') { zoom /= 1.3; return true; }
-      return false;
+  const BUF_BYTES = 1 << 18;
+  const buf = device.createBuffer({
+    label: 'automap-verts',
+    size: BUF_BYTES,
+    usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+  });
+  const core = createAutomapCore(BUF_BYTES);
+
+  return {
+    get active() { return core.active; },
+    get followMode() { return core.followMode; },
+    toggle: () => core.toggle(),
+    stop: () => core.stop(),
+    resetLevel: () => core.resetLevel(),
+    key: (code, down, repeat) => core.key(code, down, repeat),
+    clearHeldKeys: () => core.clearHeldKeys(),
+    tick: () => core.tick(),
+    cheatCycle: () => core.cheatCycle(),
+    consumeMessage: () => core.consumeMessage(),
+    prepare(lines, player, things, aspect, allmap, statusBarVisible, gridOriginX, gridOriginY): void {
+      const floats = core.prepare(
+        lines, player, things, aspect, allmap, statusBarVisible, gridOriginX, gridOriginY,
+      );
+      if (floats > 0) device.queue.writeBuffer(buf, 0, core.data, 0, floats);
     },
-    prepare(lines: PLine[], player: PMobj, things: Iterable<PMobj>, aspect: number, allmap: boolean): void {
-      const cx = player.x >> 16, cy = player.y >> 16;
-      const sx = zoom / aspect, sy = zoom;
-      const showLines = reveal >= 1 || allmap; // reveal everything (cheat/powerup)
-      const showThings = reveal >= 2;
-      let n = 0;
-      const seg = (ax: number, ay: number, bx: number, by: number, c: number[]): void => {
-        if (n + 10 > data.length) return; // clamp; buffer is generously sized
-        data[n] = (ax - cx) * sx; data[n + 1] = (ay - cy) * sy;
-        data[n + 2] = c[0]; data[n + 3] = c[1]; data[n + 4] = c[2];
-        data[n + 5] = (bx - cx) * sx; data[n + 6] = (by - cy) * sy;
-        data[n + 7] = c[0]; data[n + 8] = c[1]; data[n + 9] = c[2];
-        n += 10;
-      };
-
-      for (const ld of lines) {
-        if (!ld.seen && !showLines) continue;             // not yet explored
-        if (ld.flags & ML_DONTDRAW && !showLines) continue; // mapper-hidden
-        const front = ld.frontSector, back = ld.backSector;
-        let c = C_ONESIDED;
-        if (back && front) {
-          if (back.floorHeight !== front.floorHeight) c = C_FLOORDIFF;
-          else if (back.ceilingHeight !== front.ceilingHeight) c = C_CEILDIFF;
-          else c = C_TWOSIDED;
-        }
-        seg(ld.v1x >> 16, ld.v1y >> 16, ld.v2x >> 16, ld.v2y >> 16, c);
-      }
-
-      // Things (iddt): a small cross at each mobj.
-      if (showThings) {
-        const r = 12;
-        for (const mo of things) {
-          const mx = mo.x >> 16, my = mo.y >> 16;
-          seg(mx - r, my, mx + r, my, C_THING);
-          seg(mx, my - r, mx, my + r, C_THING);
-        }
-      }
-
-      // Player arrow: rotate the local shape by the view angle and scale it.
-      const ang = (player.angle >>> 0) / 4294967296 * Math.PI * 2;
-      const ca = Math.cos(ang), sa = Math.sin(ang), size = 20;
-      const px = player.x >> 16, py = player.y >> 16;
-      for (const [[lx0, ly0], [lx1, ly1]] of ARROW) {
-        seg(px + (lx0 * ca - ly0 * sa) * size, py + (lx0 * sa + ly0 * ca) * size,
-            px + (lx1 * ca - ly1 * sa) * size, py + (lx1 * sa + ly1 * ca) * size, C_ARROW);
-      }
-
-      count = n / 5;
-      device.queue.writeBuffer(buf, 0, data, 0, n);
+    hudQuads(patchOf: Map<string, IndexedImage>, mapName: string, statusBarVisible?: boolean): Quad[] {
+      return core.hudQuads(patchOf, mapName, statusBarVisible);
     },
     draw(pass: GPURenderPassEncoder): void {
-      if (count === 0) return;
+      if (bgPipeline) {
+        pass.setPipeline(bgPipeline);
+        pass.draw(3);
+      }
+      if (core.vertexCount === 0) return;
       pass.setPipeline(pipeline);
       pass.setVertexBuffer(0, buf);
-      pass.draw(count);
+      pass.draw(core.vertexCount);
     },
   };
-  return state;
 }

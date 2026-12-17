@@ -60,10 +60,27 @@ export interface PsprEnv {
   damageMobj: (target: PMobj, inflictor: PMobj | null, source: PMobj | null, damage: number) => void;
   /** p_enemy.c P_NoiseAlert — firing wakes monsters that can hear the shot. */
   noiseAlert: (target: PMobj, emitter: PMobj) => void;
+  /** Whether a weapon's sprites exist in the loaded WAD (gates plasma/BFG/SSG in shareware). */
+  weaponAvailable?: (weapon: number) => boolean;
 }
 let env: PsprEnv;
 export function P_SetPsprEnv(e: PsprEnv): void {
   env = e;
+}
+
+/**
+ * Detect whether a weapon exists in the loaded WAD by checking its ready sprite
+ * lump. Prevents shareware doom1.wad from granting or auto-switching to the
+ * Plasma Rifle (PLSGA0), BFG 9000 (BFGGA0), or Super Shotgun (SHT2A0).
+ */
+export function isWeaponAvailableInWad(
+  wad: { checkNumForName(name: string): number },
+  weapon: number,
+): boolean {
+  if (weapon === WP.wp_plasma) return wad.checkNumForName('PLSGA0') >= 0;
+  if (weapon === WP.wp_bfg) return wad.checkNumForName('BFGGA0') >= 0;
+  if (weapon === WP.wp_supershotgun) return wad.checkNumForName('SHT2A0') >= 0;
+  return weapon >= 0 && weapon < WP.wp_nochange;
 }
 
 /** p_local.h. */
@@ -138,12 +155,13 @@ export function P_CheckAmmo(player: PPlayer): boolean {
   if (P_HasWeaponAmmo(player, player.readyWeapon)) return true;
 
   // Out of ammo. The preference order is hardcoded and not user-selectable.
-  // Shareware has no plasma/BFG, so those branches are gated on gamemode in
-  // vanilla; doom1.wad never has them owned, so the checks are equivalent.
+  // Shareware has no plasma/BFG (and Doom 1 has no super shotgun), so those
+  // branches are gated on weapon availability in the loaded WAD.
+  const canUse = (wp: number): boolean => !env?.weaponAvailable || env.weaponAvailable(wp);
   do {
-    if (player.weaponOwned[WP.wp_plasma] && player.ammo[AM.am_cell]) {
+    if (player.weaponOwned[WP.wp_plasma] && player.ammo[AM.am_cell] && canUse(WP.wp_plasma)) {
       player.pendingWeapon = WP.wp_plasma;
-    } else if (player.weaponOwned[WP.wp_supershotgun] && player.ammo[AM.am_shell] > 2) {
+    } else if (player.weaponOwned[WP.wp_supershotgun] && player.ammo[AM.am_shell] > 2 && canUse(WP.wp_supershotgun)) {
       player.pendingWeapon = WP.wp_supershotgun;
     } else if (player.weaponOwned[WP.wp_chaingun] && player.ammo[AM.am_clip]) {
       player.pendingWeapon = WP.wp_chaingun;
@@ -155,7 +173,7 @@ export function P_CheckAmmo(player: PPlayer): boolean {
       player.pendingWeapon = WP.wp_chainsaw;
     } else if (player.weaponOwned[WP.wp_missile] && player.ammo[AM.am_misl]) {
       player.pendingWeapon = WP.wp_missile;
-    } else if (player.weaponOwned[WP.wp_bfg] && player.ammo[AM.am_cell] > 40) {
+    } else if (player.weaponOwned[WP.wp_bfg] && player.ammo[AM.am_cell] > 40 && canUse(WP.wp_bfg)) {
       player.pendingWeapon = WP.wp_bfg;
     } else {
       player.pendingWeapon = WP.wp_fist; // everything failed

@@ -1,14 +1,17 @@
-// Player input state, weapon switching, Alt/Option strafe, and ticcmd construction.
-// Ported from linuxdoom-1.10/g_game.c (G_BuildTiccmd / G_Responder).
+// Player input state, weapon switching, Alt/Option strafe, input hygiene,
+// vanilla keyboard turn acceleration, and ticcmd construction.
+// Ported from linuxdoom-1.10/g_game.c (G_BuildTiccmd / G_Responder / turnheld).
 // Kept DOM-minimal so it can be unit-tested in Node alongside the playsim.
 //
 // Keys are tracked strictly by physical KeyboardEvent.code (never event.key) so
 // macOS Option-key dead/composed characters and non-US layouts release cleanly.
 
-import { BT_ATTACK, BT_CHANGE, BT_USE, BT_WEAPONSHIFT } from './p_user.js';
+import { BT_ATTACK, BT_CHANGE, BT_USE, BT_WEAPONSHIFT, PST_DEAD } from './p_user.js';
 import type { PPlayer } from './p_local.js';
+import type { FreeCamera } from './d_freecamera.js';
 
 export type GameLoopMode = 'title' | 'play' | 'intermission' | 'finale' | 'attract';
+export type GameMode = GameLoopMode;
 
 export interface KeyEventTargetLike {
   tagName?: string;
@@ -24,6 +27,7 @@ export interface KeyEventLike {
   metaKey?: boolean;
   repeat?: boolean;
   target?: EventTarget | KeyEventTargetLike | null;
+  preventDefault?: () => void;
 }
 
 export interface GameplayInputState {
@@ -75,7 +79,6 @@ export function weaponSlotFromKeyEvent(e: KeyEventLike): number | null {
   if (e.code) {
     return DIGIT_CODE_TO_SLOT[e.code] ?? null;
   }
-  // Fallback for virtual/synthetic keyboards that leave `event.code` empty.
   if (e.key && e.key >= '1' && e.key <= '7' && e.key.length === 1) {
     return e.key.charCodeAt(0) - 49;
   }
@@ -115,8 +118,25 @@ export const ANGLE_TURN = [640, 1280, 320] as const;
 export const SLOW_TURN_TICS = 6;
 /** g_game.c MAXPLMOVE — maximum forward/side magnitude per tic. */
 export const MAX_PL_MOVE = FORWARD_MOVE[1];
+
+/** Legacy run constants exported for input-hygiene tests. */
+export const FORWARD_RUN = 50;
+export const SIDE_RUN = 40;
+export const MAXPLMOVE = FORWARD_RUN;
+export const TURN_SPEED = 640;
 /** Pointer-lock movementX spike threshold in pixels (cursor warp, not a hand). */
 export const MOUSE_SPIKE_PX = 200;
+export const SPIKE_PX = 200;
+
+export const ADVANCE_KEYS = new Set(['Space', 'Enter', 'ControlLeft', 'ControlRight', 'KeyE']);
+// Death respawns on USE (p_user.c P_DeathThink), never on fire — so dying with
+// the trigger held doesn't instantly restart before you see what happened.
+export const RESTART_KEYS = new Set(['Space', 'Enter', 'KeyE']);
+// Prevent default browser scrolling / activating focused toolbar buttons
+// (#pausebtn, #editbtn, #pp) during active gameplay.
+export const PREVENT_DEFAULT_KEYS = new Set([
+  'Space', 'Enter', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+]);
 
 /** Physical key codes that activate DOOM's strafe-on modifier (Alt / macOS Option). */
 export const STRAFE_MODIFIER_CODES: ReadonlySet<string> = new Set(['AltLeft', 'AltRight']);
@@ -148,6 +168,34 @@ export function shouldPreventGameKeyDefault(
   if (PREVENT_DEFAULT_CODES.has(e.code)) return true;
   if (!e.ctrlKey && e.altKey && ALT_COMBO_GAME_CODES.has(e.code)) return true;
   return false;
+}
+
+export function isMetaKey(code: string): boolean {
+  return code === 'MetaLeft' || code === 'MetaRight';
+}
+
+/**
+ * Extract a lowercase alphanumeric cheat character from a keydown event.
+ * Falls back to physical Digit0..Digit9 / Numpad0..Numpad9 codes so holding
+ * Shift (e.g. '!' on Digit1) still feeds digits to idclev## / idmus##.
+ */
+export function cheatCharFromKeyEvent(key: string, code: string): string | null {
+  if (key.length === 1) {
+    const lower = key.toLowerCase();
+    if (/^[a-z0-9]$/.test(lower)) return lower;
+  }
+  if (code.length === 6 && code.startsWith('Digit') && code[5] >= '0' && code[5] <= '9') {
+    return code[5];
+  }
+  if (code.length === 7 && code.startsWith('Numpad') && code[6] >= '0' && code[6] <= '9') {
+    return code[6];
+  }
+  return null;
+}
+
+/** Clamp frame delta to [0, 250] ms so clock jitter never produces negative dt. */
+export function clampFrameDt(now: number, last: number): number {
+  return Math.max(0, Math.min(now - last, 250));
 }
 
 export type TicCmd = PPlayer['cmd'];
@@ -226,7 +274,7 @@ export class InputState {
 
   /**
    * Release all held keys, mouse buttons, and accumulated turn state — called
-   * on window blur / visibility loss so Shift, Alt, or movement keys never stick.
+   * on window blur / visibility loss / Meta chord so Shift, Alt, or movement keys never stick.
    * Preserves user preferences like `alwaysRun`.
    */
   clearHeld(): void {
@@ -236,10 +284,7 @@ export class InputState {
   }
 
   /**
-   * g_game.c G_BuildTiccmd (walk/Shift-run + Alt/Option strafe-on modifier).
-   * When strafe is held, Left/Right turn keys strafe at `SIDE_MOVE[speed]` and
-   * raw mouse movementX strafes at `mouseFactor / 4` (matching vanilla `mousex * 2`
-   * at default sensitivity).
+   * g_game.c G_BuildTiccmd (walk/Shift-run + Alt/Option strafe-on + ,/. strafe + LCtrl/RCtrl fire).
    */
   buildTicCmd(cmd: TicCmd, freeCamActive = false, mouseFactor = 8): void {
     cmd.forwardMove = 0;
@@ -266,8 +311,8 @@ export class InputState {
     let side = 0;
     if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) forward += FORWARD_MOVE[speed];
     if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) forward -= FORWARD_MOVE[speed];
-    if (this.keys.has('KeyD')) side += SIDE_MOVE[speed];
-    if (this.keys.has('KeyA')) side -= SIDE_MOVE[speed];
+    if (this.keys.has('KeyD') || this.keys.has('Period')) side += SIDE_MOVE[speed];
+    if (this.keys.has('KeyA') || this.keys.has('Comma')) side -= SIDE_MOVE[speed];
 
     if (strafe) {
       if (this.keys.has('ArrowRight')) side += SIDE_MOVE[speed];
@@ -278,7 +323,9 @@ export class InputState {
     }
 
     if (this.keys.has('Space') || this.keys.has('KeyE') || this.mouseUse) cmd.buttons |= BT_USE;
-    if (this.keys.has('ControlLeft') || this.mouseFire) cmd.buttons |= BT_ATTACK;
+    if (this.keys.has('ControlLeft') || this.keys.has('ControlRight') || this.mouseFire) {
+      cmd.buttons |= BT_ATTACK;
+    }
 
     if (strafe) {
       side += Math.round(this.mouseRawX * (mouseFactor / 4));
@@ -294,4 +341,280 @@ export class InputState {
     cmd.forwardMove = clamp(forward, -MAX_PL_MOVE, MAX_PL_MOVE) || 0;
     cmd.sideMove = clamp(side, -MAX_PL_MOVE, MAX_PL_MOVE) || 0;
   }
+}
+
+export interface KeyDownContext {
+  fromTextField: boolean;
+  mode: GameMode;
+  playerState: number;
+  consoleOpen: boolean;
+  /** Toggle console open/closed; returns true if the console just opened. */
+  toggleConsole: () => boolean;
+  onConsoleKey: (e: KeyEventLike & { key: string; preventDefault: () => void }) => void;
+  menuActive: boolean;
+  menuKey: (code: string) => boolean;
+  openMenu: () => void;
+  automapToggle: () => void;
+  automapKey: (code: string) => boolean;
+  freeCam: Pick<FreeCamera, 'active' | 'key' | 'clearKeys'>;
+  onCheatChar: (ch: string) => void;
+  unlockAudio: () => void;
+  exitPointerLock: () => void;
+}
+
+export interface MouseDownContext {
+  mode: GameMode;
+  menuActive: boolean;
+  consoleOpen: boolean;
+  playerState: number;
+  pointerLocked: boolean;
+}
+
+export interface GameInput {
+  readonly keys: ReadonlySet<string>;
+  readonly mouseFire: boolean;
+  readonly mouseUse: boolean;
+  readonly turnHeld: number;
+  clearHeld(freeCam?: Pick<FreeCamera, 'clearKeys'>): void;
+  resetAdvances(): void;
+  consumeInterAdvance(): boolean;
+  consumeDeadAdvance(): boolean;
+  onKeyDown(e: KeyEventLike & { key: string; preventDefault: () => void }, ctx: KeyDownContext): void;
+  onKeyUp(e: { code: string }, freeCam: Pick<FreeCamera, 'key' | 'clearKeys'>): void;
+  onMouseDown(button: number, ctx: MouseDownContext): 'request_pointer_lock' | 'none';
+  onMouseUp(button: number): void;
+  onMouseMove(
+    movementX: number,
+    movementY: number,
+    pointerLocked: boolean,
+    mouseFactor: number,
+    freeCam: Pick<FreeCamera, 'active' | 'mouse'>,
+  ): void;
+  onBlur(freeCam: Pick<FreeCamera, 'clearKeys'>): void;
+  onVisibilityChange(freeCam: Pick<FreeCamera, 'clearKeys'>): void;
+  onPointerLockChange(isLocked: boolean, freeCam: Pick<FreeCamera, 'clearKeys'>): void;
+  buildTicCmd(cmd: TicCmd, freeCamActive: boolean): void;
+}
+
+export function createGameInput(): GameInput {
+  const keys = new Set<string>();
+  let mouseFire = false;
+  let mouseUse = false;
+  let mouseTurn = 0;
+  let turnHeld = 0;
+  let interAdvance = false;
+  let deadAdvance = false;
+
+  function clearHeld(freeCam?: Pick<FreeCamera, 'clearKeys'>): void {
+    keys.clear();
+    mouseFire = false;
+    mouseUse = false;
+    mouseTurn = 0;
+    turnHeld = 0;
+    freeCam?.clearKeys();
+  }
+
+  return {
+    keys,
+    get mouseFire() { return mouseFire; },
+    get mouseUse() { return mouseUse; },
+    get turnHeld() { return turnHeld; },
+    clearHeld,
+    resetAdvances(): void {
+      interAdvance = false;
+      deadAdvance = false;
+    },
+    consumeInterAdvance(): boolean {
+      if (!interAdvance) return false;
+      interAdvance = false;
+      return true;
+    },
+    consumeDeadAdvance(): boolean {
+      if (!deadAdvance) return false;
+      deadAdvance = false;
+      return true;
+    },
+    onKeyDown(e, ctx): void {
+      if (ctx.fromTextField) return;
+      // macOS Cmd+key (or bare Meta) never clears default browser shortcuts;
+      // instead drop held keys so Cmd+Tab / Cmd+R can never stick movement.
+      if (e.metaKey || isMetaKey(e.code)) {
+        clearHeld(ctx.freeCam);
+        return;
+      }
+      ctx.unlockAudio(); // browsers only allow audio to start from a user gesture
+
+      // Backtick toggles the console (ignore held-key auto-repeat).
+      if (e.code === 'Backquote') {
+        if (!e.repeat) {
+          const opened = ctx.toggleConsole();
+          if (opened) {
+            clearHeld(ctx.freeCam);
+            ctx.exitPointerLock();
+          }
+        }
+        e.preventDefault();
+        return;
+      }
+      if (ctx.consoleOpen) {
+        if ((e.code === 'Escape' || e.code === 'Enter') && e.repeat) {
+          e.preventDefault();
+          return;
+        }
+        ctx.onConsoleKey(e);
+        e.preventDefault();
+        return;
+      }
+
+      // Guard Escape against key-repeat flicker on menu toggle.
+      if (e.code === 'Escape' && e.repeat) {
+        e.preventDefault();
+        return;
+      }
+
+      // The menu eats keys while open (and Esc opens it). Gameplay never sees them.
+      if (ctx.menuKey(e.code)) {
+        e.preventDefault();
+        return;
+      }
+      if (ctx.menuActive) return;
+
+      // Any non-repeat key during the title/attract loop brings up the menu.
+      if (ctx.mode === 'attract' || ctx.mode === 'title') {
+        if (!e.repeat) ctx.openMenu();
+        e.preventDefault();
+        return;
+      }
+
+      // Intermission, finale and death all wait for a single non-repeat "continue" press.
+      if ((ctx.mode === 'intermission' || ctx.mode === 'finale') && ADVANCE_KEYS.has(e.code)) {
+        if (!e.repeat) interAdvance = true;
+        e.preventDefault();
+        return;
+      }
+      if (ctx.mode === 'play' && ctx.playerState === PST_DEAD && RESTART_KEYS.has(e.code)) {
+        if (!e.repeat) deadAdvance = true;
+        e.preventDefault();
+        return;
+      }
+
+      // Automap: Tab toggles it (ignore auto-repeat); +/- zoom while open.
+      if (ctx.mode === 'play' && e.code === 'Tab') {
+        if (!e.repeat) ctx.automapToggle();
+        e.preventDefault();
+        return;
+      }
+      if (ctx.automapKey(e.code)) {
+        e.preventDefault();
+        return;
+      }
+
+      // Cheat codes are watched only in live play (ignore auto-repeat).
+      if (ctx.mode === 'play' && !e.repeat && !ctx.freeCam.active && e.key !== undefined) {
+        const ch = cheatCharFromKeyEvent(e.key, e.code);
+        if (ch) ctx.onCheatChar(ch);
+      }
+      if (ctx.freeCam.key(e.code, true)) {
+        e.preventDefault();
+        return;
+      }
+      keys.add(e.code);
+      if (PREVENT_DEFAULT_KEYS.has(e.code)) e.preventDefault();
+    },
+    onKeyUp(e, freeCam): void {
+      if (isMetaKey(e.code)) {
+        clearHeld(freeCam);
+        return;
+      }
+      freeCam.key(e.code, false);
+      keys.delete(e.code);
+    },
+    onMouseDown(button, ctx): 'request_pointer_lock' | 'none' {
+      if (ctx.mode === 'intermission' || ctx.mode === 'finale') {
+        interAdvance = true;
+        return 'none';
+      }
+      // Right mouse button = DOOM mouse2 (BT_USE) triggers death respawn (P_DeathThink).
+      if (
+        button === 2 &&
+        ctx.mode === 'play' &&
+        !ctx.menuActive &&
+        !ctx.consoleOpen &&
+        ctx.playerState === PST_DEAD
+      ) {
+        deadAdvance = true;
+        if (ctx.pointerLocked) mouseUse = true;
+        return 'none';
+      }
+      if (!ctx.pointerLocked) {
+        return 'request_pointer_lock';
+      }
+      if (button === 0) mouseFire = true;
+      if (button === 2) mouseUse = true;
+      return 'none';
+    },
+    onMouseUp(button): void {
+      if (button === 0) mouseFire = false;
+      if (button === 2) mouseUse = false;
+    },
+    onMouseMove(movementX, movementY, pointerLocked, mouseFactor, freeCam): void {
+      if (!pointerLocked) return;
+      if (Math.abs(movementX) > SPIKE_PX) return; // cursor warp, not a hand
+      if (freeCam.active) {
+        freeCam.mouse(movementX, movementY);
+        return;
+      }
+      mouseTurn -= movementX * mouseFactor;
+    },
+    onBlur(freeCam): void {
+      clearHeld(freeCam);
+    },
+    onVisibilityChange(freeCam): void {
+      clearHeld(freeCam);
+    },
+    onPointerLockChange(isLocked, freeCam): void {
+      if (!isLocked) clearHeld(freeCam);
+    },
+    /** g_game.c G_BuildTiccmd. */
+    buildTicCmd(cmd, freeCamActive): void {
+      cmd.forwardMove = 0;
+      cmd.sideMove = 0;
+      cmd.angleTurn = 0;
+      cmd.buttons = 0;
+      if (freeCamActive) {
+        mouseTurn = 0;
+        turnHeld = 0;
+        return; // player idles while the free camera flies
+      }
+
+      if (keys.has('KeyW') || keys.has('ArrowUp')) cmd.forwardMove += FORWARD_RUN;
+      if (keys.has('KeyS') || keys.has('ArrowDown')) cmd.forwardMove -= FORWARD_RUN;
+      if (keys.has('KeyD') || keys.has('Period')) cmd.sideMove += SIDE_RUN;
+      if (keys.has('KeyA') || keys.has('Comma')) cmd.sideMove -= SIDE_RUN;
+
+      // Vanilla g_game.c two-stage keyboard turn acceleration: slow turn (320)
+      // for the first SLOW_TURN_TICS consecutive tics, then normal (640) or
+      // fast (1280) when running.
+      const turnLeft = keys.has('ArrowLeft');
+      const turnRight = keys.has('ArrowRight');
+      if (turnLeft || turnRight) {
+        const running = keys.has('ShiftLeft') || keys.has('ShiftRight');
+        const tspeed = turnHeld < SLOW_TURN_TICS ? 2 : (running ? 1 : 0);
+        if (turnHeld < SLOW_TURN_TICS) turnHeld++;
+        const step = ANGLE_TURN[tspeed];
+        if (turnLeft) cmd.angleTurn += step;
+        if (turnRight) cmd.angleTurn -= step;
+      } else {
+        turnHeld = 0;
+      }
+
+      if (keys.has('Space') || keys.has('KeyE') || mouseUse) cmd.buttons |= BT_USE;
+      if (keys.has('ControlLeft') || keys.has('ControlRight') || mouseFire) cmd.buttons |= BT_ATTACK;
+
+      // Drain accumulated mouse motion. angleturn is a signed short in vanilla.
+      const t = Math.max(-32768, Math.min(32767, Math.round(mouseTurn)));
+      cmd.angleTurn += t;
+      mouseTurn = 0;
+    },
+  };
 }

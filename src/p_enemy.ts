@@ -98,6 +98,8 @@ export interface EnemyEnv {
   skill?: () => number;
   /** True on Nightmare! or -fast. */
   fastMonsters?: () => boolean;
+  /** True for Doom 2 / commercial IWADs (gates sfx_pdiehi in A_PlayerScream). */
+  commercial?: () => boolean;
 }
 let env: EnemyEnv;
 export function P_SetEnemyEnv(e: EnemyEnv): void {
@@ -574,6 +576,7 @@ export function A_Tracer(actor: PMobj): void {
 export function A_SkelWhoosh(actor: PMobj): void {
   if (!actor.target) return;
   A_FaceTarget(actor);
+  S_StartSound(actor, 'sfx_skeswg');
 }
 
 /** A_SkelFist: the revenant's punch. 6..60. */
@@ -582,6 +585,7 @@ export function A_SkelFist(actor: PMobj): void {
   A_FaceTarget(actor);
   if (P_CheckMeleeRange(actor)) {
     const damage = ((P_Random() % 10) + 1) * 6;
+    S_StartSound(actor, 'sfx_skepch');
     env.damageMobj(actor.target, actor, actor, damage);
   }
 }
@@ -589,6 +593,7 @@ export function A_SkelFist(actor: PMobj): void {
 /** A_FatRaise. */
 export function A_FatRaise(actor: PMobj): void {
   A_FaceTarget(actor);
+  S_StartSound(actor, 'sfx_manatk');
 }
 
 /** p_enemy.c FATSPREAD. */
@@ -712,14 +717,24 @@ export function A_Explode(thing: PMobj): void {
 
 /** A_PlayerScream: the player's death cry. */
 export function A_PlayerScream(mo: PMobj): void {
-  // The gib scream below -50 health, the normal death cry otherwise.
-  S_StartSound(mo, mo.health < -50 ? 'sfx_pdiehi' : 'sfx_pldeth');
+  // Vanilla p_enemy.c: sfx_pdiehi is gated on commercial (Doom 2) mode.
+  const sound = env.commercial?.() && mo.health < -50 ? 'sfx_pdiehi' : 'sfx_pldeth';
+  S_StartSound(mo, sound);
 }
 
 /** A_Metal / A_BabyMetal / A_Hoof: footstep sounds. No RNG. */
-export function A_Metal(actor: PMobj): void { A_Chase(actor); }
-export function A_BabyMetal(actor: PMobj): void { A_Chase(actor); }
-export function A_Hoof(actor: PMobj): void { A_Chase(actor); }
+export function A_Metal(actor: PMobj): void {
+  S_StartSound(actor, 'sfx_metal');
+  A_Chase(actor);
+}
+export function A_BabyMetal(actor: PMobj): void {
+  S_StartSound(actor, 'sfx_bspwlk');
+  A_Chase(actor);
+}
+export function A_Hoof(actor: PMobj): void {
+  S_StartSound(actor, 'sfx_hoof');
+  A_Chase(actor);
+}
 
 /** A_BossDeath: the E1M8 / E2M8 / E3M8 end-of-episode trigger. */
 export function A_BossDeath(mo: PMobj): void {
@@ -734,9 +749,17 @@ export function A_KeenDie(mo: PMobj): void {
 
 // --- Arch-vile. Doom 2 only, but the states exist in the shared table. ---
 
-export function A_VileStart(actor: PMobj): void { void actor; }
-export function A_StartFire(actor: PMobj): void { A_Fire(actor); }
-export function A_FireCrackle(actor: PMobj): void { A_Fire(actor); }
+export function A_VileStart(actor: PMobj): void {
+  S_StartSound(actor, 'sfx_vilatk');
+}
+export function A_StartFire(actor: PMobj): void {
+  S_StartSound(actor, 'sfx_flamst');
+  A_Fire(actor);
+}
+export function A_FireCrackle(actor: PMobj): void {
+  S_StartSound(actor, 'sfx_flame');
+  A_Fire(actor);
+}
 
 /** A_Fire: the vile's flame tracks its target. */
 export function A_Fire(actor: PMobj): void {
@@ -768,6 +791,7 @@ export function A_VileAttack(actor: PMobj): void {
   A_FaceTarget(actor);
   if (!P_CheckSight(actor, actor.target)) return;
 
+  S_StartSound(actor, 'sfx_barexp');
   env.damageMobj(actor.target, actor, actor, 20);
   actor.target.momz = ((1000 * FRACUNIT) / mobjInfo[actor.target.type].mass) | 0;
 

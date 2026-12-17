@@ -17,8 +17,12 @@ import { loadOptions, saveOptions } from './options.js';
 import { computeViewRect, buildViewBorder } from './viewborder.js';
 import { attractStep, isBrowserChord, isModifierOnlyKey } from './attract.js';
 import { showEndoomOverlay } from './endoom.js';
-import { S_ChangeMusic, S_StopMusic } from './s_sound.js';
-import { createAudio } from './sound.js';
+import {
+  S_ChangeMusic, S_StopMusic, S_Start, S_UpdateSounds, S_PauseSound, S_ResumeSound,
+} from './s_sound.js';
+import {
+  createAudio, titleMusicFor, intermissionMusicFor, finaleMusicFor, levelMusicFor,
+} from './sound.js';
 import { buildStatusBar, pspriteLump, drawText } from './st_stuff.js';
 import { Menu } from './m_menu.js';
 import { wireControlsUI, type ControlsUIHandle } from './controls-ui.js';
@@ -109,6 +113,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   // Web Audio backend for sound effects and music (registers itself as the
   // s_sound.ts backend; the sim just calls S_StartSound).
   const audio = createAudio(wad);
+  const hasLump = (name: string): boolean => wad.checkNumForName(name) >= 0;
 
   const MAX_SPRITES = 1024;
   const instances = new Float32Array(MAX_SPRITES * SPRITE_FLOATS);
@@ -170,8 +175,11 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     pendingWeaponSlot = null;
     interAdvance = false;
     deadAdvance = false;
+    // Reset active SFX channels & update E1M8 boss-map attenuation rule.
+    S_Start(next.level.map.name);
+    if (next.level.player.mo) S_UpdateSounds(next.level.player.mo);
     // Every level (in play OR a demo) plays its own track, e.g. E1M5 -> D_E1M5.
-    S_ChangeMusic('D_' + next.level.map.name, true);
+    S_ChangeMusic(levelMusicFor(next.level.map.name), true);
   }
 
   // Game mode. 'play' runs the sim; 'intermission' shows the between-level
@@ -205,9 +213,12 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     pageName = name;
     pageTic = tics;
     mode = 'title';
-    // The title greets you with "At Doom's Gate" (E1M1); the credits keep the
-    // quieter D_INTRO. Both loop under the page until the attract advances.
-    S_ChangeMusic(name === 'TITLEPIC' ? 'D_E1M1' : 'D_INTRO', true);
+    S_Start(); // stop lingering SFX from any finished demo
+    // Vanilla d_main.c: TITLEPIC plays D_INTROA (OPL preferred, fallback D_INTRO)
+    // non-looping; CREDIT does not restart music so New Game starts D_E1M1 cleanly.
+    if (name === 'TITLEPIC') {
+      S_ChangeMusic(titleMusicFor(hasLump), false);
+    }
   }
   function playDemo(n: number): void {
     demo = readDemo(wad, `DEMO${n}`);
@@ -252,6 +263,8 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     pause.setUserPaused(false, performance.now());
     mode = 'intermission';
     releasePointerLock();
+    S_Start(); // stop lingering world SFX on level exit
+    S_ChangeMusic(intermissionMusicFor(hasLump), true);
   }
 
   /** The player is dead. Fire/use restarts the CURRENT level pistol-start. */
@@ -851,7 +864,14 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     }
   };
 
+  let lastSoundPaused = false;
   const frameBody = (now: number): void => {
+    const nowSoundPaused = pause.isPaused(mode, menu.active);
+    if (nowSoundPaused !== lastSoundPaused) {
+      lastSoundPaused = nowSoundPaused;
+      if (nowSoundPaused) S_PauseSound();
+      else S_ResumeSound();
+    }
     // Fixed-step sim. Freeze while paused (menu in play, Pause key, toolbar pause),
     // during a screen melt, on the finale screen, or during a dev warp; draining
     // the accumulator ensures resuming never fast-forwards with a dt spike.
@@ -914,8 +934,12 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
           pendingFinale = false;
           finale.start({ episode: ep, shareware: isShareware });
           mode = 'finale';
+          S_Start();
+          S_ChangeMusic(finaleMusicFor(hasLump), true);
+        } else {
+          swap(loadLevel(pendingMap, skill, player));
+          mode = 'play';
         }
-        else { swap(loadLevel(pendingMap, skill, player)); mode = 'play'; }
         return;
       }
     } else {
@@ -938,13 +962,18 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
           player.cmd.sideMove = c.sideMove;
           player.cmd.angleTurn = c.angleTurn;
           player.cmd.buttons = c.buttons;
+          if (player.mo) S_UpdateSounds(player.mo);
           P_Ticker([player]);
+          if (player.mo) S_UpdateSounds(player.mo);
           pause.clock.consumeTic();
           continue;
         }
 
+        if (devFrozen) { pause.clock.drain(); break; } // dev screenshot: hold the pose
+        if (player.mo) S_UpdateSounds(player.mo);
         buildTicCmd();
         P_Ticker([player]);
+        if (player.mo) S_UpdateSounds(player.mo);
         // Reveal is a side effect of drawing the 3D view (as in DOOM, where the
         // renderer flags each wall it draws). With the automap up the world isn't
         // rendered, so nothing fills in while you walk it — matching vanilla.
@@ -976,7 +1005,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     if ((mode === 'play' || mode === 'attract') && (syncSectorHeights() || switchFlipped)) rebuildGeometry();
 
     const mo = player.mo!;
-    audio.setListener(mo.x, mo.y, mo.angle); // positional sfx follow the view
+    S_UpdateSounds(mo); // positional sfx track live player position & facing
     const px = mo.x / FRACUNIT;
     const pz = player.viewZ / FRACUNIT;
     const yaw = (mo.angle / 4294967296) * Math.PI * 2;

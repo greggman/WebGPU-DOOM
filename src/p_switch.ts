@@ -4,7 +4,7 @@
 // second. It only renames a sidedef's texture and flags the geometry for a
 // rebuild; it never draws P_Random, so demo playback stays bit-identical.
 
-import { S_StartSoundAt } from './s_sound.js';
+import { S_StartSound, type SoundOrigin } from './s_sound.js';
 import type { PLine } from './p_local.js';
 import type { SideDef } from './map.js';
 
@@ -13,7 +13,16 @@ const BUTTONTIME = 35; // one second at 35 Hz (vanilla BUTTONTIME = TICRATE)
 export type SwitchSlotKey = 'topTexture' | 'midTexture' | 'bottomTexture';
 const SLOTS: SwitchSlotKey[] = ['topTexture', 'midTexture', 'bottomTexture'];
 
-interface Button { line?: PLine; side: SideDef; slot: SwitchSlotKey; restore: string; timer: number; x: number; y: number }
+interface Button {
+  line?: PLine;
+  side: SideDef;
+  slot: SwitchSlotKey;
+  restore: string;
+  timer: number;
+  x: number;
+  y: number;
+  soundOrg: SoundOrigin;
+}
 
 export interface SavedButton {
   sideIndex: number;
@@ -58,7 +67,11 @@ export function P_StartButton(
   for (const b of buttons) {
     if (b.timer > 0 && b.line === line) return;
   }
-  buttons.push({ line, side, slot, restore, timer: time, x, y });
+  const soundOrg: SoundOrigin = line.frontSector?.soundOrg ?? {
+    x: (line.v1x + line.v2x) >> 1,
+    y: (line.v1y + line.v2y) >> 1,
+  };
+  buttons.push({ line, side, slot, restore, timer: time, x, y, soundOrg });
 }
 
 /** Flip whichever of the front side's textures is a switch. Repeatable lines get
@@ -70,20 +83,24 @@ export function P_ChangeSwitchTexture(line: PLine, useAgain: boolean, special = 
 
   const side = sideDefs[line.sideNum[0]];
   if (!side) return;
-  const x = (line.v1x + line.v2x) >> 1, y = (line.v1y + line.v2y) >> 1;
+  // Vanilla p_switch.c uses &line->frontsector->soundorg for stable origin identity.
+  const soundOrg: SoundOrigin = line.frontSector?.soundOrg ?? {
+    x: (line.v1x + line.v2x) >> 1,
+    y: (line.v1y + line.v2y) >> 1,
+  };
   const sound = special === 11 || special === 51 ? 'sfx_swtchx' : 'sfx_swtchn';
   for (const slot of SLOTS) {
     const alt = pairs.get(side[slot]);
     if (alt === undefined) continue;
     if (useAgain && buttons.some((b) => b.timer > 0 && b.line === line)) {
-      S_StartSoundAt(x, y, sound);
+      S_StartSound(soundOrg, sound);
       return;
     }
     const was = side[slot];
     side[slot] = alt;
     geoDirty = true;
-    S_StartSoundAt(x, y, sound);
-    if (useAgain) P_StartButton(line, side, slot, was, BUTTONTIME, x, y);
+    S_StartSound(soundOrg, sound);
+    if (useAgain) P_StartButton(line, side, slot, was, BUTTONTIME, soundOrg.x, soundOrg.y);
     return;
   }
 }
@@ -100,7 +117,7 @@ export function P_UpdateButtons(): void {
     if (--b.timer > 0) continue;
     b.side[b.slot] = b.restore;
     geoDirty = true;
-    S_StartSoundAt(b.x, b.y, 'sfx_swtchn');
+    S_StartSound(b.soundOrg, 'sfx_swtchn');
     buttons.splice(i, 1);
   }
 }
@@ -131,6 +148,9 @@ export function P_RestoreButtons(saved: readonly SavedButton[]): void {
   for (const b of saved) {
     const side = sideDefs[b.sideIndex];
     if (!side || b.timer <= 0) continue;
-    buttons.push({ side, slot: b.slot, restore: b.restore, timer: b.timer | 0, x: b.x | 0, y: b.y | 0 });
+    buttons.push({
+      side, slot: b.slot, restore: b.restore, timer: b.timer | 0, x: b.x | 0, y: b.y | 0,
+      soundOrg: { x: b.x | 0, y: b.y | 0 },
+    });
   }
 }

@@ -45,6 +45,7 @@ export function P_SetupLevel(map: DoomMap): PlaysimMap {
     specialData: null,
     soundX: 0,
     soundY: 0,
+    soundOrg: { x: 0, y: 0 },
     soundTarget: null,
     soundTraversed: 0,
     validCount: 0,
@@ -117,6 +118,8 @@ export function P_SetupLevel(map: DoomMap): PlaysimMap {
     // Sector sound origin: the centre of its bounding box (p_setup.c).
     sec.soundX = ((left + right) / 2) | 0;
     sec.soundY = ((top + bottom) / 2) | 0;
+    sec.soundOrg.x = sec.soundX;
+    sec.soundOrg.y = sec.soundY;
 
     const clamp = (v: number, hi: number): number => (v < 0 ? 0 : v >= hi ? hi - 1 : v);
     sec.blockBox[BOXTOP] = clamp((top - orgY + MAXRADIUS) >> MAPBLOCKSHIFT, bm.height);

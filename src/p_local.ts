@@ -7,6 +7,7 @@
 // to desync a demo.
 
 import { FRACUNIT } from './m_fixed.js';
+import type { SoundOrigin } from './s_sound.js';
 
 export const enum SlopeType {
   Horizontal = 0,
@@ -37,6 +38,8 @@ export interface PSector {
    *  (p_setup.c P_GroupLines soundorg). */
   soundX: number;
   soundY: number;
+  /** Stable per-sector SoundOrigin object so 1-sound-per-origin identifies this sector. */
+  soundOrg: SoundOrigin;
   /** p_enemy.c sound flood: the noise-maker heard here, or null. A_Look reads it. */
   soundTarget: PMobj | null;
   /** How many sound-blocking lines the flood crossed to reach here. */

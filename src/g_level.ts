@@ -29,9 +29,9 @@ import {
   newPSprites, WP_NOCHANGE, isWeaponAvailableInWad,
 } from './p_pspr.js';
 import { P_LevelTime } from './p_ticker.js';
-import { P_SetFloorEnv, P_SetFloorLevel, EV_DoFloor, FloorType } from './p_floor.js';
-import { P_SetPlatLevel } from './p_plats.js';
-import { P_SetCeilingLevel } from './p_ceilng.js';
+import { P_SetFloorEnv, P_SetFloorLevel, P_SetFloorLevelTime, EV_DoFloor, FloorType } from './p_floor.js';
+import { P_SetPlatLevel, P_SetPlatLevelTime } from './p_plats.js';
+import { P_SetCeilingLevel, P_SetCeilingLevelTime } from './p_ceilng.js';
 import { P_SetLightLevel, P_SpawnLightSpecials } from './p_lights.js';
 import { P_SetDoorLevel, EV_DoDoor, DoorType } from './p_doors.js';
 import { P_SetSightLevel } from './p_sight.js';
@@ -271,8 +271,11 @@ export function G_SetupEmptyLevel(
     textureHeight: (name) => texHeights.get(name),
   });
   P_SetFloorLevel(sim);
+  P_SetFloorLevelTime(P_LevelTime);
   P_SetPlatLevel(sim);
+  P_SetPlatLevelTime(P_LevelTime);
   P_SetCeilingLevel(sim);
+  P_SetCeilingLevelTime(P_LevelTime);
   P_SetSightLevel(sim);
   P_SetDoorLevel(sim);
   P_SetTeleportEnv(sim, { teleportMove: P_TeleportMove, spawnMobj: P_SpawnMobj });
@@ -301,6 +304,7 @@ export function G_SetupEmptyLevel(
     unsetThingPosition: P_UnsetThingPosition,
     gameTic: P_LevelTime,
     lines: () => sim.lines,
+    commercial: () => wad.checkNumForName('MAP01') >= 0,
     skill: () => skill,
     fastMonsters: () => fastMonsters,
     floatOk: () => floatOk,

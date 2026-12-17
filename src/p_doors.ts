@@ -8,15 +8,15 @@
 import { FRACUNIT } from './m_fixed.js';
 import { P_AddThinker, P_RemoveThinker, type Thinker } from './p_tick.js';
 import { T_MovePlane, MoveResult, CEILING } from './p_floor.js';
-import { S_StartSound, S_StartSoundAt } from './s_sound.js';
+import { S_StartSound } from './s_sound.js';
 import type { PLine, PMobj, PSector } from './p_local.js';
 
-/** Play a door's open/close sound at its sector centre. */
+/** Play a door's open/close sound at its sector's stable soundOrg. */
 function doorSound(door: VLDoor, opening: boolean): void {
   const blaze = door.speed >= VDOORSPEED * 4;
   const sfx = opening ? (blaze ? 'sfx_bdopn' : 'sfx_doropn')
                       : (blaze ? 'sfx_bdcls' : 'sfx_dorcls');
-  S_StartSoundAt(door.sector.soundX, door.sector.soundY, sfx);
+  S_StartSound(door.sector.soundOrg, sfx);
 }
 import type { PlaysimMap } from './p_setup.js';
 
@@ -124,6 +124,7 @@ export function T_VerticalDoor(door: VLDoor): void {
             break;
           default:
             door.direction = 1;
+            S_StartSound(door.sector.soundOrg, 'sfx_doropn');
             break;
         }
       }

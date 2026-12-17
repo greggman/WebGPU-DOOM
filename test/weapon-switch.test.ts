@@ -139,10 +139,10 @@ describe('g_input: keyboard mapping & focus guards', () => {
       assert.equal(weaponSlotForGameplay(ev, { ...PLAY_STATE, mode }), null);
     }
 
-    // Menu stays open when Digit1 is pressed; gameplay guard blocks switching.
+    // Menu stays open when Digit1 is pressed; menu consumes the key and gameplay guard blocks switching.
     const menu = new Menu({ newGame: () => {} });
     menu.open();
-    assert.equal(menu.key('Digit1'), false);
+    assert.equal(menu.key('Digit1'), true);
     assert.equal(menu.active, true);
     assert.equal(weaponSlotForGameplay({ code: 'Digit1', key: '1' }, { ...PLAY_STATE, menuActive: menu.active }), null);
   });

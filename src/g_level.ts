@@ -26,7 +26,7 @@ import {
 import { P_SetTeleportEnv, EV_Teleport } from './p_telept.js';
 import {
   P_SetPsprEnv, P_SetPsprLevelTime, P_RegisterWeaponActions, P_SetupPsprites,
-  newPSprites, WP_NOCHANGE,
+  newPSprites, WP_NOCHANGE, isWeaponAvailableInWad,
 } from './p_pspr.js';
 import { P_LevelTime } from './p_ticker.js';
 import { P_SetFloorEnv, P_SetFloorLevel, EV_DoFloor, FloorType } from './p_floor.js';
@@ -414,6 +414,7 @@ export function G_SetupEmptyLevel(
     spawnMobj: P_SpawnMobj,
     damageMobj: P_DamageMobj,
     noiseAlert: P_NoiseAlert,
+    weaponAvailable: (wp) => isWeaponAvailableInWad(wad, wp),
   });
   P_SetPsprLevelTime(P_LevelTime);
 

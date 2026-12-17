@@ -405,7 +405,14 @@ test('P_TouchSpecialThing handles SPR_MEGA (200 health, blue armor 200, sfx_getp
 });
 
 test('P_CheckAmmo prioritizes Super Shotgun after Plasma when shells > 2', () => {
-  const level = G_LoadLevel(wad, 'E1M1', 2);
+  // Simulate a commercial DOOM II WAD so the shareware weapon guard permits SSG & Plasma.
+  const commercialWad = Object.assign(Object.create(Object.getPrototypeOf(wad)), wad, {
+    checkNumForName(name: string): number {
+      if (name === 'PLSGA0' || name === 'SHT2A0' || name === 'BFGGA0') return 0;
+      return wad.checkNumForName(name);
+    },
+  });
+  const level = G_LoadLevel(commercialWad, 'E1M1', 2);
   const { player } = level;
 
   // Out of rockets; own SSG, chaingun, shotgun; 3 shells (> 2) + clips -> picks SSG.

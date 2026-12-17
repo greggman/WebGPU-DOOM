@@ -38,18 +38,19 @@ const gbDecl = (gb: boolean): string =>
 const WORLD_VS = (gb: boolean): string => `#version 300 es
 layout(location=0) in vec3 a_pos; layout(location=1) in vec2 a_uv;
 layout(location=2) in float a_sector; layout(location=3) in float a_layer;
-${gb ? 'layout(location=4) in float a_surface;' : ''}   // packed surface kind|flags<<8 (surfaceid.ts)
+layout(location=4) in float a_lightMod;
+${gb ? 'layout(location=5) in float a_surface;' : ''}   // packed surface kind|flags<<8 (surfaceid.ts)
 uniform mat4 u_mvp;
-out vec2 v_uv; flat out int v_sector; out float v_depth; flat out int v_layer;
+out vec2 v_uv; flat out int v_sector; out float v_depth; flat out int v_layer; flat out int v_lightMod;
 ${gb ? 'out vec3 v_wpos; flat out int v_surface;' : ''}
-void main(){ vec4 c=u_mvp*vec4(a_pos,1.0); gl_Position=c; v_uv=a_uv; v_sector=int(a_sector); v_depth=c.w; v_layer=int(a_layer); ${gb ? 'v_wpos=a_pos; v_surface=int(a_surface);' : ''} }`;
+void main(){ vec4 c=u_mvp*vec4(a_pos,1.0); gl_Position=c; v_uv=a_uv; v_sector=int(a_sector); v_depth=c.w; v_layer=int(a_layer); v_lightMod=int(round(a_lightMod)); ${gb ? 'v_wpos=a_pos; v_surface=int(a_surface);' : ''} }`;
 
 const WORLD_FS = (gb: boolean): string => `#version 300 es
 precision highp float; precision highp int; precision highp usampler2DArray; precision highp usampler2D;
 uniform highp usampler2DArray u_atlas; uniform sampler2D u_texInfo; uniform highp usampler2D u_texTrans;
 uniform sampler2D u_sectorLight; uniform highp usampler2D u_colormap; uniform sampler2D u_palette;
 uniform int u_fixedMap; uniform int u_paletteRow; uniform float u_extralight;
-in vec2 v_uv; flat in int v_sector; in float v_depth; flat in int v_layer; ${gbDecl(gb)}
+in vec2 v_uv; flat in int v_sector; in float v_depth; flat in int v_layer; flat in int v_lightMod; ${gbDecl(gb)}
 ${gb ? 'in vec3 v_wpos; flat in int v_surface;' : ''}
 void main(){
   ${gb ? 'vec3 nrm = normalize(cross(dFdx(v_wpos), dFdy(v_wpos)));' : ''}
@@ -60,9 +61,22 @@ void main(){
   if(idx.g==0u) discard;
   int row;
   if(u_fixedMap>=0){ row=u_fixedMap; }
-  else { float light=texelFetch(u_sectorLight,ivec2(v_sector,0),0).r;
-    float li=clamp(floor(light/16.0),0.0,15.0);
-    row=int(clamp((15.0-li)*4.0 + clamp(v_depth*(12.0/1024.0),0.0,12.0) - 12.0 - u_extralight*8.0,0.0,31.0)); }
+  else {
+    float light=texelFetch(u_sectorLight,ivec2(v_sector,0),0).r;
+    bool isFlat=v_lightMod==2;
+    int contrast=isFlat?0:v_lightMod;
+    int lightnum=clamp(int(floor(light/16.0))+contrast+int(round(u_extralight)),0,15);
+    int startMap=(15-lightnum)*4;
+    int brighten;
+    if(isFlat){
+      int j=int(clamp(floor(v_depth/16.0),0.0,127.0));
+      brighten=80/(j+1);
+    } else {
+      int j=int(clamp(floor(2560.0/max(v_depth,1.0)),0.0,47.0));
+      brighten=j/2;
+    }
+    row=clamp(startMap-brighten,0,31);
+  }
   uint remap=texelFetch(u_colormap,ivec2(int(idx.r),row),0).r;
   fragColor=vec4(texelFetch(u_palette,ivec2(int(remap),u_paletteRow),0).rgb,1.0);
   ${gb ? 'o_nd = vec4(nrm, v_depth); o_meta = uvec4(uvec2(fract(v_uv) * 65535.0), uint(v_surface), 1u);' : ''}
@@ -126,7 +140,11 @@ void main(){
   int row;
   if(u_fixedMap>=0) row=u_fixedMap;
   else if(v_light<0.0) row=0;
-  else row=int(clamp((15.0-v_light)*4.0 + clamp(v_depth*(12.0/1024.0),0.0,12.0) - 12.0 - u_extralight*8.0,0.0,31.0));
+  else {
+    int lightnum=clamp(int(round(v_light))+int(round(u_extralight)),0,15);
+    int j=int(clamp(floor(2560.0/max(v_depth,1.0)),0.0,47.0));
+    row=clamp((15-lightnum)*4-(j/2),0,31);
+  }
   if(v_shadow!=0){
     int dark=min(row+12,31);
     uint remap=texelFetch(u_colormap,ivec2(int(idx.r),dark),0).r;
@@ -364,7 +382,8 @@ export function createWebGL2Backend(
       gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, stride, 12);
       gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 1, gl.FLOAT, false, stride, 20);
       gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 1, gl.FLOAT, false, stride, 24);
-      if (gb) { gl.enableVertexAttribArray(4); gl.vertexAttribPointer(4, 1, gl.FLOAT, false, stride, 28); }
+      gl.enableVertexAttribArray(4); gl.vertexAttribPointer(4, 1, gl.FLOAT, false, stride, 28);
+      if (gb) { gl.enableVertexAttribArray(5); gl.vertexAttribPointer(5, 1, gl.FLOAT, false, stride, 32); }
       gl.bindVertexArray(null);
       const trans = new Uint32Array(layerCount); for (let i = 0; i < layerCount; i++) trans[i] = i;
       if (texTransTex) gl.deleteTexture(texTransTex);

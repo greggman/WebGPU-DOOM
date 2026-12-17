@@ -38,17 +38,19 @@ struct VsIn {
   @location(1) uv       : vec2f,
   @location(2) sector   : f32,   // sector index — light is resolved in the FS
   @location(3) layer    : f32,   // texture array layer
-  ${gb ? '@location(4) surface : f32,  // packed surface kind|flags (surfaceid.ts)' : ''}
+  @location(4) lightMod : f32,   // -1 E/W wall, 0 diag wall, +1 N/S wall, 2 flat (zlight)
+  ${gb ? '@location(5) surface : f32,  // packed surface kind|flags (surfaceid.ts)' : ''}
 };
 
 struct VsOut {
   @builtin(position) clip : vec4f,
   @location(0) uv         : vec2f,
-  @location(1) @interpolate(flat) sector : u32,
+  @location(1) @interpolate(flat) sector   : u32,
   @location(2) viewDepth  : f32,
   @location(3) @interpolate(flat) layer    : u32,
-  ${gb ? '@location(4) worldPos : vec3f,' : ''}
-  ${gb ? '@location(5) @interpolate(flat) surface : u32,' : ''}
+  @location(4) @interpolate(flat) lightMod : i32,
+  ${gb ? '@location(5) worldPos : vec3f,' : ''}
+  ${gb ? '@location(6) @interpolate(flat) surface : u32,' : ''}
 };
 
 // meta target (rgba16uint): .rg = uv*65535, .b = surface kind|flags<<8
@@ -64,6 +66,7 @@ fn vs(in : VsIn) -> VsOut {
   out.sector = u32(in.sector);
   out.viewDepth = clip.w;   // perspective w == view-space depth
   out.layer = u32(in.layer);
+  out.lightMod = i32(round(in.lightMod));
   ${gb ? 'out.worldPos = in.pos;' : ''}
   ${gb ? 'out.surface = u32(in.surface);' : ''}
   return out;
@@ -92,14 +95,25 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
   if (g.fixedMap >= 0) {
     row = g.fixedMap;
   } else {
-    // Snap the sector's LIVE light to 16 buckets here (r_main.c: >>
-    // LIGHTSEGSHIFT), so flickering lights update without touching geometry.
-    let lightIdx = clamp(floor(sectorLight[in.sector] / 16.0), 0.0, 15.0);
-    // r_main.c R_InitLightTables: startMap is the sector's far-distance
-    // darkness; nearer geometry brightens by up to MAXLIGHTSCALE/4 rows.
-    let startMap = (15.0 - lightIdx) * 4.0;
-    let distMap  = clamp(in.viewDepth * (12.0 / 1024.0), 0.0, 12.0);
-    row = i32(clamp(startMap + distMap - 12.0 - g.extralight * 8.0, 0.0, 31.0));
+    // r_segs.c R_StoreWallRange / r_plane.c R_DrawPlanes: snap sector light to
+    // 16 buckets (>> LIGHTSEGSHIFT), add wall fake contrast (-1 E/W, +1 N/S,
+    // 0 diagonal/flat) and weapon extralight (0..2), then clamp to 0..15 before
+    // diminishing-light lookup.
+    let isFlat   = in.lightMod == 2;
+    let contrast = select(in.lightMod, 0, isFlat);
+    let lightnum = clamp(i32(floor(sectorLight[in.sector] / 16.0)) + contrast + i32(round(g.extralight)), 0, 15);
+    let startMap = (15 - lightnum) * 4;
+    var brighten : i32;
+    if (isFlat) {
+      // r_main.c R_InitLightTables (zlight): 128-entry floor/ceiling curve.
+      let j = i32(clamp(floor(in.viewDepth / 16.0), 0.0, 127.0));
+      brighten = 80 / (j + 1);
+    } else {
+      // r_main.c R_ExecuteSetViewSize (scalelight): 48-entry 1/z wall curve.
+      let j = i32(clamp(floor(2560.0 / max(in.viewDepth, 1.0)), 0.0, 47.0));
+      brighten = j / 2;
+    }
+    row = clamp(startMap - brighten, 0, 31);
   }
 
   let remap = textureLoad(colormap, vec2i(i32(idx.r), row), 0).r;
@@ -147,7 +161,8 @@ export function createPass(device: GPUDevice, format: GPUTextureFormat, gbufferF
           { shaderLocation: 1, offset: 12, format: 'float32x2' },
           { shaderLocation: 2, offset: 20, format: 'float32'   },
           { shaderLocation: 3, offset: 24, format: 'float32'   },
-          ...(gb ? [{ shaderLocation: 4, offset: 28, format: 'float32' } as const] : []),
+          { shaderLocation: 4, offset: 28, format: 'float32'   },
+          ...(gb ? [{ shaderLocation: 5, offset: 32, format: 'float32' } as const] : []),
         ],
       }],
     },

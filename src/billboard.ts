@@ -129,9 +129,11 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
   } else if (in.lightIdx < 0.0) {
     row = 0;                       // fullbright state (bit 15 of the frame field)
   } else {
-    let startMap = (15.0 - in.lightIdx) * 4.0;
-    let distMap  = clamp(in.viewDepth * (12.0 / 1024.0), 0.0, 12.0);
-    row = i32(clamp(startMap + distMap - 12.0 - g.extralight * 8.0, 0.0, 31.0));
+    // r_things.c R_AddSprites / R_ProjectSprite: scalelight[lightnum][j]
+    let lightnum = clamp(i32(round(in.lightIdx)) + i32(round(g.extralight)), 0, 15);
+    let startMap = (15 - lightnum) * 4;
+    let j = i32(clamp(floor(2560.0 / max(in.viewDepth, 1.0)), 0.0, 47.0));
+    row = clamp(startMap - (j / 2), 0, 31);
   }
 
   // Spectre fuzz (MF_SHADOW). Vanilla remaps the *background* through a dark

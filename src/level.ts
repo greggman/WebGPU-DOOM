@@ -10,6 +10,7 @@ import { loadTextures, type Texture } from './textures.js';
 import { ML_DONTPEGTOP, ML_DONTPEGBOTTOM } from './map.js';
 import { FRACUNIT } from './m_fixed.js';
 import { resolveAnims, type LayerAnim } from './p_anim.js';
+import { LIGHT_MOD_FLAT, wallFakeContrast } from './lighting.js';
 import {
   classifySurfaces, switchTextures, packSurface, SPC_MOVING, SPC_SWITCH, SPC_FLOOR_ONLY,
   SURF_FLOOR, SURF_CEILING, SURF_WALL_UPPER, SURF_WALL_MIDDLE, SURF_WALL_LOWER, SURF_WALL_SOLID,
@@ -29,15 +30,15 @@ import {
 export const mapYToWorldZ = (y: number): number => -y;
 
 /**
- * Bytes per world vertex: pos.xyz, uv.xy, sector, layer — plus the packed
- * surface meta (surfaceid.ts) in G-buffer builds, which is the only consumer.
- * Both backends build their vertex layout from this, so the layout is described
- * in exactly one place.
+ * Bytes per world vertex: pos.xyz, uv.xy, sector, layer, lightMod — plus the
+ * packed surface meta (surfaceid.ts) in G-buffer builds, which is the only
+ * consumer. Both backends build their vertex layout from this, so the layout
+ * is described in exactly one place.
  */
-export const vertexStride = (surfaceMeta: boolean): number => (surfaceMeta ? 32 : 28);
+export const vertexStride = (surfaceMeta: boolean): number => (surfaceMeta ? 36 : 32);
 
 export interface LevelGeometry {
-  /** pos.xyz, uv.xy, sector, layer [, surface meta] — vertexStride() bytes. */
+  /** pos.xyz, uv.xy, sector, layer, lightMod [, surface meta] — vertexStride() bytes. */
   vertices: Float32Array<ArrayBuffer>;
   count: number;
   /** Every texture referenced, in layer order. */
@@ -201,11 +202,15 @@ export function buildLevelGeometry(
   const cache = geoCache.get(map) ?? buildGeoCache(wad, map, wallTex, surfaceMeta);
   const { textures, flatLayerOf, wallLayerOf, cells, skyLayer, anims, surfaces, switches } = cache;
 
-  // 7 floats, or 8 with the packed surface meta the G-buffer builds consume.
+  // 8 floats, or 9 with the packed surface meta the G-buffer builds consume.
   const F = vertexStride(surfaceMeta) / 4;
   let scratch = cache.scratch;
   let n = 0;
-  const vert = (x: number, y: number, z: number, u: number, v: number, light: number, layer: number, meta: number): void => {
+  const vert = (
+    x: number, y: number, z: number,
+    u: number, v: number,
+    light: number, layer: number, lightMod: number, meta: number,
+  ): void => {
     if (n + F > scratch.length) {
       const grown = new Float32Array(scratch.length * 2);
       grown.set(scratch);
@@ -213,7 +218,8 @@ export function buildLevelGeometry(
     }
     scratch[n] = x; scratch[n + 1] = y; scratch[n + 2] = z;
     scratch[n + 3] = u; scratch[n + 4] = v; scratch[n + 5] = light; scratch[n + 6] = layer;
-    if (surfaceMeta) scratch[n + 7] = meta;
+    scratch[n + 7] = lightMod;
+    if (surfaceMeta) scratch[n + 8] = meta;
     n += F;
   };
 
@@ -247,7 +253,7 @@ export function buildLevelGeometry(
         // right-side up when viewed facing North.
         for (const p of tri) {
           const z = mapYToWorldZ(p.y);
-          vert(p.x, height, z, p.x / 64, z / 64, light, layer, meta);
+          vert(p.x, height, z, p.x / 64, z / 64, light, layer, LIGHT_MOD_FLAT, meta);
         }
       }
     }
@@ -272,6 +278,8 @@ export function buildLevelGeometry(
     if (segLen === 0) continue;
 
     const light = front.sector; // sector index; shader resolves live light
+    // r_segs.c R_StoreWallRange: orthogonal fake contrast (-1 E/W, +1 N/S, 0 diag).
+    const lightMod = wallFakeContrast(a.x, a.y, b.x, b.y);
     // r_segs.c: u starts at the sidedef offset plus the seg's distance along
     // its linedef, then advances by world distance across the seg.
     const u0 = front.textureOffset + seg.offset;
@@ -303,12 +311,12 @@ export function buildLevelGeometry(
 
       const az = mapYToWorldZ(a.y);
       const bz = mapYToWorldZ(b.y);
-      vert(a.x, topH, az, uL, vT, light, layer, meta);
-      vert(b.x, topH, bz, uR, vT, light, layer, meta);
-      vert(b.x, botH, bz, uR, vB, light, layer, meta);
-      vert(a.x, topH, az, uL, vT, light, layer, meta);
-      vert(b.x, botH, bz, uR, vB, light, layer, meta);
-      vert(a.x, botH, az, uL, vB, light, layer, meta);
+      vert(a.x, topH, az, uL, vT, light, layer, lightMod, meta);
+      vert(b.x, topH, bz, uR, vT, light, layer, lightMod, meta);
+      vert(b.x, botH, bz, uR, vB, light, layer, lightMod, meta);
+      vert(a.x, topH, az, uL, vT, light, layer, lightMod, meta);
+      vert(b.x, botH, bz, uR, vB, light, layer, lightMod, meta);
+      vert(a.x, botH, az, uL, vB, light, layer, lightMod, meta);
     };
 
     if (!backSec) {

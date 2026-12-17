@@ -65,6 +65,7 @@ import { updateAnimTranslation } from './p_anim.js';
 import { FRACUNIT } from './m_fixed.js';
 import { SPRITE_FLOATS, type Renderer } from './renderer.js';
 import { SID_WEAPON } from './spriteid.js';
+import { wireUpscaledToggle } from './upscaled-ui.js';
 
 declare let Stats: any;
 const stats = new Stats();
@@ -336,6 +337,17 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
         }
         consoleLog.push(`free camera ${freeCam.active ? 'ON — WASD move, mouse look, Q/E down/up, Shift fast' : 'off'}`);
         consoleOpen = false; // close the console so WASD reaches the camera immediately
+        break;
+      }
+      case 'hd':
+      case 'upscaled': {
+        if (!renderer.upscaled) { consoleLog.push('hd textures unavailable on this backend'); break; }
+        const target = arg === 'on' || arg === '1' ? true : arg === 'off' || arg === '0' ? false : !renderer.upscaled.enabled;
+        void renderer.upscaled.setEnabled(target).then((on) => {
+          consoleLog.push(`hd textures ${on ? 'ON' : 'off'}`);
+          while (consoleLog.length > 6) consoleLog.shift();
+        });
+        consoleLog.push(target ? 'loading hd textures...' : 'hd textures off');
         break;
       }
       default:
@@ -1253,12 +1265,22 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   advanceDemo(); // start on the title screen, then cycle demos (DOOM's attract loop)
   requestAnimationFrame(frame);
 
-  // Pause control for the post-process toolbar. Always exposed (not ?dev-gated),
-  // since pausing to inspect the render is a normal user action.
+  // Pause & texture toggle controls. Always exposed (not ?dev-gated),
+  // since pausing or toggling HD textures is a normal user action.
+  if (renderer.upscaled) {
+    wireUpscaledToggle(canvas, renderer.upscaled, (msg) => {
+      if (messagesEnabled && mode === 'play') { hudMsg = msg; hudMsgTimer = HUD_MSG_MS; }
+    });
+  }
+
   (globalThis as Record<string, unknown>).__game = {
     togglePause(): boolean { return pause.toggleToolbarPause(performance.now()); },
     setPaused(v: boolean): void { pause.setToolbarPause(v, performance.now()); },
     isPaused(): boolean { return pause.isPaused(mode, menu.active); },
+    setUpscaled(v: boolean): Promise<boolean> { return renderer.upscaled ? renderer.upscaled.setEnabled(v) : Promise.resolve(false); },
+    toggleUpscaled(): Promise<boolean> { return renderer.upscaled ? renderer.upscaled.toggle() : Promise.resolve(false); },
+    isUpscaled(): boolean { return renderer.upscaled ? renderer.upscaled.enabled : false; },
+    upscaledStatus(): string { return renderer.upscaled ? renderer.upscaled.status : 'off'; },
   };
 
   if (devParams.has('dev')) {

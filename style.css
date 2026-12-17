@@ -431,3 +431,8 @@ body.editing #editor { display: flex; flex: 1 1 0; }
   cursor: default;
   opacity: 0.6;
 }
+
+/* AI-upscaled HD texture toggle */
+#toolbar #hdbtn[data-state="on"] { background: #238636; }
+#toolbar #hdbtn[data-state="loading"] { background: #1f6feb; }
+#toolbar #hdbtn[data-state="error"] { background: #8b2635; }

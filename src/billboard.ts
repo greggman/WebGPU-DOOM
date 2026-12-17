@@ -17,14 +17,16 @@
 // table so they never clip/erase actors behind them.
 
 import { FUZZ_DY, FUZZ_DARKEN } from './sprites.js';
+import { WGSL_DOOM_SHADE_HELPERS } from './upscaled.js';
 
 const commonHeader = (gb: boolean): string => /* wgsl */ `
+${WGSL_DOOM_SHADE_HELPERS}
 struct Globals {
-  mvp        : mat4x4f,
-  paletteRow : u32,
-  fixedMap   : i32,
-  extralight : f32,
-  _pad       : f32,
+  mvp         : mat4x4f,
+  paletteRow  : u32,
+  fixedMap    : i32,
+  extralight  : f32,
+  useUpscaled : u32,
 };
 
 struct Camera {
@@ -38,6 +40,9 @@ struct Camera {
 @group(0) @binding(3) var atlas    : texture_2d_array<u32>;
 @group(0) @binding(4) var<storage, read> texInfo : array<vec4f>;  // xy = size, zw = anchor
 @group(0) @binding(5) var<uniform> cam : Camera;
+@group(0) @binding(6) var hdAtlas   : texture_2d_array<f32>;
+@group(0) @binding(7) var hdSampler : sampler;
+@group(0) @binding(8) var<storage, read> hdInfo : array<HdEntry>;
 
 struct VsIn {
   @builtin(vertex_index)   vi   : u32,
@@ -111,14 +116,8 @@ ${commonHeader(gb)}
 
 @fragment
 fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
-  let size = texInfo[in.layer].xy;
-  // Clamp rather than wrap: a sprite must not tile across its own quad.
-  let texel = vec2i(clamp(in.uv * size, vec2f(0.0), size - vec2f(1.0)));
-  let idx = textureLoad(atlas, texel, in.layer, 0);
-
-  if (idx.g == 0u) { discard; }   // sprite cut-out
-
-  ${gb ? 'let _meta = vec4u(u32(clamp(in.uv.x, 0.0, 1.0) * 65535.0), u32(clamp(in.uv.y, 0.0, 1.0) * 65535.0), (in.flags >> 8u) & 255u, ((in.flags >> 2u) & 7u) | ((in.flags & 1u) << 3u) | (((in.flags >> 5u) & 7u) << 4u));' : ''}
+  let duvdx = dpdx(in.uv);
+  let duvdy = dpdy(in.uv);
 
   var row : i32;
   if (g.fixedMap >= 0) {
@@ -133,8 +132,34 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
     row = clamp(startMap - (j / 2), 0, 31);
   }
 
-  let remap = textureLoad(colormap, vec2i(i32(idx.r), row), 0).r;
-  let rgb = textureLoad(palette, vec2i(i32(remap), i32(g.paletteRow)), 0).rgb;
+  let hd = hdInfo[in.layer];
+  let useHd = g.useUpscaled != 0u && hd.info.x >= 0.0;
+  var hdAlbedo = vec3f(0.0);
+  var idx = vec4u(0u);
+  if (useHd) {
+    let halfTexel = vec2f(0.5) / max(hd.info.zw, vec2f(1.0));
+    let clampedUV = clamp(in.uv, halfTexel, vec2f(1.0) - halfTexel);
+    let sampleUV = hd.rect.xy + clampedUV * hd.rect.zw;
+    let hdTex = textureSampleGrad(hdAtlas, hdSampler, sampleUV, i32(hd.info.x), duvdx * hd.rect.zw, duvdy * hd.rect.zw);
+    if (hdTex.a < 0.5) { discard; }
+    hdAlbedo = hdTex.rgb;
+  } else {
+    let size = texInfo[in.layer].xy;
+    // Clamp rather than wrap: a sprite must not tile across its own quad.
+    let texel = vec2i(clamp(in.uv * size, vec2f(0.0), size - vec2f(1.0)));
+    idx = textureLoad(atlas, texel, in.layer, 0);
+    if (idx.g == 0u) { discard; }   // sprite cut-out
+  }
+
+  ${gb ? 'let _meta = vec4u(u32(clamp(in.uv.x, 0.0, 1.0) * 65535.0), u32(clamp(in.uv.y, 0.0, 1.0) * 65535.0), (in.flags >> 8u) & 255u, ((in.flags >> 2u) & 7u) | ((in.flags & 1u) << 3u) | (((in.flags >> 5u) & 7u) << 4u));' : ''}
+
+  var rgb : vec3f;
+  if (useHd) {
+    rgb = applyDoomShade(hdAlbedo, row, g.paletteRow);
+  } else {
+    let remap = textureLoad(colormap, vec2i(i32(idx.r), row), 0).r;
+    rgb = textureLoad(palette, vec2i(i32(remap), i32(g.paletteRow)), 0).rgb;
+  }
   ${gb ? 'var o : FsOut; o.color = vec4f(rgb, 1.0); o.nd = vec4f(in.normal, in.viewDepth); o.mval = _meta; return o;' : 'return vec4f(rgb, 1.0);'}
 }
 `;
@@ -201,6 +226,9 @@ export function createBillboardPass(device: GPUDevice, format: GPUTextureFormat,
       { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'uint', viewDimension: '2d-array' } },
       { binding: 4, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
       { binding: 5, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+      { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+      { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 8, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
     ],
   });
 

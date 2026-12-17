@@ -1,7 +1,7 @@
 // Post-processing (index-postprocess.html). The scene renders into a small
-// G-buffer — colour + a second target holding the geometric wall/floor normal
-// and linear view depth — and this pass runs a Shadertoy-style filter over it
-// before the melt/present.
+// G-buffer — colour + world normal/depth + integer surface/sprite metadata —
+// and this pass composites any per-object/surface filters followed by an
+// optional whole-screen post-process filter before the melt/present.
 //
 // Effects are backend-agnostic modules (src/effects/); this consumes their WGSL.
 // The harness below provides the Shadertoy-named inputs so ports stay close to
@@ -14,6 +14,13 @@ import { EFFECTS } from '../effects/index.js';
 import { PP_TEX_SIZE, PP_TEX_COUNT, generatePPTextures, buildMipChain } from '../pptextures.js';
 import { parseChannels, loadChannel, mipChain, CHANNEL_TYPES, type ChannelKind, type ChannelSpec, type LoadedChannel } from '../ppchannels.js';
 import type { PostEffectInfo, PostProcessControl, ShaderError } from '../renderer.js';
+import {
+  NONE_EFFECT, CUSTOM_EFFECT,
+  createDefaultFilterConfig, cloneFilterConfig, sanitizeFilterConfig,
+  applySingleEffect, setScreenFilter, setObjectFilter, applyAllObjectsFilter,
+  primaryEffectName, planFilterPasses, isScreenEffect,
+  type FilterConfig, type ObjectCategoryId, type CustomShaderTarget,
+} from '../filter-config.js';
 
 const HEADER = /* wgsl */ `
 struct Uniforms {
@@ -21,8 +28,9 @@ struct Uniforms {
   iMouse: vec4f, iFrame: f32,
   iCamPos: vec3f, iTanHalfFovX: f32,
   iCamRight: vec3f, iTanHalfFovY: f32,
-  iCamUp: vec3f, iViewOffsetY: f32,
-  iCamFwd: vec3f, iViewScaleY: f32,
+  iCamUp: vec3f, iCategoryMask: u32,
+  iCamFwd: vec3f, iFilterFlags: u32,
+  iViewOffsetY: f32, iViewScaleY: f32, _padU0: f32, _padU1: f32,
 };
 @group(0) @binding(0) var iSampler : sampler;
 @group(0) @binding(1) var iChannel0 : texture_2d<f32>;
@@ -48,7 +56,10 @@ fn iDepth0(uv: vec2f) -> f32 { return textureSampleLevel(iChannelND, iSampler, u
 // panorama u/v. Handy for aligning effects to a surface instead of the screen.
 // The meta target is integer + point-sampled (textureLoad) — ids never blend at
 // silhouettes. iUV0 decodes uv; the rest expose the packed per-sprite fields.
-fn iMeta(uv: vec2f) -> vec4u { return textureLoad(iChannelMeta, vec2i(uv * U.iResolution.xy), 0); }
+fn iMeta(uv: vec2f) -> vec4u {
+  let maxPx = max(vec2i(U.iResolution.xy) - vec2i(1), vec2i(0));
+  return textureLoad(iChannelMeta, clamp(vec2i(uv * U.iResolution.xy), vec2i(0), maxPx), 0);
+}
 fn iUV0(uv: vec2f) -> vec2f { let m = iMeta(uv); return vec2f(f32(m.x), f32(m.y)) / 65535.0; }
 // category 1..7 (see src/spriteid.ts): 1 world, 2 enemy, 3 powerup, 4 effect,
 // 5 HUD, 6 HUD number, 7 weapon (0 = sky). Point-sampled, so crisp at edges.
@@ -72,14 +83,11 @@ const kSurfWallMiddle : f32 = 4.0;  // two-sided middle: grates, fences
 const kSurfWallLower  : f32 = 5.0;  // below a higher back floor — lift/step fronts
 const kSurfWallSolid  : f32 = 6.0;  // one-sided wall, floor to ceiling
 fn iSurfaceKind(uv: vec2f) -> f32 { let m = iMeta(uv); if ((m.w & 7u) != 1u) { return 0.0; } return f32(m.z & 7u); }
+// True on animated liquid flats (NUKAGE*, FWATER*, SWATER*, LAVA*, BLOOD*, SLIME*).
+fn iSurfaceIsLiquid(uv: vec2f) -> bool { let m = iMeta(uv); return (m.w & 7u) == 1u && (m.z & 8u) != 0u; }
 
 // What the surface DOES. A MASK, not an enum — the exit switch is both, and a
 // slime floor in a lift sector is both. Test with iSurfaceHas(uv, kSpcDoor).
-// kSpcDamage/kSpcSecret describe the plane you STAND ON, so only a floor ever
-// carries them — the wall retaining a nukage pit and the ceiling above it are
-// not slime. Walls carry the line's own special (door/teleport/exit/switch)
-// plus the moving flags of the sectors either side; a ceiling still moves with
-// its door or crusher, so it keeps those too.
 const kSpcDoor     : f32 = 1.0;
 const kSpcSwitch   : f32 = 2.0;    // wall wearing an SW1/SW2 switch graphic
 const kSpcLift     : f32 = 4.0;
@@ -113,13 +121,40 @@ struct VSOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 }
 `;
 
+// Per-object category classifier (bit indices 0..8 match OBJECT_CATEGORIES in
+// src/filter-config.ts). Placed in FOOTER so HEADER_LINES stays clean and the
+// discard runs AFTER mainImage(), keeping mainImage() in uniform control flow
+// (required by WGSL whenever an effect calls textureSample / fwidth).
 const FOOTER = /* wgsl */ `
+fn _pixelCategory(px: vec2i) -> u32 {
+  let maxPx = max(vec2i(U.iResolution.xy) - vec2i(1), vec2i(0));
+  let m = textureLoad(iChannelMeta, clamp(px, vec2i(0), maxPx), 0);
+  let cat = m.w & 7u;
+  if (cat == 0u) { return 3u; }
+  if (cat == 1u) {
+    let kind = m.z & 7u;
+    if (kind == 1u && (m.z & 8u) != 0u) { return 2u; }
+    if (kind <= 2u) { return 1u; }
+    return 0u;
+  }
+  if (cat == 2u) { return 4u; }
+  if (cat == 3u) { return 5u; }
+  if (cat == 4u) { return 6u; }
+  if (cat == 7u) { return 7u; }
+  return 8u;
+}
 @fragment fn fs(in: VSOut) -> @location(0) vec4f {
-  return mainImage(in.pos.xy);
+  let col = mainImage(in.pos.xy);
+  if (U.iCategoryMask != 0xffffffffu) {
+    let bit = 1u << _pixelCategory(vec2i(in.pos.xy));
+    if ((U.iCategoryMask & bit) == 0u) { discard; }
+  }
+  return col;
 }
 `;
 
-const U_SIZE = 112; // + camera: camPos+tanX (16) + right+tanY (16) + up+pad (16) + fwd+pad (16)
+const U_SIZE = 128; // 8 x 16-byte rows (including iCategoryMask, iFilterFlags, iViewOffsetY/ScaleY)
+const MAX_PASSES = 12; // 1 base blit + up to 9 surface categories + 1 screen pass + spare
 
 // Lines the harness prepends, to map WGSL error line numbers back to the editor.
 const HEADER_LINES = HEADER.split('\n').length - 1;
@@ -131,21 +166,28 @@ export interface PostProcess extends PostProcessControl {
 
 export function createPostProcess(device: GPUDevice, format: GPUTextureFormat): PostProcess {
   const FRAG = GPUShaderStage.FRAGMENT;
+  const slotStride = Math.max(256, device.limits.minUniformBufferOffsetAlignment);
   // Bindings 0-7 are the same for every effect; 8+ are per-effect user channels.
+  // Binding 3 uses dynamic offsets so every pass in one command encoder gets its
+  // own iCategoryMask / iFilterFlags without uniform write races.
   const baseEntries: GPUBindGroupLayoutEntry[] = [
     { binding: 0, visibility: FRAG, sampler: { type: 'filtering' } },
     { binding: 1, visibility: FRAG, texture: { sampleType: 'float' } },
     { binding: 2, visibility: FRAG, texture: { sampleType: 'float' } },
-    { binding: 3, visibility: FRAG, buffer: { type: 'uniform' } },
+    { binding: 3, visibility: FRAG, buffer: { type: 'uniform', hasDynamicOffset: true } },
     { binding: 4, visibility: FRAG, texture: { sampleType: 'float', viewDimension: '2d-array' } },
     { binding: 5, visibility: FRAG, sampler: { type: 'filtering' } },
     { binding: 6, visibility: FRAG, sampler: { type: 'filtering' } },
     { binding: 7, visibility: FRAG, texture: { sampleType: 'uint' } },
   ];
   const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
-  const uniforms = device.createBuffer({ size: U_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-  const uScratch = new ArrayBuffer(U_SIZE);
+  const uniforms = device.createBuffer({
+    size: MAX_PASSES * slotStride,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  const uScratch = new ArrayBuffer(MAX_PASSES * slotStride);
   const uF32 = new Float32Array(uScratch);
+  const uU32 = new Uint32Array(uScratch);
 
   // Built-in texture library: a mip-mapped, repeat-wrapped array of procedural
   // noise/pattern layers. Generated + uploaded once (mips built on the CPU since
@@ -212,18 +254,21 @@ export function createPostProcess(device: GPUDevice, format: GPUTextureFormat): 
   };
 
   interface ChannelGPU { spec: ChannelSpec; view: GPUTextureView | null; error?: string; load: Promise<void>; }
-  interface EffectGPU { pipeline: GPURenderPipeline; layout: GPUBindGroupLayout; channels: ChannelGPU[]; headerLines: number; parseErrs: { line: number; message: string }[]; }
+  interface EffectGPU {
+    pipeline: GPURenderPipeline;
+    layout: GPUBindGroupLayout;
+    channels: ChannelGPU[];
+    headerLines: number;
+    parseErrs: { line: number; message: string }[];
+    sceneBind: GPUBindGroup | null;
+    scratchBind: GPUBindGroup | null;
+  }
 
   const channelDecls = (specs: ChannelSpec[]): string =>
     specs.map((s, i) => `@group(0) @binding(${8 + i}) var iChannel${s.index}: ${CHANNEL_TYPES[s.kind].wgsl};`).join('\n');
   const makeLayout = (specs: ChannelSpec[]): GPUBindGroupLayout => device.createBindGroupLayout({
     entries: [...baseEntries, ...specs.map((s, i): GPUBindGroupLayoutEntry =>
       ({ binding: 8 + i, visibility: FRAG, texture: { sampleType: 'float', viewDimension: CHANNEL_TYPES[s.kind].view } }))],
-  });
-  const startLoads = (specs: ChannelSpec[]): ChannelGPU[] => specs.map((s) => {
-    const c: ChannelGPU = { spec: s, view: null, load: Promise.resolve() };
-    c.load = loadChannel(s).then((lo) => { c.view = uploadGPU(lo); rebuildBind(); }).catch((e: Error) => { c.error = e.message; console.warn(e.message); });
-    return c;
   });
   const makePipeline = (wgsl: string, specs: ChannelSpec[], layout: GPUBindGroupLayout, label?: string): GPURenderPipeline => {
     const module = device.createShaderModule({ label, code: HEADER + (specs.length ? channelDecls(specs) + '\n' : '') + wgsl + FOOTER });
@@ -237,54 +282,167 @@ export function createPostProcess(device: GPUDevice, format: GPUTextureFormat): 
     const eff = EFFECTS.find((e) => e.name === name) ?? EFFECTS[0];
     const { specs, errors: parseErrs } = parseChannels(eff.wgsl);
     const layout = makeLayout(specs);
-    return { pipeline: makePipeline(eff.wgsl, specs, layout, `pp-${eff.name}`), layout, channels: startLoads(specs), headerLines: HEADER_LINES, parseErrs };
+    const gpu: EffectGPU = {
+      pipeline: makePipeline(eff.wgsl, specs, layout, `pp-${eff.name}`),
+      layout,
+      channels: [],
+      headerLines: HEADER_LINES,
+      parseErrs,
+      sceneBind: null,
+      scratchBind: null,
+    };
+    gpu.channels = specs.map((s) => {
+      const c: ChannelGPU = { spec: s, view: null, load: Promise.resolve() };
+      c.load = loadChannel(s)
+        .then((lo) => { c.view = uploadGPU(lo); gpu.sceneBind = null; gpu.scratchBind = null; })
+        .catch((e: Error) => { c.error = e.message; console.warn(e.message); });
+      return c;
+    });
+    return gpu;
   };
+
+  const effectInfo: PostEffectInfo[] = EFFECTS.map((e) => ({
+    name: e.name,
+    scope: e.scope,
+    defaultOnOverlay: e.defaultOnOverlay,
+    author: e.author,
+    authorUrl: e.authorUrl,
+    src: e.src,
+    license: e.license,
+    licenseUrl: e.licenseUrl,
+    hidden: e.hidden,
+  }));
 
   let colorView: GPUTextureView | null = null;
   let ndView: GPUTextureView | null = null;
   let uvView: GPUTextureView | null = null;
-  let bind: GPUBindGroup | null = null;
+  let scratchTex: GPUTexture | null = null;
+  let scratchView: GPUTextureView | null = null;
+  let scratchW = 0, scratchH = 0;
+
   const effects = new Map<string, EffectGPU>();
-  let curName = EFFECTS[0].name;
-  let curEffect = assemble(curName);
-  effects.set(curName, curEffect);
+  const getEffect = (name: string): EffectGPU => {
+    if (name === CUSTOM_EFFECT && customGpu) return customGpu;
+    let e = effects.get(name);
+    if (!e) { e = assemble(name); effects.set(name, e); }
+    return e;
+  };
+  // Always keep passthrough compiled for base initialization / default mode.
+  getEffect(NONE_EFFECT);
+
+  let filterConfig: FilterConfig = createDefaultFilterConfig();
+  let focusedEffect = NONE_EFFECT;
+  let focusedTarget: 'screen' | 'surface' = 'surface';
+  let customGpu: EffectGPU | null = null;
+  let customTarget: CustomShaderTarget | null = null;
+
   let time = 0, frame = 0;
   const mouse = new Float32Array([0, 0, 0, 0]);
   // camPos(3), right(3), up(3), fwd(3), tanX, tanY, viewOffsetY, viewScaleY
   const cam = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, -1, 1, 1, 0, 1]);
 
-  function rebuildBind(): void {
-    if (!colorView || !ndView || !uvView) return;
-    bind = device.createBindGroup({
-      layout: curEffect.layout,
-      entries: [
-        { binding: 0, resource: sampler },
-        { binding: 1, resource: colorView },
-        { binding: 2, resource: ndView },
-        { binding: 3, resource: { buffer: uniforms } },
-        { binding: 4, resource: libView },
-        { binding: 5, resource: libSampler },
-        { binding: 6, resource: libSampler },
-        { binding: 7, resource: uvView },
-        ...curEffect.channels.map((c, i): GPUBindGroupEntry => ({ binding: 8 + i, resource: c.view ?? placeholder[c.spec.kind] })),
-      ],
+  const invalidateBinds = (kind: 'all' | 'scratch'): void => {
+    const clear = (e: EffectGPU): void => {
+      if (kind === 'all') e.sceneBind = null;
+      e.scratchBind = null;
+    };
+    for (const e of effects.values()) clear(e);
+    if (customGpu) clear(customGpu);
+  };
+
+  const buildBind = (e: EffectGPU, srcView: GPUTextureView): GPUBindGroup => device.createBindGroup({
+    layout: e.layout,
+    entries: [
+      { binding: 0, resource: sampler },
+      { binding: 1, resource: srcView },
+      { binding: 2, resource: ndView! },
+      { binding: 3, resource: { buffer: uniforms, offset: 0, size: U_SIZE } },
+      { binding: 4, resource: libView },
+      { binding: 5, resource: libSampler },
+      { binding: 6, resource: libSampler },
+      { binding: 7, resource: uvView! },
+      ...e.channels.map((c, i): GPUBindGroupEntry => ({ binding: 8 + i, resource: c.view ?? placeholder[c.spec.kind] })),
+    ],
+  });
+
+  const bindFor = (e: EffectGPU, source: 'scene' | 'scratch'): GPUBindGroup | null => {
+    if (!colorView || !ndView || !uvView) return null;
+    if (source === 'scratch') {
+      if (!scratchView) return null;
+      if (!e.scratchBind) e.scratchBind = buildBind(e, scratchView);
+      return e.scratchBind;
+    }
+    if (!e.sceneBind) e.sceneBind = buildBind(e, colorView);
+    return e.sceneBind;
+  };
+
+  const ensureScratch = (width: number, height: number): void => {
+    if (scratchTex && scratchW === width && scratchH === height) return;
+    scratchTex?.destroy();
+    scratchTex = device.createTexture({
+      size: [width, height],
+      format,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
-  }
+    scratchView = scratchTex.createView();
+    scratchW = width;
+    scratchH = height;
+    invalidateBinds('scratch');
+  };
+
+  const warmPasses = (): void => {
+    for (const pass of planFilterPasses(filterConfig, customTarget)) {
+      getEffect(pass.effect);
+    }
+  };
 
   return {
-    effects: EFFECTS.map((e) => ({
-      name: e.name, author: e.author, authorUrl: e.authorUrl,
-      src: e.src, license: e.license, licenseUrl: e.licenseUrl, hidden: e.hidden,
-    })),
+    effects: effectInfo,
     language: 'wgsl',
-    current: () => curName,
+    current: () => (customTarget ? CUSTOM_EFFECT : primaryEffectName(filterConfig, focusedEffect)),
     setEffect(name: string): void {
-      if (!EFFECTS.some((e) => e.name === name)) return;
-      curName = name;
-      let e = effects.get(name);
-      if (!e) { e = assemble(name); effects.set(name, e); }
-      curEffect = e;
-      rebuildBind();
+      const info = effectInfo.find((e) => e.name === name);
+      if (!info) return;
+      customTarget = null;
+      filterConfig = applySingleEffect(name, effectInfo);
+      focusedEffect = name;
+      focusedTarget = isScreenEffect(info) ? 'screen' : 'surface';
+      warmPasses();
+    },
+    getFilterConfig: () => cloneFilterConfig(filterConfig),
+    setFilterConfig(cfg: FilterConfig): void {
+      customTarget = null;
+      filterConfig = sanitizeFilterConfig(cfg, effectInfo);
+      focusedEffect = primaryEffectName(filterConfig, focusedEffect);
+      focusedTarget = filterConfig.screen === focusedEffect && focusedEffect !== NONE_EFFECT ? 'screen' : 'surface';
+      warmPasses();
+    },
+    setScreenEffect(name: string): void {
+      customTarget = null;
+      filterConfig = setScreenFilter(filterConfig, name, effectInfo);
+      focusedTarget = 'screen';
+      focusedEffect = name === NONE_EFFECT ? primaryEffectName(filterConfig) : filterConfig.screen;
+      warmPasses();
+    },
+    setObjectEffect(category: ObjectCategoryId, name: string): void {
+      customTarget = null;
+      filterConfig = setObjectFilter(filterConfig, category, name, effectInfo);
+      focusedTarget = 'surface';
+      focusedEffect = name === NONE_EFFECT ? primaryEffectName(filterConfig) : filterConfig.objects[category];
+      warmPasses();
+    },
+    setAllObjectEffects(name: string): void {
+      customTarget = null;
+      filterConfig = applyAllObjectsFilter(filterConfig, name, effectInfo);
+      focusedTarget = 'surface';
+      focusedEffect = name === NONE_EFFECT ? primaryEffectName(filterConfig) : name;
+      warmPasses();
+    },
+    resetFilters(): void {
+      customTarget = null;
+      filterConfig = createDefaultFilterConfig();
+      focusedEffect = NONE_EFFECT;
+      focusedTarget = 'surface';
     },
     setMouse(x, y, down): void { mouse[0] = x; mouse[1] = y; mouse[2] = down ? 1 : 0; },
     setCamera(pos, right, up, fwd, tanX, tanY, viewOffsetY = 0, viewScaleY = 1): void {
@@ -313,35 +471,96 @@ export function createPostProcess(device: GPUDevice, format: GPUTextureFormat): 
         .map((m) => ({ line: Math.max(1, m.lineNum - headerLines), col: Math.max(1, m.linePos), message: m.message }));
       if (errs.length) return errs;
       if (scopeErr) return [{ line: 1, col: 1, message: scopeErr.message }];
-      const channels = startLoads(specs);
-      curName = 'custom';
-      curEffect = { pipeline, layout, channels, headerLines, parseErrs };
-      rebuildBind();
-      await Promise.all(channels.map((c) => c.load));
+
+      const nextCustom: EffectGPU = {
+        pipeline, layout, channels: [], headerLines, parseErrs, sceneBind: null, scratchBind: null,
+      };
+      nextCustom.channels = specs.map((s) => {
+        const c: ChannelGPU = { spec: s, view: null, load: Promise.resolve() };
+        c.load = loadChannel(s)
+          .then((lo) => { c.view = uploadGPU(lo); nextCustom.sceneBind = null; nextCustom.scratchBind = null; })
+          .catch((e: Error) => { c.error = e.message; console.warn(e.message); });
+        return c;
+      });
+      customGpu = nextCustom;
+
+      if (!customTarget) {
+        if (focusedTarget === 'screen' && filterConfig.screen !== NONE_EFFECT) {
+          customTarget = { kind: 'screen' };
+        } else if (
+          focusedTarget === 'surface' &&
+          focusedEffect !== NONE_EFFECT &&
+          focusedEffect !== CUSTOM_EFFECT &&
+          Object.values(filterConfig.objects).includes(focusedEffect)
+        ) {
+          customTarget = { kind: 'surface', replaceEffect: focusedEffect };
+        } else {
+          customTarget = { kind: 'all' };
+        }
+      }
+
+      await Promise.all(nextCustom.channels.map((c) => c.load));
       return [
         ...parseErrs.map((e) => ({ line: e.line, col: 1, message: e.message, kind: 'resource' as const })),
-        ...channels.filter((c) => c.error).map((c) => ({ line: c.spec.line, col: 1, message: c.error!, kind: 'resource' as const })),
+        ...nextCustom.channels.filter((c) => c.error).map((c) => ({ line: c.spec.line, col: 1, message: c.error!, kind: 'resource' as const })),
       ];
     },
-    setInputs(cv, nv, uvv): void { colorView = cv; ndView = nv; uvView = uvv; rebuildBind(); },
+    setInputs(cv, nv, uvv): void {
+      colorView = cv; ndView = nv; uvView = uvv;
+      invalidateBinds('all');
+    },
     render(enc, outView, width, height, dtMs): void {
       time += dtMs / 1000;
       frame += 1;
-      uF32[0] = width; uF32[1] = height; uF32[2] = 1;   // iResolution
-      uF32[3] = time;                                    // iTime
-      uF32[4] = mouse[0]; uF32[5] = mouse[1]; uF32[6] = mouse[2]; uF32[7] = 0; // iMouse
-      uF32[8] = frame;                                   // iFrame
-      uF32[12] = cam[0]; uF32[13] = cam[1]; uF32[14] = cam[2]; uF32[15] = cam[12]; // iCamPos, iTanHalfFovX
-      uF32[16] = cam[3]; uF32[17] = cam[4]; uF32[18] = cam[5]; uF32[19] = cam[13]; // iCamRight, iTanHalfFovY
-      uF32[20] = cam[6]; uF32[21] = cam[7]; uF32[22] = cam[8]; uF32[23] = cam[14];  // iCamUp, iViewOffsetY
-      uF32[24] = cam[9]; uF32[25] = cam[10]; uF32[26] = cam[11]; uF32[27] = cam[15]; // iCamFwd, iViewScaleY
-      device.queue.writeBuffer(uniforms, 0, uScratch);
 
-      const rp = enc.beginRenderPass({
-        colorAttachments: [{ view: outView, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
-      });
-      if (bind) { rp.setPipeline(curEffect.pipeline); rp.setBindGroup(0, bind); rp.draw(3); }
-      rp.end();
+      const passes = planFilterPasses(filterConfig, customTarget);
+      if (passes.some((p) => p.target === 'scratch' || p.source === 'scratch')) {
+        ensureScratch(width, height);
+      }
+
+      const stride32 = slotStride >> 2;
+      for (let i = 0; i < passes.length; i++) {
+        const b = i * stride32;
+        uF32[b + 0] = width; uF32[b + 1] = height; uF32[b + 2] = 1;       // iResolution
+        uF32[b + 3] = time;                                                // iTime
+        uF32[b + 4] = mouse[0]; uF32[b + 5] = mouse[1]; uF32[b + 6] = mouse[2]; uF32[b + 7] = 0; // iMouse
+        uF32[b + 8] = frame;                                               // iFrame
+        uF32[b + 12] = cam[0]; uF32[b + 13] = cam[1]; uF32[b + 14] = cam[2]; uF32[b + 15] = cam[12]; // iCamPos, iTanHalfFovX
+        uF32[b + 16] = cam[3]; uF32[b + 17] = cam[4]; uF32[b + 18] = cam[5]; uF32[b + 19] = cam[13]; // iCamRight, iTanHalfFovY
+        uF32[b + 20] = cam[6]; uF32[b + 21] = cam[7]; uF32[b + 22] = cam[8];                         // iCamUp
+        uU32[b + 23] = passes[i].categoryMask >>> 0;                                                  // iCategoryMask
+        uF32[b + 24] = cam[9]; uF32[b + 25] = cam[10]; uF32[b + 26] = cam[11];                        // iCamFwd
+        uU32[b + 27] = passes[i].flags >>> 0;                                                         // iFilterFlags
+        uF32[b + 28] = cam[14]; uF32[b + 29] = cam[15]; uF32[b + 30] = 0; uF32[b + 31] = 0;          // iViewOffsetY, iViewScaleY
+      }
+      device.queue.writeBuffer(uniforms, 0, uScratch, 0, passes.length * slotStride);
+
+      // Batch consecutive passes writing to the same render target into one
+      // GPURenderPassEncoder so TBDR GPUs composite entirely in tile memory.
+      let i = 0;
+      while (i < passes.length) {
+        const target = passes[i].target;
+        const targetView = target === 'scratch' ? scratchView! : outView;
+        const rp = enc.beginRenderPass({
+          colorAttachments: [{
+            view: targetView,
+            clearValue: { r: 0, g: 0, b: 0, a: 1 },
+            loadOp: passes[i].loadOp,
+            storeOp: 'store',
+          }],
+        });
+        while (i < passes.length && passes[i].target === target) {
+          const eff = getEffect(passes[i].effect);
+          const bg = bindFor(eff, passes[i].source);
+          if (bg) {
+            rp.setPipeline(eff.pipeline);
+            rp.setBindGroup(0, bg, [i * slotStride]);
+            rp.draw(3);
+          }
+          i++;
+        }
+        rp.end();
+      }
     },
   };
 }

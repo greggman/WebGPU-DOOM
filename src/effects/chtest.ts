@@ -4,6 +4,7 @@ import type { PostEffect } from './effect.js';
 // bottom half = 3-layer array (iChannel2) shown as three vertical bands.
 export const chtest: PostEffect = {
   name: 'chtest',
+  scope: 'surface',
   author: 'Claude',
   hidden: true, // iChannel-loader test; reachable via ?pp=chtest, not in the dropdown
   wgsl: `

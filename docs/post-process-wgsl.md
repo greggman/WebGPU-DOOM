@@ -57,6 +57,7 @@ Sample these with a 0..1 UV:
 | `iSpriteFlip(uv)`     | `f32` | `1` if the sprite graphic is mirrored for this facing, else `0` |
 | `iSpriteRotation(uv)` | `f32` | which of the 8 view rotations (0..7) the sprite shows |
 | `iSurfaceKind(uv)`    | `f32` | what a world surface **is** — see the table below (`0` off world geometry) |
+| `iSurfaceIsLiquid(uv)`| `bool`| `true` on animated liquid floor flats (`NUKAGE*`, `FWATER*`, `SWATER*`, `LAVA*`, `BLOOD*`, `SLIME*`) |
 | `iSurfaceFlags(uv)`   | `f32` | bit mask of what it **does** (`0` off world geometry) |
 | `iSurfaceHas(uv, k)`  | `bool`| whether that mask contains flag `k` |
 

@@ -27,6 +27,8 @@ import type { PostEffect } from './effect.js';
 
 export const materials: PostEffect = {
   name: 'materials',
+  scope: 'surface',
+  defaultOnOverlay: false,
   author: 'Claude',
   src: 'https://github.com/spite/sketch',
   license: 'MIT',
@@ -153,9 +155,9 @@ fn mainImage(fragCoord: vec2f) -> vec4f {
   // so the horizon stays crisp against the geometry in front of it.
   if (iSpriteCategory(uv) < 0.5) { return vec4f(env(viewDir), 1.0); }
 
-  // kSpcDamage lands on floors only (see src/surfaceid.ts), so this alone is the
-  // nukage surface — no kind test needed. src is discarded: generated, not tinted.
-  if (iSurfaceHas(uv, kSpcDamage)) {
+  // kSpcDamage / liquid flats mark nukage/water/slime/lava/blood floors.
+  // src is discarded: generated procedurally, not tinted.
+  if (iSurfaceHas(uv, kSpcDamage) || iSurfaceIsLiquid(uv)) {
     let fp = d * (2.0 * U.iTanHalfFovY / U.iResolution.y);   // world size of one pixel
     return vec4f(slime(P, viewDir, fp), 1.0);
   }
@@ -246,7 +248,7 @@ void mainImage(out vec4 fragColor, in vec2 fc) {
 
   if (iSpriteCategory(uv) < 0.5) { fragColor = vec4(env(viewDir), 1.0); return; }
 
-  if (iSurfaceHas(uv, kSpcDamage)) {
+  if (iSurfaceHas(uv, kSpcDamage) || iSurfaceIsLiquid(uv)) {
     float fp = d * (2.0 * iTanHalfFovY / iResolution.y);
     fragColor = vec4(slime(P, viewDir, fp), 1.0);
     return;

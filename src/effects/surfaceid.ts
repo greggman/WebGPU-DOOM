@@ -13,6 +13,7 @@ import type { PostEffect } from './effect.js';
 
 export const surfaceId: PostEffect = {
   name: 'Surface ID',
+  scope: 'surface',
   author: 'Claude',
   wgsl: `fn surfTint(kind: f32) -> vec3f {
     if (kind < 1.5) { return vec3f(0.15, 0.35, 1.0); }   // 1 floor       -> blue

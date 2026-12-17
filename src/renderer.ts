@@ -11,6 +11,8 @@ import type { IndexedImage } from './patch.js';
 import type { Quad } from './hud2d.js';
 import type { LevelGeometry } from './level.js';
 import type { PLine, PMobj } from './p_local.js';
+import type { EffectScope } from './effects/effect.js';
+import type { FilterConfig, ObjectCategoryId } from './filter-config.js';
 
 /** Sprite instance = 6 floats: worldX, worldY(up), worldZ, atlasLayer, flip bits
  *  (bit0 mirror, bit1 MF_SHADOW), light row (-1 = fullbright). Shared by both
@@ -27,9 +29,13 @@ export interface ShaderError {
   kind?: 'compile' | 'resource';
 }
 
-/** Attribution shown in the post-process toolbar. */
+/** Attribution and classification shown in the post-process toolbar/panel. */
 export interface PostEffectInfo {
   name: string;
+  /** Whole-screen post-process ('screen') vs per-object/surface shader ('surface'). */
+  scope?: EffectScope;
+  /** Whether "All Surfaces" / legacy ?pp=<name> includes 2D overlay categories (weapons/HUD). */
+  defaultOnOverlay?: boolean;
   author?: string;
   authorUrl?: string;
   src?: string;
@@ -45,8 +51,22 @@ export interface PostProcessControl {
   readonly effects: PostEffectInfo[];
   /** Shader language the editor edits: WGSL (WebGPU) or GLSL (WebGL2). */
   readonly language: 'wgsl' | 'glsl';
+  /** Representative active/focused effect name (for editor seeding & attribution). */
   current(): string;
+  /** Single-effect setter (screen effect -> screen slot; surface effect -> all applicable surfaces). */
   setEffect(name: string): void;
+  /** Snapshot of the full whole-screen + per-object filter configuration. */
+  getFilterConfig(): FilterConfig;
+  /** Replace the full whole-screen + per-object filter configuration. */
+  setFilterConfig(config: FilterConfig): void;
+  /** Set the global whole-screen post-process filter ('none' or a screen-scoped effect). */
+  setScreenEffect(name: string): void;
+  /** Set the filter for a single object/surface category ('none' or a surface-scoped effect). */
+  setObjectEffect(category: ObjectCategoryId, name: string): void;
+  /** Apply one surface filter to all applicable categories (or 'none' to clear surfaces). */
+  setAllObjectEffects(name: string): void;
+  /** Reset both whole-screen and all per-object filters back to 'none'. */
+  resetFilters(): void;
   /** Cursor for iMouse (device px, button state). */
   setMouse(x: number, y: number, down: boolean): void;
   /** Per-frame camera, for world-position reconstruction (iWorldPos). Basis

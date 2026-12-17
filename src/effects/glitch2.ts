@@ -3,6 +3,7 @@ import type { PostEffect } from './effect.js';
 // Chromatic glitch. Uses iMouse.x to scale the glitch amount (drag horizontally).
 export const glitch2: PostEffect = {
   name: 'glitch2',
+  scope: 'screen',
   author: 'Coolok',
   authorUrl: 'https://www.shadertoy.com/user/Coolok',
   src: 'https://www.shadertoy.com/view/4dXBW2',

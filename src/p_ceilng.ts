@@ -6,6 +6,7 @@
 
 import { FRACUNIT } from './m_fixed.js';
 import { P_AddThinker, P_RemoveThinker, type Thinker } from './p_tick.js';
+import { S_StartSound } from './s_sound.js';
 import { T_MovePlane, MoveResult, CEILING } from './p_floor.js';
 import { P_FindHighestCeilingSurrounding } from './p_sectors.js';
 import type { PLine, PSector } from './p_local.js';
@@ -47,6 +48,11 @@ export function P_SetCeilingLevel(l: PlaysimMap): void {
   activeCeilings.length = 0;
 }
 
+let ceilingLevelTimeFn: () => number = () => 0;
+export function P_SetCeilingLevelTime(fn: () => number): void {
+  ceilingLevelTimeFn = fn;
+}
+
 /** T_MoveCeiling. */
 export function T_MoveCeiling(ceiling: Ceiling): void {
   switch (ceiling.direction) {
@@ -56,12 +62,17 @@ export function T_MoveCeiling(ceiling: Ceiling): void {
     case 1: { // up
       const res = T_MovePlane(ceiling.sector, ceiling.speed, ceiling.topHeight,
                               false, CEILING, ceiling.direction);
+      if (!(ceilingLevelTimeFn() & 7) && ceiling.type !== CeilingType.SilentCrushAndRaise) {
+        S_StartSound(ceiling.sector.soundOrg, 'sfx_stnmov');
+      }
       if (res === MoveResult.PastDest) {
         switch (ceiling.type) {
           case CeilingType.RaiseToHighest:
             P_RemoveActiveCeiling(ceiling);
             break;
           case CeilingType.SilentCrushAndRaise:
+            S_StartSound(ceiling.sector.soundOrg, 'sfx_pstop');
+            // fall through
           case CeilingType.FastCrushAndRaise:
           case CeilingType.CrushAndRaise:
             ceiling.direction = -1; // reverse into the next crush
@@ -76,9 +87,14 @@ export function T_MoveCeiling(ceiling: Ceiling): void {
     case -1: { // down
       const res = T_MovePlane(ceiling.sector, ceiling.speed, ceiling.bottomHeight,
                               ceiling.crush, CEILING, ceiling.direction);
+      if (!(ceilingLevelTimeFn() & 7) && ceiling.type !== CeilingType.SilentCrushAndRaise) {
+        S_StartSound(ceiling.sector.soundOrg, 'sfx_stnmov');
+      }
       if (res === MoveResult.PastDest) {
         switch (ceiling.type) {
           case CeilingType.SilentCrushAndRaise:
+            S_StartSound(ceiling.sector.soundOrg, 'sfx_pstop');
+            // fall through
           case CeilingType.CrushAndRaise:
             ceiling.speed = CEILSPEED; // back to full after a grind
             ceiling.direction = 1;
@@ -172,6 +188,7 @@ export function EV_DoCeiling(line: PLine, type: CeilingType): boolean {
       oldDirection: -1,
     };
     ceiling.thinker.tick = () => T_MoveCeiling(ceiling);
+    ceiling.thinker.save = { kind: 'ceiling', data: ceiling };
     sec.specialData = ceiling;
     P_AddThinker(ceiling.thinker);
 
@@ -213,4 +230,22 @@ export function EV_DoCeiling(line: PLine, type: CeilingType): boolean {
     P_AddActiveCeiling(ceiling);
   }
   return rtn;
+}
+
+/** Restore a saved moving-ceiling/crusher thinker (including in-stasis crushers). */
+export function P_RestoreCeiling(
+  sector: PSector,
+  fields: Omit<Ceiling, 'thinker' | 'sector'>,
+): Ceiling {
+  const ceiling: Ceiling = {
+    thinker: { removed: false, tick: null },
+    sector,
+    ...fields,
+  };
+  ceiling.thinker.tick = ceiling.direction === 0 ? null : () => T_MoveCeiling(ceiling);
+  ceiling.thinker.save = { kind: 'ceiling', data: ceiling };
+  sector.specialData = ceiling;
+  P_AddThinker(ceiling.thinker);
+  P_AddActiveCeiling(ceiling);
+  return ceiling;
 }

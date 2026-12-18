@@ -65,6 +65,12 @@ export function M_ClearRandom(): void {
   prndIndex = 0;
 }
 
+/** Restore both RNG table indices (used when loading a saved game). */
+export function M_SetRandom(rnd: number, prnd: number): void {
+  rndIndex = rnd & 0xff;
+  prndIndex = prnd & 0xff;
+}
+
 /** Test/debug only: inspect the sequence position without disturbing it. */
 export function randomIndices(): { rndIndex: number; prndIndex: number } {
   return { rndIndex, prndIndex };

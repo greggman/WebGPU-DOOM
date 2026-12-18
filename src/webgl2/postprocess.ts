@@ -36,6 +36,8 @@ uniform vec3 iCamUp;
 uniform vec3 iCamFwd;
 uniform float iTanHalfFovX;
 uniform float iTanHalfFovY;
+uniform float iViewOffsetY;
+uniform float iViewScaleY;
 uniform highp sampler2DArray iChannels;   // built-in noise/pattern library (repeat + mipmap)
 out vec4 _outColor;
 const int iNoiseRGBA = 0;   // uncorrelated per-texel rgba white noise
@@ -91,7 +93,8 @@ float iDepth01(vec2 uv){ return clamp(iDepth0(uv) / 20000.0, 0.0, 1.0); }   // 0
 // the camera basis (Y up). Meaningless on sky (no geometry) or UI (depth ~0).
 vec3 iWorldPos(vec2 uv){
   float d = iDepth0(uv);
-  vec2 ndc = vec2(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0);
+  float vpY = ((1.0 - uv.y) - iViewOffsetY) / max(iViewScaleY, 1e-5);
+  vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - vpY * 2.0);
   return iCamPos + d * (iCamFwd + iCamRight * (ndc.x * iTanHalfFovX) + iCamUp * (ndc.y * iTanHalfFovY));
 }
 `;
@@ -118,6 +121,8 @@ interface Locs {
   iCamFwd: WebGLUniformLocation | null;
   iTanHalfFovX: WebGLUniformLocation | null;
   iTanHalfFovY: WebGLUniformLocation | null;
+  iViewOffsetY: WebGLUniformLocation | null;
+  iViewScaleY: WebGLUniformLocation | null;
 }
 
 export interface WebGL2PostProcess extends PostProcessControl {
@@ -222,6 +227,8 @@ export function createWebGL2PostProcess(gl: WebGL2RenderingContext): WebGL2PostP
       iCamFwd: gl.getUniformLocation(prog, 'iCamFwd'),
       iTanHalfFovX: gl.getUniformLocation(prog, 'iTanHalfFovX'),
       iTanHalfFovY: gl.getUniformLocation(prog, 'iTanHalfFovY'),
+      iViewOffsetY: gl.getUniformLocation(prog, 'iViewOffsetY'),
+      iViewScaleY: gl.getUniformLocation(prog, 'iViewScaleY'),
     };
     const channels: ChannelBind[] = specs.map((s) => {
       const cb: ChannelBind = { spec: s, loc: gl.getUniformLocation(prog, `iChannel${s.index}`), tex: null, load: Promise.resolve() };
@@ -253,8 +260,8 @@ export function createWebGL2PostProcess(gl: WebGL2RenderingContext): WebGL2PostP
   let cur = get(curName);
   let time = 0, frame = 0;
   const mouse = new Float32Array([0, 0, 0, 0]);
-  // camPos(3), right(3), up(3), fwd(3), tanX, tanY
-  const cam = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, -1, 1, 1]);
+  // camPos(3), right(3), up(3), fwd(3), tanX, tanY, viewOffsetY, viewScaleY
+  const cam = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, -1, 1, 1, 0, 1]);
 
   const info: PostEffectInfo[] = usable.map((e) => ({
     name: e.name, author: e.author, authorUrl: e.authorUrl,
@@ -271,12 +278,13 @@ export function createWebGL2PostProcess(gl: WebGL2RenderingContext): WebGL2PostP
       cur = get(name);
     },
     setMouse(x, y, down): void { mouse[0] = x; mouse[1] = y; mouse[2] = down ? 1 : 0; },
-    setCamera(pos, right, up, fwd, tanX, tanY): void {
+    setCamera(pos, right, up, fwd, tanX, tanY, viewOffsetY = 0, viewScaleY = 1): void {
       cam[0] = pos[0]; cam[1] = pos[1]; cam[2] = pos[2];
       cam[3] = right[0]; cam[4] = right[1]; cam[5] = right[2];
       cam[6] = up[0]; cam[7] = up[1]; cam[8] = up[2];
       cam[9] = fwd[0]; cam[10] = fwd[1]; cam[11] = fwd[2];
       cam[12] = tanX; cam[13] = tanY;
+      cam[14] = viewOffsetY; cam[15] = viewScaleY;
     },
     sourceOf: (name) => (usable.find((e) => e.name === name)?.glsl ?? usable[0].glsl).trim(),
     async setCustomSource(source: string): Promise<ShaderError[]> {
@@ -323,6 +331,8 @@ export function createWebGL2PostProcess(gl: WebGL2RenderingContext): WebGL2PostP
       gl.uniform3f(cur.loc.iCamFwd, cam[9], cam[10], cam[11]);
       gl.uniform1f(cur.loc.iTanHalfFovX, cam[12]);
       gl.uniform1f(cur.loc.iTanHalfFovY, cam[13]);
+      gl.uniform1f(cur.loc.iViewOffsetY, cam[14]);
+      gl.uniform1f(cur.loc.iViewScaleY, cam[15]);
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, colorTex); gl.uniform1i(cur.loc.iChannel0, 0);
       gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, ndTex); gl.uniform1i(cur.loc.iChannelND, 1);
       gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D_ARRAY, libTex); gl.uniform1i(cur.loc.iChannels, 2);

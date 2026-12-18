@@ -11,6 +11,14 @@
 //     wrap seams via textureSampleGrad / textureGrad.
 //   - Missing or failed assets get page = -1 in the per-layer HdEntry table,
 //     causing shaders to fall back seamlessly to the original indexed WAD layer.
+//   - Tiles are fetched from one build-time bundle per category
+//     (./texture/upscaled/bundles/<category>.bin, see texture-bundle.ts) so a
+//     pack switch is a handful of requests instead of ~800 individual files;
+//     per-tile fetches remain the fallback, rate-limited and retried through
+//     the shared asset-fetch gate.
+
+import { AssetFetchGate, defaultAssetFetchGate, fetchAsset } from './asset-fetch.js';
+import { TextureBundle, TextureBundleCache } from './texture-bundle.js';
 
 export type UpscaledCategory = 'walls' | 'flats' | 'sprites' | 'hud';
 
@@ -329,30 +337,55 @@ export interface AssetRequest {
   skyWrapX?: boolean;
 }
 
+/** Outcome of fetching one tile outside a bundle. `missing` (e.g. 404) is cached; `unavailable` is retried on the next load. */
+export type TileFetchResult =
+  | { kind: 'ok'; blob: Blob }
+  | { kind: 'missing' }
+  | { kind: 'unavailable'; status: number | null };
+
+/**
+ * Fetch a single tile through the shared gate (in-flight cap, retry/backoff,
+ * page-wide cooldown) and classify the outcome for the bitmap caches.
+ */
+export async function fetchTileBlob(fetchImpl: typeof fetch, url: string, gate: AssetFetchGate): Promise<TileFetchResult> {
+  const res = await fetchAsset(fetchImpl, url, gate);
+  if (!res) return { kind: 'unavailable', status: null };
+  if (res.ok) return { kind: 'ok', blob: await res.blob() };
+  if (res.status === 404 || res.status === 410) return { kind: 'missing' };
+  return { kind: 'unavailable', status: res.status };
+}
+
 /**
  * Shared asynchronous loader + ImageBitmap cache for the upscaled texture pack.
  * Safe against concurrent loads, missing manifests, or individual 404 images.
+ * Tiles come from one bundle per category when available; otherwise each tile
+ * is fetched individually through the shared asset-fetch gate.
  */
 export class UpscaledPackLoader {
   private manifestPromise: Promise<UpscaledManifest | null> | null = null;
   private manifestData: UpscaledManifest | null = null;
   private readonly bitmapCache = new Map<string, Promise<ImageBitmap | null>>();
+  private readonly bundles: TextureBundleCache;
 
   constructor(
     private readonly manifestUrl = DEFAULT_MANIFEST_URL,
     private readonly fetchImpl: typeof fetch = (...a) => globalThis.fetch(...a),
-  ) {}
+    private readonly gate: AssetFetchGate = defaultAssetFetchGate,
+  ) {
+    this.bundles = new TextureBundleCache((file) => this.resolveAssetUrl(file), fetchImpl, gate, 'upscaled');
+  }
 
   get manifest(): UpscaledManifest | null {
     return this.manifestData;
   }
 
   async loadManifest(): Promise<UpscaledManifest | null> {
-    if (!this.manifestPromise) {
-      this.manifestPromise = (async () => {
+    let p = this.manifestPromise;
+    if (!p) {
+      p = (async () => {
         try {
-          const res = await this.fetchImpl(this.manifestUrl);
-          if (!res.ok) return null;
+          const res = await fetchAsset(this.fetchImpl, this.manifestUrl, this.gate);
+          if (!res || !res.ok) return null;
           const raw = await res.json();
           const parsed = parseUpscaledManifest(raw);
           this.manifestData = parsed;
@@ -361,8 +394,13 @@ export class UpscaledPackLoader {
           return null;
         }
       })();
+      this.manifestPromise = p;
     }
-    return this.manifestPromise;
+    const manifest = await p;
+    // A failed manifest fetch (e.g. transient 503 / rate limit) must not pin the pack
+    // to "unavailable" for the rest of the session: allow the next attempt to retry.
+    if (!manifest && this.manifestPromise === p) this.manifestPromise = null;
+    return manifest;
   }
 
   /** Resolve a relative asset path safely against the manifest URL's directory. */
@@ -372,8 +410,20 @@ export class UpscaledPackLoader {
     return dir + file;
   }
 
-  /** Load a single (category, name) ImageBitmap, cached across level swaps. */
-  loadBitmap(category: UpscaledCategory, name: string): Promise<ImageBitmap | null> {
+  /**
+   * Fetch (once per load attempt) the build-time bundle holding every tile of
+   * `category`; null when unavailable (see TextureBundleCache for the policy).
+   */
+  loadBundle(category: UpscaledCategory): Promise<TextureBundle | null> {
+    return this.bundles.load(category);
+  }
+
+  /**
+   * Load a single (category, name) ImageBitmap, cached across level swaps.
+   * `bundle` is the category bundle already resolved by the caller (null = fetch
+   * the tile individually); when omitted the bundle is looked up here.
+   */
+  loadBitmap(category: UpscaledCategory, name: string, bundle?: TextureBundle | null): Promise<ImageBitmap | null> {
     const manifest = this.manifestData;
     if (!manifest) return Promise.resolve(null);
     const upper = name.toUpperCase();
@@ -383,14 +433,23 @@ export class UpscaledPackLoader {
     const key = `${category}/${upper}`;
     let p = this.bitmapCache.get(key);
     if (!p) {
-      const url = this.resolveAssetUrl(entry.file);
       p = (async () => {
         try {
-          const res = await this.fetchImpl(url);
-          if (!res.ok) return null;
-          const blob = await res.blob();
+          const bun = bundle === undefined ? await this.loadBundle(category) : bundle;
+          let blob = bun?.blob(entry.file) ?? null;
+          if (!blob) {
+            const tile = await fetchTileBlob(this.fetchImpl, this.resolveAssetUrl(entry.file), this.gate);
+            if (tile.kind === 'unavailable') {
+              // Transient (429/5xx/network): forget it so the next pack switch retries.
+              this.bitmapCache.delete(key);
+              return null;
+            }
+            if (tile.kind === 'missing') return null;
+            blob = tile.blob;
+          }
           return await createImageBitmap(blob);
         } catch {
+          this.bitmapCache.delete(key);
           return null;
         }
       })();
@@ -400,8 +459,10 @@ export class UpscaledPackLoader {
   }
 
   /**
-   * Fetch all requested layers with bounded concurrency (default 16) and pack
-   * every successfully decoded tile into a 2048x2048 atlas layout.
+   * Fetch all requested layers and pack every successfully decoded tile into a
+   * 2048x2048 atlas layout. Each needed category bundle is requested once up
+   * front; `concurrency` bounds parallel tile decodes (network concurrency is
+   * capped by the shared asset-fetch gate).
    */
   async loadAndPack(
     layerCount: number,
@@ -410,6 +471,14 @@ export class UpscaledPackLoader {
   ): Promise<{ layout: PackedAtlasLayout; bitmaps: Map<number, ImageBitmap>; loadedCount: number } | null> {
     const manifest = await this.loadManifest();
     if (!manifest) return null;
+
+    const categories = new Set<UpscaledCategory>();
+    for (const req of requests) {
+      if (manifest.categories[req.category]?.[req.name.toUpperCase()]) categories.add(req.category);
+    }
+    // One bundle request per category, resolved once for this whole load (a bundle that
+    // fails here is not re-requested per tile; its tiles go through the per-tile path).
+    const bundles = await this.bundles.loadAll(categories);
 
     const bitmaps = new Map<number, ImageBitmap>();
     const items: PackItem[] = [];
@@ -421,7 +490,7 @@ export class UpscaledPackLoader {
         const upper = req.name.toUpperCase();
         const entry = manifest.categories[req.category]?.[upper];
         if (!entry) continue;
-        const bmp = await this.loadBitmap(req.category, upper);
+        const bmp = await this.loadBitmap(req.category, upper, bundles.get(req.category) ?? null);
         if (!bmp) continue;
         bitmaps.set(req.layer, bmp);
         items.push({

@@ -437,5 +437,5 @@ body.editing #editor { display: flex; flex: 1 1 0; }
 #toolbar #render-pack[data-pack]:not([data-pack="retro"]) { background: #1f5c30; }
 #toolbar #render-pack[data-state="loading"] { background: #1f6feb; }
 #toolbar #render-pack[data-state="error"] { background: #8b2635; }
-#toolbar #render-pack-status { font-size: 11px; color: #9ecbff; }
+#toolbar #render-pack-status { font-size: 11px; color: #9ecbff; white-space: nowrap; }
 #toolbar #render-pack-status:empty { display: none; }

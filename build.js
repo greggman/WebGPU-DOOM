@@ -2,6 +2,15 @@ import * as esbuild from 'esbuild';
 import { gzipSync } from 'node:zlib';
 import { readFileSync } from 'node:fs';
 import http from 'node:http';
+import { generateTextureBundles } from './tools/gen-texture-bundles.js';
+
+// Render Pack tiles (texture/**/manifest.json) are shipped as one archive per
+// category (texture/**/bundles/<category>.bin, gitignored) so a pack switch is a
+// handful of requests instead of ~1,700 — see tools/gen-texture-bundles.js.
+console.log('texture bundles:');
+for (const b of generateTextureBundles()) {
+  console.log(`  ${b.path.padEnd(44)} ${String(b.files).padStart(5)} tiles ${(b.bytes / 1048576).toFixed(2).padStart(7)} MB${b.written ? '' : '  (unchanged)'}`);
+}
 
 const opts = {
   entryPoints: ['src/main.ts'],

@@ -41,7 +41,7 @@ export interface PSector {
   soundTarget: PMobj | null;
   /** How many sound-blocking lines the flood crossed to reach here. */
   soundTraversed: number;
-  /** Flood-fill visited marker, compared against p_enemy's sound validcount. */
+  /** Shared playsim traversal marker (r_defs.h sector_t.validcount). */
   validCount: number;
   /**
    * Blockmap cells this sector spans, [top, bottom, left, right], widened by
@@ -74,10 +74,29 @@ export interface PLine {
   slopeType: SlopeType;
   frontSector: PSector | null;
   backSector: PSector | null;
-  /** Bumped when a line is activated, so once-only specials stay once-only. */
+  /** Shared playsim traversal marker (r_defs.h line_t.validcount). */
   validCount: number;
+  /** Separate display-only traversal marker for AM_Reveal so automap raycasting
+   *  never perturbs playsim validCount. */
+  amValidCount: number;
   /** Automap: set once the player has had line-of-sight to this line. */
   seen: boolean;
+}
+
+/** doomdef.h skill_t. */
+export const SK_BABY = 0;      // I'm Too Young To Die
+export const SK_EASY = 1;      // Hey, Not Too Rough
+export const SK_MEDIUM = 2;    // Hurt Me Plenty
+export const SK_HARD = 3;      // Ultra-Violence
+export const SK_NIGHTMARE = 4; // Nightmare!
+
+/** doomdata.h mapthing_t — stored on each mobj for Nightmare! respawning. */
+export interface MapThingSpawn {
+  x: number;
+  y: number;
+  angle: number;
+  type: number;
+  options: number;
 }
 
 /** p_mobj.h mobj_t — the fields the sim actually touches. */
@@ -128,6 +147,8 @@ export interface PMobj {
   moveDir: number;
   /** Tics until it reconsiders direction. */
   moveCount: number;
+  /** Original mapthing_t record (map units) for Nightmare! monster respawning. */
+  spawnPoint: MapThingSpawn;
 
   // Blockmap and sector links. Vanilla threads mobjs through intrusive doubly
   // linked lists; the ORDER matters (new things are prepended, and iteration
@@ -210,6 +231,7 @@ export interface PPlayer {
 export const MAXRADIUS = 32 * FRACUNIT;
 export const ONFLOORZ = -2147483648; // MININT
 export const ONCEILINGZ = 2147483647; // MAXINT
+export const FLOATSPEED = 4 * FRACUNIT;
 
 /** p_local.h view/bob constants. */
 export const VIEWHEIGHT = 41 * FRACUNIT;

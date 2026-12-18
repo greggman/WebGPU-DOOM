@@ -9,10 +9,11 @@
 // and with it the game.
 
 import { FixedMul, FixedDiv, FRACUNIT } from './m_fixed.js';
-import { blockLines, MAPBLOCKSHIFT, type DoomMap } from './map.js';
+import { MAPBLOCKSHIFT, type DoomMap } from './map.js';
 import {
   P_BoxOnLineSide, P_LineOpening, P_PointOnLineSide, P_AproxDistance,
   P_PathTraverse, PT_ADDLINES, PT_ADDTHINGS, P_SetTraceLevel,
+  P_BlockLinesIterator, nextValidCount,
   BOXTOP, BOXBOTTOM, BOXLEFT, BOXRIGHT,
   type Intercept,
 } from './p_maputl.js';
@@ -20,7 +21,7 @@ import { finesine, finecosine, FINEMASK, ANGLETOFINESHIFT } from './tables.js';
 import { P_BlockThingsIterator, P_SetThingPosition, P_UnsetThingPosition } from './p_blockmap.js';
 import { R_PointToAngle2, ANG180 } from './r_point.js';
 import { MAXRADIUS, SlopeType, type PLine, type PMobj, type PSector } from './p_local.js';
-import { P_SetMobjState, P_RemoveMobj, P_SpawnPuff, P_SpawnBlood } from './p_mobj.js';
+import { P_SetMobjState, P_RemoveMobj, P_SpawnMobj, P_SpawnPuff, P_SpawnBlood } from './p_mobj.js';
 import { P_CheckSight } from './p_sight.js';
 import { trace } from './p_maputl.js';
 import { MF, MT, S, mobjInfo } from './info.js';
@@ -55,9 +56,6 @@ export let floatOk = false;
 const specHit: PLine[] = [];
 let numSpecHit = 0;
 
-/** Bumped per check so each line is only visited once across blockmap cells. */
-let validCount = 0;
-
 let level: PlaysimMap;
 let map: DoomMap;
 
@@ -69,6 +67,8 @@ export interface MapEnv {
   useSpecialLine?: (thing: PMobj, line: PLine, side: number) => void;
   /** p_inter.c P_TouchSpecialThing — fired when a MF_PICKUP mobj overlaps an item. */
   touchSpecialThing?: (special: PMobj, toucher: PMobj) => void;
+  /** Current leveltime tic counter (for crusher 4-tic damage cadence). */
+  levelTime?: () => number;
 }
 let mapEnv: MapEnv;
 
@@ -76,7 +76,6 @@ export function P_SetMapLevel(l: PlaysimMap, e: MapEnv): void {
   level = l;
   map = l.source;
   mapEnv = e;
-  validCount = 0;
   P_SetTraceLevel(l);
 }
 
@@ -188,19 +187,6 @@ function PIT_CheckThing(thing: PMobj): boolean {
   return !(thing.flags & MF.MF_SOLID);
 }
 
-/** p_maputl.c P_BlockLinesIterator, with validcount dedup. */
-function blockLinesIterator(bx: number, by: number, fn: (l: PLine) => boolean): boolean {
-  for (const li of blockLines(map, bx, by)) {
-    const ld = level.lines[li];
-    if (!ld) continue;
-    // A line spans several cells; validcount stops it being tested twice.
-    if (ld.validCount === validCount) continue;
-    ld.validCount = validCount;
-    if (!fn(ld)) return false;
-  }
-  return true;
-}
-
 /**
  * P_CheckPosition. Answers "could thing stand at (x,y)" AND leaves tmFloorZ /
  * tmCeilingZ / tmDropoffZ describing the space there.
@@ -223,7 +209,7 @@ export function P_CheckPosition(thing: PMobj, x: number, y: number): boolean {
   tmFloorZ = tmDropoffZ = sec.floorHeight;
   tmCeilingZ = sec.ceilingHeight;
 
-  validCount++;
+  const vc = nextValidCount();
   numSpecHit = 0;
 
   if (tmFlags & MF.MF_NOCLIP) return true;
@@ -255,7 +241,7 @@ export function P_CheckPosition(thing: PMobj, x: number, y: number): boolean {
 
   for (let bx = xl; bx <= xh; bx++) {
     for (let by = yl; by <= yh; by++) {
-      if (!blockLinesIterator(bx, by, PIT_CheckLine)) return false;
+      if (!P_BlockLinesIterator(bx, by, PIT_CheckLine, vc)) return false;
     }
   }
 
@@ -424,19 +410,21 @@ export function P_AimLineAttack(t1: PMobj, angle: number, distance: number): num
 export interface ShootEnv {
   /** p_inter.c P_DamageMobj. */
   damageMobj?: (target: PMobj, inflictor: PMobj | null, source: PMobj | null, damage: number) => void;
+  /** p_switch.c P_ShootSpecialLine — shootable switches (24, 46, 47). */
+  shootSpecialLine?: (thing: PMobj, line: PLine) => void;
 }
 let shootEnv: ShootEnv = {};
 export function P_SetShootEnv(e: ShootEnv): void {
   shootEnv = e;
 }
 
-/** PTR_ShootTraverse. Puffs and blood need p_mobj spawns; damage is wired. */
+/** PTR_ShootTraverse. */
 function PTR_ShootTraverse(inter: Intercept): boolean {
   if (inter.isALine) {
     const li = inter.line!;
 
     if (li.special) {
-      // P_ShootSpecialLine — shootable switches.
+      shootEnv.shootSpecialLine?.(shootThing, li);
     }
 
     // Decide whether the shot passes THROUGH this line (a two-sided gap it fits)
@@ -571,7 +559,7 @@ export function P_TeleportMove(thing: PMobj, x: number, y: number): boolean {
   tmFloorZ = tmDropoffZ = sec.floorHeight;
   tmCeilingZ = sec.ceilingHeight;
 
-  validCount++;
+  nextValidCount();
   numSpecHit = 0;
 
   const bm = map.blockMap;
@@ -710,8 +698,15 @@ function PIT_ChangeSector(thing: PMobj): boolean {
 
   noFit = true;
 
-  // Damage every 4th tic while crushing. P_DamageMobj and the blood spray
-  // (which draws P_Random twice) land here once p_inter exists.
+  // Damage every 4th tic while crushing and spray blood in a random XY direction
+  // (p_map.c:1298-1309 PIT_ChangeSector).
+  if (crushChange && !((mapEnv.levelTime?.() ?? 0) & 3)) {
+    shootEnv.damageMobj?.(thing, null, null, 10);
+
+    const mo = P_SpawnMobj(thing.x, thing.y, (thing.z + (thing.height >> 1)) | 0, MT.MT_BLOOD);
+    mo.momx = ((P_Random() - P_Random()) << 12) | 0;
+    mo.momy = ((P_Random() - P_Random()) << 12) | 0;
+  }
 
   return true;
 }

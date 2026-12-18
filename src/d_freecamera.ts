@@ -17,6 +17,8 @@ export interface FreeCamera {
   toggle(eye: Vec3, yawRad: number): void;
   /** Feed a movement key. Returns true if consumed (only while active). */
   key(code: string, down: boolean): boolean;
+  /** Release all held movement keys (e.g. when opening the menu or losing focus). */
+  clearKeys(): void;
   /** Feed a relative mouse move (pointer lock) for look. */
   mouse(dx: number, dy: number): void;
   /** Advance by dt seconds (applies held movement keys). */
@@ -44,6 +46,9 @@ export function createFreeCamera(): FreeCamera {
       if (!fam.active || !MOVE_KEYS.has(code)) return false;
       if (down) held.add(code); else held.delete(code);
       return true;
+    },
+    clearKeys() {
+      held.clear();
     },
     mouse(dx, dy) {
       if (!fam.active) return;

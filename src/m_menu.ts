@@ -6,15 +6,34 @@
 // screen-size / mouse / messages controls, drawn with DOOM's thermo sliders.
 
 import type { Quad } from './hud2d.js';
+import type { IndexedImage } from './patch.js';
 import { S_StartSound } from './s_sound.js';
+import { drawText } from './st_stuff.js';
+import { SK_NIGHTMARE } from './p_local.js';
 
 const LINEHEIGHT = 16;
 const SKULLXOFF = -32;
 
+/** d_englsh.h NIGHTMARE — verbatim vanilla confirmation prompt. */
+export const NIGHTMARE_PROMPT =
+  "are you sure? this skill level\nisn't even remotely fair.\n\npress y or n.";
+
+/** m_menu.c M_StringWidth — measure text width in virtual 320x200 pixels. */
+function measureTextWidth(patchOf: Map<string, IndexedImage>, text: string): number {
+  let w = 0;
+  for (const ch of text.toUpperCase()) {
+    const c = ch.charCodeAt(0);
+    if (c < 33 || c > 95) { w += 4; continue; }
+    const img = patchOf.get(`STCFN${String(c).padStart(3, '0')}`);
+    w += img ? img.width : 4;
+  }
+  return w;
+}
+
 /** Every menu graphic lump — handed to the HUD atlas builder. */
 export function menuLumps(): string[] {
   return [
-    'M_DOOM', 'M_NEWG', 'M_SKILL',
+    'M_DOOM', 'M_NEWG', 'M_SKILL', 'M_PAUSE',
     'M_NGAME', 'M_OPTION', 'M_LOADG', 'M_SAVEG', 'M_RDTHIS', 'M_QUITG',
     'M_JKILL', 'M_ROUGH', 'M_HURT', 'M_ULTRA', 'M_NMARE',
     'M_SKULL1', 'M_SKULL2',
@@ -36,6 +55,7 @@ interface MenuItem {
 }
 interface MenuDef {
   title?: { lump: string; x: number; y: number };
+  subTitle?: { lump: string; x: number; y: number };
   x: number;
   y: number;
   items: MenuItem[];
@@ -44,6 +64,8 @@ interface MenuDef {
 export interface MenuHooks {
   /** Start a new game at the given skill (0..4) on E1M1. */
   newGame: (skill: number) => void;
+  /** Called whenever the menu transitions between open and closed. */
+  onActiveChange?: (active: boolean) => void;
   /** Sound/music gain, 0..1. */
   setSfxVolume?: (v01: number) => void;
   setMusicVolume?: (v01: number) => void;
@@ -63,6 +85,8 @@ export class Menu {
   private itemOn = 0;
   private skullTic = 0;
   private whichSkull = 0;
+  private message: string | null = null;
+  private messageRoutine: ((code: string) => void) | null = null;
 
   // Option state (m_menu.c / m_misc.c defaults). Screen size 0..8 maps to
   // screenblocks 3..11; the vanilla default is screenblocks 9 (slider 6).
@@ -81,6 +105,7 @@ export class Menu {
   constructor(private hooks: MenuHooks) {
     this.skillDef = {
       title: { lump: 'M_NEWG', x: 96, y: 14 },
+      subTitle: { lump: 'M_SKILL', x: 54, y: 38 },
       x: 48, y: 63,
       items: [
         { lump: 'M_JKILL', action: () => this.choose(0) },
@@ -137,15 +162,32 @@ export class Menu {
 
   /** Open the top-level menu (Esc from gameplay, or the title screen). */
   open(): void {
+    const wasActive = this.active;
     this.active = true;
+    this.message = null;
+    this.messageRoutine = null;
     this.stack = [this.mainDef];
     this.itemOn = 0;
     S_StartSound(null, 'sfx_swtchn');
+    if (!wasActive) this.hooks.onActiveChange?.(true);
   }
 
   close(): void {
+    const wasActive = this.active;
     this.active = false;
+    this.message = null;
+    this.messageRoutine = null;
     this.stack = [];
+    if (wasActive) this.hooks.onActiveChange?.(false);
+  }
+
+  /** Active modal message text (e.g. Nightmare! Y/N prompt), or null. */
+  get messageText(): string | null { return this.message; }
+
+  private startMessage(text: string, routine: (code: string) => void): void {
+    this.message = text;
+    this.messageRoutine = routine;
+    this.active = true;
   }
 
   private get current(): MenuDef { return this.stack[this.stack.length - 1]; }
@@ -163,6 +205,14 @@ export class Menu {
   }
 
   private choose(skill: number): void {
+    if (skill === SK_NIGHTMARE) {
+      // m_menu.c M_ChooseSkill / M_VerifyNightmare: require explicit Y confirmation.
+      this.startMessage(NIGHTMARE_PROMPT, (code) => {
+        if (code === 'KeyY') this.hooks.newGame(SK_NIGHTMARE);
+      });
+      S_StartSound(null, 'sfx_pistol');
+      return;
+    }
     this.close();
     this.hooks.newGame(skill);
   }
@@ -178,6 +228,16 @@ export class Menu {
     if (!this.active) {
       if (code === 'Escape') { this.open(); return true; }
       return false;
+    }
+    // m_menu.c M_Responder: modal Y/N confirmation prompt (e.g. Nightmare!).
+    if (this.message !== null) {
+      if (code === 'KeyY' || code === 'KeyN' || code === 'Space' || code === 'Escape') {
+        const routine = this.messageRoutine;
+        this.close();
+        S_StartSound(null, 'sfx_swtchx');
+        routine?.(code);
+      }
+      return true;
     }
     const items = this.current.items;
     const it = items[this.itemOn];
@@ -208,12 +268,30 @@ export class Menu {
   }
 
   /** Build the menu as HUD quads. Empty when inactive. */
-  build(): Quad[] {
+  build(patchOf?: Map<string, IndexedImage>): Quad[] {
     if (!this.active) return [];
-    const m = this.current;
     const quads: Quad[] = [];
 
+    // m_menu.c M_Drawer: centered multi-line modal prompt replaces menu items.
+    if (this.message !== null) {
+      if (!patchOf) return quads;
+      const lineH = patchOf.get('STCFN033')?.height ?? 7;
+      const lines = this.message.split('\n');
+      let y = Math.floor(100 - (lines.length * lineH) / 2);
+      for (const line of lines) {
+        if (line.length > 0) {
+          const x = Math.floor(160 - measureTextWidth(patchOf, line) / 2);
+          quads.push(...drawText(patchOf, line, x, y));
+        }
+        y += lineH;
+      }
+      return quads;
+    }
+
+    const m = this.current;
+
     if (m.title) quads.push({ name: m.title.lump, x: m.title.x, y: m.title.y });
+    if (m.subTitle) quads.push({ name: m.subTitle.lump, x: m.subTitle.x, y: m.subTitle.y });
 
     const ys = this.itemYs(m);
     for (let i = 0; i < m.items.length; i++) {

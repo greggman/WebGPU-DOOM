@@ -432,7 +432,10 @@ body.editing #editor { display: flex; flex: 1 1 0; }
   opacity: 0.6;
 }
 
-/* AI-upscaled HD texture toggle */
-#toolbar #hdbtn[data-state="on"] { background: #238636; }
-#toolbar #hdbtn[data-state="loading"] { background: #1f6feb; }
-#toolbar #hdbtn[data-state="error"] { background: #8b2635; }
+/* Render Pack selector (Retro, Retro Upscale, ...) */
+#toolbar .c-pack { display: inline-flex; align-items: center; gap: 6px; }
+#toolbar #render-pack[data-pack]:not([data-pack="retro"]) { background: #1f5c30; }
+#toolbar #render-pack[data-state="loading"] { background: #1f6feb; }
+#toolbar #render-pack[data-state="error"] { background: #8b2635; }
+#toolbar #render-pack-status { font-size: 11px; color: #9ecbff; }
+#toolbar #render-pack-status:empty { display: none; }

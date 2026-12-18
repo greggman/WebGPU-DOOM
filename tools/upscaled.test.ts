@@ -1,9 +1,10 @@
-// Automated test suite for AI-upscaled textures:
+// Automated test suite for Render Packs & AI-upscaled textures:
 //   1. Manifest parsing & path-traversal security validation
 //   2. 2D packed atlas layout invariants (no overlaps, 8px gutter/mip isolation, -1 fallback)
 //   3. Loader fallback & caching behavior (missing manifest, partial 404s)
-//   4. URL flag parsing (?hd=1 / ?upscaled=1)
-//   5. Full manifest + WebP binary integrity audit across 100% of doom1.wad assets
+//   4. RenderPackRegistry defaults, ordering, validation, dynamic PBR/mesh registration & URL parsing
+//   5. RenderPackController switching, cycling, activate/deactivate hooks, failure rollback & race safety
+//   6. Full manifest + WebP binary integrity audit across 100% of doom1.wad assets
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -27,9 +28,20 @@ import {
   createEmptyHdInfo,
   packAtlasSlots,
   parseUpscaledManifest,
-  shouldStartUpscaled,
   type PackItem,
+  type UpscaledControl,
+  type UpscaledStatus,
 } from '../src/upscaled.js';
+import {
+  RETRO_PACK_ID,
+  RETRO_UPSCALE_PACK_ID,
+  RenderPackRegistry,
+  createDefaultRenderPackRegistry,
+  createRenderPackController,
+  type RenderPack,
+  type RenderPackState,
+} from '../src/render-packs.js';
+import type { Renderer } from '../src/renderer.js';
 
 /** Parse WebP container header (VP8 / VP8L / VP8X) in pure JS to verify dimensions and alpha bit. */
 function parseWebpHeader(buf: Uint8Array): { width: number; height: number; hasAlpha: boolean; chunk: string } {
@@ -152,15 +164,198 @@ test('createEmptyHdInfo sets page=-1 fallback on every layer', () => {
   }
 });
 
-test('shouldStartUpscaled parses URL toggle parameters cleanly', () => {
-  assert.equal(shouldStartUpscaled(''), false);
-  assert.equal(shouldStartUpscaled('?pp=crt'), false);
-  assert.equal(shouldStartUpscaled('?hd=0'), false);
-  assert.equal(shouldStartUpscaled('?hd=false'), false);
-  assert.equal(shouldStartUpscaled('?hd=1'), true);
-  assert.equal(shouldStartUpscaled('?hd'), true);
-  assert.equal(shouldStartUpscaled('?upscaled=true'), true);
-  assert.equal(shouldStartUpscaled('?dev&upscaled=on'), true);
+test('RenderPackRegistry ships Retro + Retro Upscale and supports extensible PBR/mesh packs & ?pack URLs', () => {
+  const reg = createDefaultRenderPackRegistry();
+  const initial = reg.list();
+  assert.deepEqual(
+    initial.map((p) => ({ id: p.id, label: p.label, texMode: p.textures?.mode })),
+    [
+      { id: RETRO_PACK_ID, label: 'Retro', texMode: 'wad' },
+      { id: RETRO_UPSCALE_PACK_ID, label: 'Retro Upscale', texMode: 'upscaled' },
+    ],
+  );
+
+  // URL resolution: ?pack=<id> primary, unknown falls back to retro, legacy ?hd=1 still resolves to retro-upscale
+  assert.equal(reg.resolveInitialPackId(''), RETRO_PACK_ID);
+  assert.equal(reg.resolveInitialPackId('?pp=crt'), RETRO_PACK_ID);
+  assert.equal(reg.resolveInitialPackId('?pack=unknown'), RETRO_PACK_ID);
+  assert.equal(reg.resolveInitialPackId('?pack=retro'), RETRO_PACK_ID);
+  assert.equal(reg.resolveInitialPackId('?pack=retro-upscale'), RETRO_UPSCALE_PACK_ID);
+  assert.equal(reg.resolveInitialPackId('?pack=Retro%20Upscale'), RETRO_UPSCALE_PACK_ID);
+  assert.equal(reg.resolveInitialPackId('?hd=1'), RETRO_UPSCALE_PACK_ID);
+  assert.equal(reg.resolveInitialPackId('?hd=0'), RETRO_PACK_ID);
+  assert.equal(reg.resolveInitialPackId('?dev&upscaled=on'), RETRO_UPSCALE_PACK_ID);
+
+  // Validation guards
+  assert.throws(() => reg.register({ id: 'Bad Id!', label: 'Bad', description: '' }));
+  assert.throws(() => reg.register({ id: 'empty-label', label: '   ', description: '' }));
+
+  // Dynamic extension (future Card #12 PBR packs + future Detailed Mesh Pack)
+  const changeEvents: string[][] = [];
+  const unsub = reg.onChange((packs) => changeEvents.push(packs.map((p) => p.id)));
+
+  reg.register({
+    id: 'detailed-mesh',
+    label: 'Detailed Mesh Pack',
+    description: '3D wall and monster geometry with identical DOOM gameplay and physics',
+    order: 40,
+    textures: { mode: 'upscaled', scale: 4 },
+    geometry: { mode: 'mesh', wallMeshes: true, spriteMeshes: true },
+  });
+  reg.register({
+    id: 'retro-pbr',
+    label: 'Retro PBR',
+    description: 'Original textures with realtime PBR normal/roughness/metal maps',
+    order: 20,
+    textures: { mode: 'wad', scale: 1 },
+    materials: { mode: 'pbr', normalMaps: true, roughnessMaps: true, metallicMaps: true },
+  });
+  reg.register({
+    id: 'retro-upscaled-pbr',
+    label: 'Retro Upscaled PBR',
+    description: '4x AI-upscaled textures with realtime PBR lighting',
+    order: 30,
+    textures: { mode: 'upscaled', scale: 4 },
+    materials: { mode: 'pbr', normalMaps: true, roughnessMaps: true, metallicMaps: true },
+  });
+  reg.register({
+    id: 'debug-hidden',
+    label: 'Hidden Debug Pack',
+    description: 'Internal pack',
+    order: 50,
+    hidden: true,
+  });
+
+  unsub();
+  assert.equal(changeEvents.length, 4);
+  assert.deepEqual(
+    reg.list().map((p) => p.id),
+    ['retro', 'retro-upscale', 'retro-pbr', 'retro-upscaled-pbr', 'detailed-mesh'],
+  );
+  assert.deepEqual(
+    reg.list({ includeHidden: true }).map((p) => p.id),
+    ['retro', 'retro-upscale', 'retro-pbr', 'retro-upscaled-pbr', 'detailed-mesh', 'debug-hidden'],
+  );
+  assert.equal(reg.resolveInitialPackId('?pack=retro-upscaled-pbr'), 'retro-upscaled-pbr');
+  assert.equal(reg.resolveInitialPackId('?pack=debug-hidden'), 'debug-hidden');
+  assert.equal(reg.find('Retro PBR')?.id, 'retro-pbr');
+  assert.equal(reg.unregister('debug-hidden'), true);
+  assert.equal(reg.has('debug-hidden'), false);
+});
+
+test('RenderPackController handles live switching, hooks, rollback on failure, and concurrent races', async () => {
+  const reg = createDefaultRenderPackRegistry();
+  let upscaledEnabled = false;
+  let upscaledStatus: UpscaledStatus = 'off';
+  let failUpscaled = false;
+  let delayUpscaledMs = 0;
+
+  const mockUpscaled: UpscaledControl = {
+    get enabled() { return upscaledEnabled; },
+    get status() { return upscaledStatus; },
+    get manifest() { return null; },
+    async setEnabled(on: boolean): Promise<boolean> {
+      if (delayUpscaledMs > 0) await new Promise((r) => setTimeout(r, delayUpscaledMs));
+      if (on && failUpscaled) {
+        upscaledEnabled = false;
+        upscaledStatus = 'error';
+        return false;
+      }
+      upscaledEnabled = on;
+      upscaledStatus = on ? 'on' : 'off';
+      return on;
+    },
+    async toggle() { return this.setEnabled(!upscaledEnabled); },
+    onChange() { return () => {}; },
+  };
+  const mockRenderer = { upscaled: mockUpscaled } as unknown as Renderer;
+
+  const ctrl = createRenderPackController(mockRenderer, reg);
+  const transitions: Array<{ active: string; pending: string | null; status: string }> = [];
+  ctrl.onChange((s: RenderPackState) => transitions.push({ active: s.activeId, pending: s.pendingId, status: s.status }));
+
+  assert.equal(ctrl.activeId, RETRO_PACK_ID);
+  assert.equal(ctrl.status, 'ready');
+
+  // Switch Retro -> Retro Upscale
+  assert.equal(await ctrl.select(RETRO_UPSCALE_PACK_ID), true);
+  assert.equal(ctrl.activeId, RETRO_UPSCALE_PACK_ID);
+  assert.equal(upscaledEnabled, true);
+  assert.equal(transitions[0].status, 'loading');
+  assert.equal(transitions[0].pending, RETRO_UPSCALE_PACK_ID);
+  assert.equal(transitions[1].status, 'ready');
+  assert.equal(transitions[1].active, RETRO_UPSCALE_PACK_ID);
+
+  // Cycle back to Retro
+  assert.equal(await ctrl.cycle(), true);
+  assert.equal(ctrl.activeId, RETRO_PACK_ID);
+  assert.equal(upscaledEnabled, false);
+
+  // Failure when upscaled asset pack fails to load keeps active pack on Retro
+  failUpscaled = true;
+  assert.equal(await ctrl.select(RETRO_UPSCALE_PACK_ID), false);
+  assert.equal(ctrl.activeId, RETRO_PACK_ID);
+  assert.equal(ctrl.status, 'error');
+  assert.ok(ctrl.error);
+  failUpscaled = false;
+
+  // Custom PBR/Mesh pack lifecycle hooks + rollback on activate() failure
+  const hookLog: string[] = [];
+  const pbrPack: RenderPack = {
+    id: 'retro-upscaled-pbr',
+    label: 'Retro Upscaled PBR',
+    description: 'Test PBR pack',
+    order: 30,
+    textures: { mode: 'upscaled', scale: 4 },
+    materials: { mode: 'pbr', normalMaps: true },
+    activate: () => { hookLog.push('activate:pbr'); return true; },
+    deactivate: () => { hookLog.push('deactivate:pbr'); },
+  };
+  const brokenPack: RenderPack = {
+    id: 'broken-mesh',
+    label: 'Broken Mesh Pack',
+    description: 'Fails activation',
+    order: 40,
+    textures: { mode: 'upscaled', scale: 4 },
+    geometry: { mode: 'mesh', wallMeshes: true },
+    activate: () => { hookLog.push('activate:broken'); return false; },
+  };
+  reg.register(pbrPack);
+  reg.register(brokenPack);
+
+  assert.equal(await ctrl.select('retro-upscaled-pbr'), true);
+  assert.equal(ctrl.activeId, 'retro-upscaled-pbr');
+  assert.equal(upscaledEnabled, true);
+
+  assert.equal(await ctrl.select(RETRO_PACK_ID), true);
+  assert.deepEqual(hookLog, ['activate:pbr', 'deactivate:pbr']);
+  assert.equal(upscaledEnabled, false);
+
+  // Broken pack rolls upscaled texture mode back to false
+  assert.equal(await ctrl.select('broken-mesh'), false);
+  assert.equal(ctrl.activeId, RETRO_PACK_ID);
+  assert.equal(ctrl.status, 'error');
+  assert.equal(upscaledEnabled, false);
+
+  // Concurrent race: slow switch to retro-upscale superseded by immediate switch back to retro
+  delayUpscaledMs = 30;
+  const slowUpscale = ctrl.select(RETRO_UPSCALE_PACK_ID);
+  delayUpscaledMs = 0;
+  const fastRetro = ctrl.select(RETRO_PACK_ID);
+  assert.equal(await fastRetro, true);
+  assert.equal(await slowUpscale, false);
+  assert.equal(ctrl.activeId, RETRO_PACK_ID);
+  assert.equal(ctrl.status, 'ready');
+
+  // Unknown pack leaves state untouched
+  assert.equal(await ctrl.select('does-not-exist'), false);
+  assert.equal(ctrl.activeId, RETRO_PACK_ID);
+
+  // Backend without upscaled control cleanly rejects upscaled packs
+  const bareCtrl = createRenderPackController({} as unknown as Renderer, new RenderPackRegistry(reg.list()));
+  assert.equal(await bareCtrl.select(RETRO_UPSCALE_PACK_ID), false);
+  assert.equal(bareCtrl.activeId, RETRO_PACK_ID);
+  assert.equal(bareCtrl.status, 'error');
 });
 
 test('UpscaledPackLoader gracefully falls back when manifest or individual assets fail', async () => {

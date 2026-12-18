@@ -445,14 +445,6 @@ export class UpscaledPackLoader {
   }
 }
 
-/** Check whether URL query params request upscaled textures on startup (?hd=1 / ?upscaled=1). */
-export function shouldStartUpscaled(search: string): boolean {
-  const params = new URLSearchParams(search);
-  const v = params.get('hd') ?? params.get('upscaled');
-  if (v === null) return false;
-  return v === '' || v === '1' || v.toLowerCase() === 'true' || v.toLowerCase() === 'on';
-}
-
 /** Reusable WGSL shading snippet matching DOOM's COLORMAP luminance ramp and PLAYPAL tints. */
 export const WGSL_DOOM_SHADE_HELPERS = /* wgsl */ `
 struct HdEntry {

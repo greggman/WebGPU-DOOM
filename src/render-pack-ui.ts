@@ -1,0 +1,172 @@
+// Shared UI wiring for the extensible Render Pack selector across all 4 entry
+// pages (index.html, index-webgl2.html, index-postprocess.html,
+// index-postprocess-webgl2.html).
+//
+// - If a #render-pack <select> already exists in the page toolbar (post-process
+//   pages), binds to it directly.
+// - Otherwise injects a compact, unobtrusive top-right HUD selector matching
+//   WebGPU-DOOM's dark monospace style.
+// - Dynamically updates options whenever new Render Packs are registered in
+//   `packs.registry` (e.g. Retro PBR, Retro Upscaled PBR, Detailed Mesh Pack).
+// - Never steals pointer lock or keyboard focus from gameplay.
+
+import {
+  RETRO_PACK_ID,
+  type RenderPack,
+  type RenderPackControl,
+  type RenderPackState,
+} from './render-packs.js';
+
+export function wireRenderPackSelector(
+  canvas: HTMLCanvasElement,
+  packs: RenderPackControl,
+  onStatusMessage?: (msg: string) => void,
+): HTMLSelectElement {
+  let sel = document.querySelector<HTMLSelectElement>('#render-pack');
+  let statusEl = document.querySelector<HTMLElement>('#render-pack-status');
+  let container: HTMLElement | null = sel?.closest('.c-pack') ?? null;
+  const inToolbar = !!sel;
+
+  if (!sel) {
+    const box = document.createElement('div');
+    box.id = 'render-pack-ui';
+    box.style.cssText =
+      'position:fixed;top:8px;right:8px;z-index:20;' +
+      'display:inline-flex;align-items:center;gap:6px;' +
+      'font:12px/1.3 monospace;color:#d8dce0;background:rgba(14,14,18,0.88);' +
+      'border:1px solid #444;border-radius:5px;padding:4px 8px;' +
+      'user-select:none;letter-spacing:0.01em;' +
+      'transition:background 120ms,border-color 120ms;';
+
+    const label = document.createElement('label');
+    label.htmlFor = 'render-pack';
+    label.textContent = 'Render Pack:';
+    label.style.cssText = 'color:#aeb5bd;white-space:nowrap;';
+
+    sel = document.createElement('select');
+    sel.id = 'render-pack';
+    sel.setAttribute('aria-label', 'Render Pack');
+    sel.style.cssText =
+      'font:inherit;color:#fff;background:#24262b;border:1px solid #555;' +
+      'border-radius:3px;padding:2px 6px;cursor:pointer;outline:none;';
+
+    statusEl = document.createElement('span');
+    statusEl.id = 'render-pack-status';
+    statusEl.setAttribute('aria-live', 'polite');
+    statusEl.style.cssText = 'font-size:11px;color:#9ecbff;white-space:nowrap;display:none;';
+
+    box.appendChild(label);
+    box.appendChild(sel);
+    box.appendChild(statusEl);
+    document.body.appendChild(box);
+    container = box;
+  }
+
+  const populateOptions = (items: RenderPack[]): void => {
+    const visible = items.filter((p) => !p.hidden);
+    sel!.replaceChildren();
+    for (const pack of visible) {
+      const opt = document.createElement('option');
+      opt.value = pack.id;
+      opt.textContent = pack.label;
+      opt.title = pack.description;
+      sel!.appendChild(opt);
+    }
+    const desired = packs.pendingId ?? packs.activeId;
+    if (visible.some((p) => p.id === desired)) {
+      sel!.value = desired;
+    }
+  };
+
+  const applyState = (state: RenderPackState): void => {
+    const displayId = state.pendingId ?? state.activeId;
+    const hasOption = Array.from(sel!.options).some((o) => o.value === displayId);
+    if (hasOption) sel!.value = displayId;
+
+    sel!.dataset.state = state.status;
+    sel!.dataset.pack = state.activeId;
+    sel!.title = state.error ?? state.activePack.description;
+
+    if (statusEl) {
+      if (state.status === 'loading') {
+        statusEl.textContent = 'Loading...';
+        statusEl.style.color = '#9ecbff';
+        statusEl.style.display = '';
+      } else if (state.status === 'error') {
+        statusEl.textContent = 'Unavailable';
+        statusEl.style.color = '#ff8b8b';
+        statusEl.style.display = '';
+      } else {
+        statusEl.textContent = '';
+        statusEl.style.display = 'none';
+      }
+    }
+
+    if (!inToolbar && container) {
+      if (state.status === 'loading') {
+        container.style.background = 'rgba(25,35,62,0.92)';
+        container.style.borderColor = '#58a6ff';
+      } else if (state.status === 'error') {
+        container.style.background = 'rgba(85,24,24,0.92)';
+        container.style.borderColor = '#f85149';
+      } else if (state.activeId !== RETRO_PACK_ID) {
+        container.style.background = 'rgba(18,62,36,0.92)';
+        container.style.borderColor = '#3fb950';
+      } else {
+        container.style.background = 'rgba(14,14,18,0.88)';
+        container.style.borderColor = '#444';
+      }
+    }
+  };
+
+  populateOptions(packs.registry.list({ includeHidden: true }));
+  packs.registry.onChange(populateOptions);
+  packs.onChange(applyState);
+  applyState({
+    activeId: packs.activeId,
+    activePack: packs.activePack,
+    pendingId: packs.pendingId,
+    status: packs.status,
+    error: packs.error,
+  });
+
+  // Prevent canvas mousedown / pointer-lock / keyboard handlers from firing while using the selector.
+  const stopHost = container ?? sel;
+  stopHost.addEventListener('mousedown', (e) => e.stopPropagation());
+  stopHost.addEventListener('pointerdown', (e) => e.stopPropagation());
+  stopHost.addEventListener('click', (e) => e.stopPropagation());
+  sel.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Escape') {
+      sel!.blur();
+      canvas.focus();
+    }
+  });
+
+  sel.addEventListener('change', () => {
+    const chosen = sel!.value;
+    sel!.blur();
+    canvas.focus();
+    void packs.select(chosen).then((ok) => {
+      if (ok) {
+        onStatusMessage?.(`RENDER PACK: ${packs.activePack.label.toUpperCase()}`);
+        const q = new URLSearchParams(location.search);
+        q.delete('hd');
+        q.delete('upscaled');
+        if (packs.activeId === RETRO_PACK_ID) q.delete('pack');
+        else q.set('pack', packs.activeId);
+        const qs = q.toString();
+        history.replaceState(null, '', qs ? `?${qs}` : location.pathname);
+      } else {
+        onStatusMessage?.('RENDER PACK UNAVAILABLE');
+      }
+    });
+  });
+
+  const initialId = packs.registry.resolveInitialPackId(location.search);
+  if (initialId !== packs.activeId) {
+    void packs.select(initialId);
+  }
+
+  return sel;
+}

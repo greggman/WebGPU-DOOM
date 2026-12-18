@@ -4,12 +4,13 @@
 // a vertex buffer each frame from the live line/sector data.
 
 import type { PLine, PMobj } from './p_local.js';
-import { P_PathTraverse, PT_ADDLINES } from './p_maputl.js';
+import { P_PathTraverse, PT_ADDLINES, PT_AUTOMAP } from './p_maputl.js';
 
 // Reveal lines the player can currently see: cast rays across the view and mark
 // each line a ray crosses up to the first blocker (a solid wall or a shut door),
 // exactly as the software renderer marks the columns it draws. Display-only — it
-// sets a flag the sim never reads and draws no P_Random, so demos are untouched.
+// uses PT_AUTOMAP (separate amValidCount and trace/intercept buffers) and draws
+// no P_Random, so playsim validCount and demo determinism are untouched.
 // Runs each tic whether or not the map is open, so you reveal as you explore.
 const REVEAL_RAYS = 60;
 const REVEAL_FOV = Math.PI * 0.6;       // a touch wider than the 90° view
@@ -22,7 +23,7 @@ export function AM_Reveal(player: PMobj): void {
     const a = base + REVEAL_FOV * (i / (REVEAL_RAYS - 1));
     const x2 = (x1 + Math.cos(a) * REVEAL_DIST) | 0;
     const y2 = (y1 + Math.sin(a) * REVEAL_DIST) | 0;
-    P_PathTraverse(x1, y1, x2, y2, PT_ADDLINES, (ic) => {
+    P_PathTraverse(x1, y1, x2, y2, PT_ADDLINES | PT_AUTOMAP, (ic) => {
       const ld = ic.line;
       if (!ld) return true;
       ld.seen = true;

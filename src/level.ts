@@ -119,9 +119,20 @@ function buildGeoCache(wad: Wad, map: DoomMap, wallTex: Map<string, Texture>, su
   }
   for (const side of map.sideDefs) {
     for (const name of [side.topTexture, side.bottomTexture, side.midTexture]) {
-      if (name === '-' || layerOf.has(name)) continue;
-      const t = wallTex.get(name);
-      if (t) layerFor(t);
+      if (name === '-') continue;
+      if (!layerOf.has(name)) {
+        const t = wallTex.get(name);
+        if (t) layerFor(t);
+      }
+      // Pre-register the opposite switch graphic (SW1* <-> SW2*) so switches
+      // saved mid-flip or triggered at runtime always have both halves in the atlas.
+      if (name.startsWith('SW1') || name.startsWith('SW2')) {
+        const alt = (name.startsWith('SW1') ? 'SW2' : 'SW1') + name.slice(3);
+        if (!layerOf.has(alt)) {
+          const at = wallTex.get(alt);
+          if (at) layerFor(at);
+        }
+      }
     }
   }
   // The sky is drawn by a full-screen pass, so no sidedef claims its layer.

@@ -21,6 +21,69 @@ import { S_StartSound } from './s_sound.js';
 const TICRATE = 35;
 const NUMMAPS = 9;
 
+// Vanilla g_game.c par time tables in seconds.
+export const PAR_E1: readonly number[] = [30, 75, 120, 90, 165, 180, 180, 30, 165];
+export const PAR_E2: readonly number[] = [90, 90, 90, 120, 90, 360, 240, 30, 170];
+export const PAR_E3: readonly number[] = [90, 45, 90, 150, 90, 90, 165, 30, 135];
+export const PAR_DOOM1: readonly (readonly number[])[] = [PAR_E1, PAR_E2, PAR_E3];
+export const PAR_DOOM2: readonly number[] = [
+  30, 90, 120, 120, 90, 150, 120, 120, 270, 90,
+  210, 150, 150, 150, 210, 150, 420, 150, 210, 150,
+  240, 150, 180, 150, 150, 300, 330, 420, 300, 180,
+  120, 30,
+];
+
+/** Vanilla par time (seconds) for an ExMy or MAPxx map name, or 0 if none (e.g. Episode 4). */
+export function parTimeForMap(mapName: string): number {
+  const d1 = /^E(\d)M(\d)$/i.exec(mapName);
+  if (d1) {
+    const ep = parseInt(d1[1], 10);
+    const map = parseInt(d1[2], 10);
+    return PAR_DOOM1[ep - 1]?.[map - 1] ?? 0;
+  }
+  const d2 = /^MAP(\d\d)$/i.exec(mapName);
+  if (d2) {
+    const map = parseInt(d2[1], 10);
+    return PAR_DOOM2[map - 1] ?? 0;
+  }
+  return 0;
+}
+
+/**
+ * Vanilla g_game.c G_DoCompleted level progression (including per-episode secret-return
+ * routing: E1M9->E1M4, E2M9->E2M6, E3M9->E3M7, E4M9->E4M3, and DOOM II secret maps).
+ */
+export function nextMapName(current: string, secret: boolean): string {
+  const d1 = /^E(\d)M(\d)$/i.exec(current);
+  if (d1) {
+    const ep = parseInt(d1[1], 10);
+    const map = parseInt(d1[2], 10);
+    if (secret) return `E${ep}M9`;
+    if (map === 9) {
+      const ret = ep === 1 ? 4 : ep === 2 ? 6 : ep === 3 ? 7 : ep === 4 ? 3 : 4;
+      return `E${ep}M${ret}`;
+    }
+    if (map === 8) return `E${ep}M1`;
+    return `E${ep}M${map + 1}`;
+  }
+  const d2 = /^MAP(\d\d)$/i.exec(current);
+  if (d2) {
+    const map = parseInt(d2[1], 10);
+    if (secret) {
+      if (map === 15) return 'MAP31';
+      if (map === 31) return 'MAP32';
+    }
+    if (map === 31 || map === 32) return 'MAP16';
+    return `MAP${String(map + 1).padStart(2, '0')}`;
+  }
+  return current;
+}
+
+/** Vanilla intermission percentage: max(1, total) denominator -> 0% when total is 0. */
+export function intermissionPercent(n: number, total: number): number {
+  return Math.floor((100 * n) / Math.max(1, total));
+}
+
 // wi_stuff.c layout constants (320x200 virtual space).
 const WI_TITLEY = 2;
 const SP_STATSX = 50;
@@ -61,6 +124,8 @@ export interface WIStart {
   par: number;
   /** Episode ender: show the tally, then finish — no "entering next" screen. */
   episodeEnd?: boolean;
+  /** True once the player has completed the episode's secret level (E*M9). */
+  didsecret?: boolean;
 }
 
 export interface Intermission {
@@ -100,6 +165,7 @@ export function createIntermission(): Intermission {
 
   let last = 0, next = 0;
   let episodeEnd = false; // last level of the episode: skip the "entering" screen
+  let didsecret = false;  // secret level visited: splat node 8 on the world map
   let tKills = 0, tItems = 0, tSecret = 0, tTime = 0, tPar = 0; // targets
 
   let spState = 1;
@@ -147,6 +213,7 @@ export function createIntermission(): Intermission {
   function start(a: WIStart): void {
     last = a.last; next = a.next;
     episodeEnd = a.episodeEnd ?? false;
+    didsecret = a.didsecret ?? false;
     tKills = a.kills; tItems = a.items; tSecret = a.secret;
     tTime = a.time; tPar = a.par;
     bcnt = 0;
@@ -198,7 +265,16 @@ export function createIntermission(): Intermission {
         else initShowNextLoc();
       }
     } else if (spState & 1) {
-      if (!--cntPause) { spState++; cntPause = TICRATE; }
+      if (!--cntPause) {
+        spState++;
+        cntPause = TICRATE;
+        // Initialize each counter to 0 as its tally state starts so counts step
+        // cleanly (0, 2, 4... and 0, 3, 6...) instead of -1 -> 1 -> 3.
+        if (spState === 2) cntKills = 0;
+        else if (spState === 4) cntItems = 0;
+        else if (spState === 6) cntSecret = 0;
+        else if (spState === 8) { cntTime = 0; cntPar = 0; }
+      }
     }
   }
 
@@ -327,6 +403,8 @@ export function createIntermission(): Intermission {
     // A splat on every level already finished (E1M9 is the secret exception).
     const splatLast = last === 8 ? next - 1 : last;
     for (let i = 0; i <= splatLast; i++) drawOnLnode(q, patchOf, i, ['WISPLAT']);
+    // Splat the secret level once completed (wi_stuff.c: if (wbs->didsecret)).
+    if (didsecret) drawOnLnode(q, patchOf, 8, ['WISPLAT']);
     // Flashing "you are here" on the level being entered.
     if (pointerOn) drawOnLnode(q, patchOf, next, ['WIURH0', 'WIURH1']);
 

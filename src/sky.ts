@@ -72,7 +72,7 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
   // skytexturemid = 100 of 128 at the horizon; up is toward row 0.
   let v = clamp((100.0 - dir.y * 128.0) / 128.0, 0.0, 1.0);
 
-  let texel = vec2i(vec2f(u, v) * size);
+  let texel = clamp(vec2i(vec2f(u, v) * size), vec2i(0), vec2i(size) - vec2i(1));
   let idx = textureLoad(atlas, texel, s.layer, 0);
 
   // Full bright: no COLORMAP lookup at all, matching r_plane.c.

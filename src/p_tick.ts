@@ -13,6 +13,8 @@ export interface Thinker {
   removed: boolean;
   /** null means "no behaviour" — vanilla's function = NULL. */
   tick: (() => void) | null;
+  /** Optional serialization tag (kind + owning state object) for p_saveg.ts. */
+  save?: { kind: string; data: unknown };
 }
 
 let thinkers: Thinker[] = [];

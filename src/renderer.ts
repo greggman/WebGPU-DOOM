@@ -60,13 +60,29 @@ export interface PostProcessControl {
   setCustomSource(source: string): Promise<ShaderError[]>;
 }
 
-/** The overhead automap. State/logic is trivial; prepare/draw touch the GPU. */
+/** The overhead automap. Core state/logic lives in am_map.ts; prepare/draw touch the GPU. */
 export interface AutomapControl {
   readonly active: boolean;
+  readonly followMode: boolean;
   toggle(): void;
-  key(code: string): boolean;
-  cheatCycle(): void;
-  prepare(lines: PLine[], player: PMobj, things: Iterable<PMobj>, aspect: number, allmap: boolean): void;
+  stop(): void;
+  resetLevel(): void;
+  key(code: string, down?: boolean, repeat?: boolean): boolean;
+  clearHeldKeys(): void;
+  tick(): void;
+  cheatCycle(): boolean;
+  consumeMessage(): string;
+  prepare(
+    lines: PLine[],
+    player: PMobj,
+    things: Iterable<PMobj>,
+    aspect: number,
+    allmap: boolean,
+    statusBarVisible?: boolean,
+    gridOriginX?: number,
+    gridOriginY?: number,
+  ): void;
+  hudQuads(patchOf: Map<string, IndexedImage>, mapName: string, statusBarVisible?: boolean): Quad[];
 }
 
 export interface Renderer {
@@ -87,6 +103,12 @@ export interface Renderer {
   setLevel(geo: LevelGeometry, sectorCount: number): void;
   /** Re-upload the level vertices after a door/lift moved a sector. */
   updateGeometry(geo: LevelGeometry): void;
+  /** Re-upload PLAYPAL through vanilla gammatable[level] (0..4). */
+  setGamma(level: number): void;
+  /** Restrict subsequent scene/weapon draws to a 320x200 virtual view rect (screenblocks 3..9). */
+  setViewRect(vx: number, vy: number, vw: number, vh: number): void;
+  /** Restore full-canvas viewport and scissor rect. */
+  resetViewRect(): void;
   /** A screen melt is animating — the game freezes the sim while it plays. */
   isMelting(): boolean;
   /** Request a melt on the next present (a screen changed). */

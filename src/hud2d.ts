@@ -5,13 +5,16 @@
 // widescreen displays). Regular UI patches resolve directly through PLAYPAL;
 // weapon psprites additionally support COLORMAP shading (sector light,
 // fullbright muzzle flash, Invulnerability row 32, Light-Amp row 1), animated
-// Partial Invisibility fuzz, and clean vertical clipping above STBAR.
+// Partial Invisibility fuzz, and clean vertical clipping above STBAR. PBR Render
+// Packs add realtime PBR shading on metallic HUD panels (STBAR/STARMS/STFB0) and
+// first-person weapons via per-patch normal/ORM/emissive maps.
 
 import { decodePatch, decodeFlat, type IndexedImage } from './patch.js';
 import type { Wad } from './wad.js';
-import { SID_HUD } from './spriteid.js';
+import { SID_HUD, SID_WEAPON } from './spriteid.js';
 import { VIRT_W, VIRT_H, clipHudQuad } from './view.js';
 import { createEmptyHdInfo, WGSL_DOOM_SHADE_HELPERS } from './upscaled.js';
+import { WGSL_HUD_PBR_HELPER } from './pbr.js';
 
 export { VIRT_W, VIRT_H };
 
@@ -20,10 +23,19 @@ export { VIRT_W, VIRT_H };
 // one instance buffer without clobbering each other's state.
 const shader = (gb: boolean): string => /* wgsl */ `
 ${WGSL_DOOM_SHADE_HELPERS}
+${WGSL_HUD_PBR_HELPER}
 struct HudGlobals {
   scale       : vec2f,   // centered 4:3 NDC scale (hudScaleX, hudScaleY)
   fuzzTick    : u32,     // 35Hz tic counter for animated Partial Invisibility fuzz
   useUpscaled : u32,     // 1 when Retro Upscale / HD HUD atlas is active
+  usePbr      : u32,     // 1 when a PBR Render Pack shades metallic HUD panels + weapons
+  yawRad      : f32,     // player yaw: rotates the HUD key light as you turn
+  playerLight : f32,     // player sector light 0..1 (weapon psprites)
+  extraLight  : f32,     // weapon flash extralight 0..2
+  timeSec     : f32,
+  _p0         : f32,
+  _p1         : f32,
+  _p2         : f32,
 };
 
 @group(0) @binding(0) var palette   : texture_2d<f32>;
@@ -34,6 +46,10 @@ struct HudGlobals {
 @group(0) @binding(5) var hdAtlas   : texture_2d_array<f32>;
 @group(0) @binding(6) var hdSampler : sampler;
 @group(0) @binding(7) var<storage, read> hdInfo : array<HdEntry>;
+@group(0) @binding(8) var pbrNormalAtlas : texture_2d_array<f32>;
+@group(0) @binding(9) var pbrOrmAtlas    : texture_2d_array<f32>;
+@group(0) @binding(10) var pbrEmiAtlas   : texture_2d_array<f32>;
+@group(0) @binding(11) var<storage, read> pbrInfo : array<HdEntry>;
 
 struct Inst {
   @location(0) rect : vec4f,  // clipped x, y, w, h in 320x200 virtual space
@@ -84,10 +100,45 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
 
   let hd = hdInfo[in.layer];
   let useHd = hud.useUpscaled != 0u && hd.info.x >= 0.0;
+  // PBR Render Packs shade metallic panels + weapons; fuzzed (Partial Invisibility)
+  // and Invulnerability (COLORMAP row 32) weapon frames keep the vanilla paths.
+  let pe = pbrInfo[in.layer];
+  let shadePbr = hud.usePbr != 0u && in.fuzz == 0u && in.cmapRow != 32 && pe.info.x >= 0.0
+    && ((u32(pe.info.y) & PBR_FLAG_HUD_SHADE) != 0u);
   var rgb : vec3f;
   var alpha = 1.0;
 
-  if (useHd && in.fuzz == 0u) {
+  if (shadePbr) {
+    var albedo0 : vec3f;
+    if (useHd) {
+      let halfTexel = vec2f(0.5) / max(hd.info.zw, vec2f(1.0));
+      let sampleUV = hd.rect.xy + clamp(in.uv, halfTexel, vec2f(1.0) - halfTexel) * hd.rect.zw;
+      let hdTex = textureSampleGrad(hdAtlas, hdSampler, sampleUV, i32(hd.info.x), duvdx * hd.rect.zw, duvdy * hd.rect.zw);
+      if (hdTex.a < 0.5) { discard; }
+      albedo0 = hdTex.rgb;
+    } else {
+      let size = sizes[in.layer];
+      let texel = vec2i(clamp(in.uv * size, vec2f(0.0), size - vec2f(1.0)));
+      let idx = textureLoad(atlas, texel, in.layer, 0);
+      if (idx.g == 0u) { discard; }   // patch transparency
+      albedo0 = textureLoad(palette, vec2i(i32(idx.r), 0), 0).rgb;
+    }
+    let page = i32(pe.info.x);
+    let halfTexel = vec2f(0.5) / max(pe.info.zw, vec2f(1.0));
+    let pUv = pe.rect.xy + clamp(in.uv, halfTexel, vec2f(1.0) - halfTexel) * pe.rect.zw;
+    let pDx = duvdx * pe.rect.zw;
+    let pDy = duvdy * pe.rect.zw;
+    let nSample = textureSampleGrad(pbrNormalAtlas, hdSampler, pUv, page, pDx, pDy).rgb;
+    let ormSample = textureSampleGrad(pbrOrmAtlas, hdSampler, pUv, page, pDx, pDy).rgb;
+    var emiSample = vec3f(0.0);
+    if ((u32(pe.info.y) & PBR_FLAG_EMISSIVE) != 0u) {
+      emiSample = textureSampleGrad(pbrEmiAtlas, hdSampler, pUv, page, pDx, pDy).rgb;
+    }
+    // Weapon psprites carry their exact vanilla COLORMAP row (fullbright flash
+    // frames = row 0); map it onto the PBR key light instead of the sector uniform.
+    let rowLight = select(hud.playerLight, 1.0 - f32(clamp(in.cmapRow, 0, 31)) / 31.0, in.cmapRow >= 0);
+    rgb = shadeHudPbr(albedo0, nSample, ormSample, emiSample, in.uv, hud.yawRad, rowLight, hud.extraLight, in.sid == ${SID_WEAPON}u, in.palRow);
+  } else if (useHd && in.fuzz == 0u) {
     let halfTexel = vec2f(0.5) / max(hd.info.zw, vec2f(1.0));
     let sampleUV = hd.rect.xy + clamp(in.uv, halfTexel, vec2f(1.0) - halfTexel) * hd.rect.zw;
     let hdTex = textureSampleGrad(hdAtlas, hdSampler, sampleUV, i32(hd.info.x), duvdx * hd.rect.zw, duvdy * hd.rect.zw);
@@ -139,6 +190,10 @@ export interface Hud2D {
   setUpscaled(on: boolean): void;
   /** Bind a loaded HD HUD atlas texture + HdEntry table. */
   setHdAtlas(hdTexture: GPUTexture, hdInfoData: Float32Array<ArrayBuffer>): void;
+  /** Toggle realtime PBR HUD shading and feed its per-frame lighting inputs. */
+  setPbr(on: boolean, yawRad?: number, playerLight?: number, extraLight?: number, timeSec?: number): void;
+  /** Bind externally-owned PBR HUD atlas textures (normal / ORM / emissive) + HdEntry table. */
+  setPbrAtlas(nrmTex: GPUTexture, ormTex: GPUTexture, emiTex: GPUTexture, pbrInfoData: Float32Array<ArrayBuffer>): void;
   /** Reset the per-frame instance cursor (and free any buffers retired last frame). */
   beginFrame(): void;
   /** Append a batch of quads and record a draw. Grows dynamically with no 512 cap. */
@@ -226,15 +281,18 @@ export function createHud2D(
   });
   device.queue.writeBuffer(sizes, 0, sizeData);
 
+  // scale.xy, fuzzTick, useUpscaled, usePbr, yawRad, playerLight, extraLight, timeSec, pad x3.
+  const HUD_GLOBALS_SIZE = 48;
   const hudGlobalsBuf = device.createBuffer({
     label: 'hud-globals',
-    size: 16,
+    size: HUD_GLOBALS_SIZE,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
-  const hudGlobalsScratch = new ArrayBuffer(16);
+  const hudGlobalsScratch = new ArrayBuffer(HUD_GLOBALS_SIZE);
   const hudGlobalsF32 = new Float32Array(hudGlobalsScratch);
   const hudGlobalsU32 = new Uint32Array(hudGlobalsScratch);
   hudGlobalsF32[0] = 1; hudGlobalsF32[1] = 1; hudGlobalsU32[2] = 0; hudGlobalsU32[3] = 0;
+  hudGlobalsU32[4] = 0; hudGlobalsF32[5] = 0; hudGlobalsF32[6] = 0.8; hudGlobalsF32[7] = 0; hudGlobalsF32[8] = 0;
   device.queue.writeBuffer(hudGlobalsBuf, 0, hudGlobalsScratch);
 
   const module = device.createShaderModule({ label: 'hud2d', code: shader(!!gbufferFormat) });
@@ -248,6 +306,10 @@ export function createHud2D(
       { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
       { binding: 6, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
       { binding: 7, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+      { binding: 8, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+      { binding: 9, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+      { binding: 10, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+      { binding: 11, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
     ],
   });
 
@@ -290,12 +352,18 @@ export function createHud2D(
     lodMaxClamp: 3,
   });
 
-  let hdAtlasTex = device.createTexture({
-    label: 'hud-hd-dummy',
-    size: [1, 1, 1],
-    format: 'rgba8unorm',
-    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-  });
+  const makeDummyTex = (label: string, r: number, g: number, b: number, a: number): GPUTexture => {
+    const t = device.createTexture({
+      label,
+      size: [1, 1, 1],
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    device.queue.writeTexture({ texture: t }, new Uint8Array([r, g, b, a]), { bytesPerRow: 4, rowsPerImage: 1 }, [1, 1, 1]);
+    return t;
+  };
+
+  let hdAtlasTex = makeDummyTex('hud-hd-dummy', 0, 0, 0, 0);
   const emptyHdInfo = createEmptyHdInfo(patches.length);
   let hdInfoBuf = device.createBuffer({
     label: 'hud-hd-info',
@@ -303,6 +371,16 @@ export function createHud2D(
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
   });
   device.queue.writeBuffer(hdInfoBuf, 0, emptyHdInfo);
+  // PBR HUD maps: flat normal, rough non-metal ORM, black emissive until a pack binds real atlases.
+  let pbrNrmTex = makeDummyTex('hud-pbr-nrm-dummy', 128, 128, 255, 255);
+  let pbrOrmTex = makeDummyTex('hud-pbr-orm-dummy', 255, 192, 0, 255);
+  let pbrEmiTex = makeDummyTex('hud-pbr-emi-dummy', 0, 0, 0, 255);
+  let pbrInfoBuf = device.createBuffer({
+    label: 'hud-pbr-info',
+    size: Math.max(32, emptyHdInfo.byteLength),
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  device.queue.writeBuffer(pbrInfoBuf, 0, emptyHdInfo);
 
   const makeBindGroup = (): GPUBindGroup => device.createBindGroup({
     layout,
@@ -315,6 +393,10 @@ export function createHud2D(
       { binding: 5, resource: hdAtlasTex.createView({ dimension: '2d-array' }) },
       { binding: 6, resource: hdSampler },
       { binding: 7, resource: { buffer: hdInfoBuf } },
+      { binding: 8, resource: pbrNrmTex.createView({ dimension: '2d-array' }) },
+      { binding: 9, resource: pbrOrmTex.createView({ dimension: '2d-array' }) },
+      { binding: 10, resource: pbrEmiTex.createView({ dimension: '2d-array' }) },
+      { binding: 11, resource: { buffer: pbrInfoBuf } },
     ],
   });
   let bindGroup = makeBindGroup();
@@ -372,6 +454,27 @@ export function createHud2D(
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
       device.queue.writeBuffer(hdInfoBuf, 0, nextInfo);
+      bindGroup = makeBindGroup();
+    },
+    setPbr(on: boolean, yawRad = 0, playerLight = 0.8, extraLight = 0, timeSec = 0) {
+      hudGlobalsU32[4] = on ? 1 : 0;
+      hudGlobalsF32[5] = yawRad;
+      hudGlobalsF32[6] = playerLight;
+      hudGlobalsF32[7] = extraLight;
+      hudGlobalsF32[8] = timeSec;
+      device.queue.writeBuffer(hudGlobalsBuf, 0, hudGlobalsScratch);
+    },
+    setPbrAtlas(nrmTex: GPUTexture, ormTex: GPUTexture, emiTex: GPUTexture, nextInfo: Float32Array<ArrayBuffer>) {
+      pbrInfoBuf.destroy();
+      pbrNrmTex = nrmTex;
+      pbrOrmTex = ormTex;
+      pbrEmiTex = emiTex;
+      pbrInfoBuf = device.createBuffer({
+        label: 'hud-pbr-info',
+        size: Math.max(32, nextInfo.byteLength),
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      device.queue.writeBuffer(pbrInfoBuf, 0, nextInfo);
       bindGroup = makeBindGroup();
     },
     beginFrame() {

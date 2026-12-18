@@ -327,6 +327,7 @@ export function createWebGL2PostProcess(gl: WebGL2RenderingContext): WebGL2PostP
   let focusedTarget: 'screen' | 'surface' = 'surface';
   let customTarget: CustomShaderTarget | null = null;
   let waterPbrEnabled = WATER_PBR_DEFAULT;
+  const waterPbrListeners = new Set<(enabled: boolean) => void>();
 
   let time = 0, frame = 0;
   const mouse = new Float32Array([0, 0, 0, 0]);
@@ -409,8 +410,17 @@ export function createWebGL2PostProcess(gl: WebGL2RenderingContext): WebGL2PostP
     },
     isWaterPbrEnabled: () => waterPbrEnabled,
     setWaterPbrEnabled(enabled: boolean): void {
-      waterPbrEnabled = Boolean(enabled);
+      const next = Boolean(enabled);
+      const changed = next !== waterPbrEnabled;
+      waterPbrEnabled = next;
       warmPasses();
+      if (changed) {
+        for (const fn of waterPbrListeners) fn(waterPbrEnabled);
+      }
+    },
+    onWaterPbrChange(listener: (enabled: boolean) => void): () => void {
+      waterPbrListeners.add(listener);
+      return () => { waterPbrListeners.delete(listener); };
     },
     setMouse(x, y, down): void { mouse[0] = x; mouse[1] = y; mouse[2] = down ? 1 : 0; },
     setCamera(pos, right, up, fwd, tanX, tanY, viewOffsetY = 0, viewScaleY = 1): void {

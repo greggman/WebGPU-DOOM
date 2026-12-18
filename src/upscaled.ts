@@ -289,6 +289,7 @@ export function renderAtlasPages(
   layout: PackedAtlasLayout,
   bitmapByLayer: Map<number, ImageBitmap>,
   mipLevels = ATLAS_MIP_LEVELS,
+  clearColor?: string,
 ): AtlasPageMips[] {
   const pages: HTMLCanvasElement[] = [];
   const ctxs: CanvasRenderingContext2D[] = [];
@@ -298,7 +299,12 @@ export function renderAtlasPages(
     c.height = layout.pageSize;
     const ctx = c.getContext('2d')!;
     ctx.imageSmoothingEnabled = false;
-    ctx.clearRect(0, 0, layout.pageSize, layout.pageSize);
+    if (clearColor) {
+      ctx.fillStyle = clearColor;
+      ctx.fillRect(0, 0, layout.pageSize, layout.pageSize);
+    } else {
+      ctx.clearRect(0, 0, layout.pageSize, layout.pageSize);
+    }
     pages.push(c);
     ctxs.push(ctx);
   }

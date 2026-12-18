@@ -73,6 +73,20 @@ export function resolveInitialWaterPbr(
   return WATER_PBR_DEFAULT;
 }
 
+/** Resolve next Water/Liquid PBR state on a Render Pack transition:
+ *  - Entering a PBR pack turns liquid PBR ON automatically.
+ *  - Leaving a PBR pack for a classic pack turns liquid PBR back OFF.
+ *  - Switching between two non-PBR packs preserves any explicit manual toggle. */
+export function resolveWaterPbrForPackTransition(
+  prevPackLiquidPbr: boolean,
+  nextPackLiquidPbr: boolean,
+  currentWaterPbr: boolean,
+): boolean {
+  if (nextPackLiquidPbr) return true;
+  if (prevPackLiquidPbr && !nextPackLiquidPbr) return false;
+  return currentWaterPbr;
+}
+
 export interface PlannedPostPass {
   effect: string;
   source: 'scene' | 'scratch';

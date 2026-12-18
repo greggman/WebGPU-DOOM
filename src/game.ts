@@ -67,6 +67,8 @@ import { SPRITE_FLOATS, type Renderer } from './renderer.js';
 import { SID_WEAPON } from './spriteid.js';
 import { createRenderPackController, renderPackRegistry, type RenderPack } from './render-packs.js';
 import { wireRenderPackSelector } from './render-pack-ui.js';
+import { MAX_PBR_LIGHTS } from './pbr.js';
+import { collectPbrLights } from './pbr-lights.js';
 
 declare let Stats: any;
 const stats = new Stats();
@@ -90,6 +92,8 @@ const norm = (v: number[]): number[] => {
 export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Renderer): Promise<void> {
   const freeCam = createFreeCamera();
   const renderPacks = createRenderPackController(renderer, renderPackRegistry);
+  const pbrLightPosRad = new Float32Array(MAX_PBR_LIGHTS * 4);
+  const pbrLightColInt = new Float32Array(MAX_PBR_LIGHTS * 4);
   const wallTex = loadTextures(wad);
   const spriteDefs = initSpriteDefs(wad);
   const intermission = createIntermission();
@@ -1125,6 +1129,30 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     renderer.postProcess?.setCamera(
       eye, right, up, fwd, layout.tanHalfX, layout.tanHalfY, layout.viewOffsetY, layout.viewScaleY,
     );
+    // Realtime PBR Render Packs: gather the nearest dynamic point lights (muzzle
+    // flashes, projectiles, glowing props, sector light) for Cook-Torrance shading.
+    if (renderer.pbr?.enabled && renderer.setPbrLighting && (mode === 'play' || mode === 'attract')) {
+      const lightCount = collectPbrLights(
+        sim,
+        player,
+        cur.geo.staticLights,
+        eye,
+        norm(fwd),
+        now * 0.001,
+        pbrLightPosRad,
+        pbrLightColInt,
+      );
+      renderer.setPbrLighting(
+        eye,
+        pbrLightPosRad,
+        pbrLightColInt,
+        lightCount,
+        now * 0.001,
+        yaw,
+        (mo.sector?.lightLevel ?? 200) / 255,
+        player.extraLight,
+      );
+    }
     const { opaqueCount, fuzzCount } = buildSprites(mo.x, mo.y);
 
     // Automap: build its lines from the live level. The mobj walk is lazy — only
@@ -1301,6 +1329,11 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       return renderPacks.list().map(({ id, label, description }) => ({ id, label, description }));
     },
     renderPackStatus(): string { return renderPacks.status; },
+    isWaterPbrEnabled(): boolean {
+      return renderer.postProcess
+        ? renderer.postProcess.isWaterPbrEnabled()
+        : (renderPacks.activePack.materials?.liquidPbr ?? false);
+    },
     registerRenderPack(pack: RenderPack): void { renderPackRegistry.register(pack); },
   };
 

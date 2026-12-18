@@ -391,6 +391,12 @@ export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProces
   pp.setWaterPbrEnabled(resolveInitialWaterPbr(location.search, loadSavedWaterPbr()));
   syncUI();
 
+  // Render Pack transitions (e.g. entering "Retro PBR") flip Water/Liquid PBR
+  // programmatically; keep the panel, badge and URL in sync.
+  pp.onWaterPbrChange?.(() => {
+    syncUI({ persist: true, updateUrl: true });
+  });
+
   // ---- Toolbar handlers ---------------------------------------------------
 
   screenSel?.addEventListener('change', () => {

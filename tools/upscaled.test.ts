@@ -34,6 +34,7 @@ import {
   type UpscaledControl,
   type UpscaledStatus,
 } from '../src/upscaled.js';
+import type { PbrControl } from '../src/pbr.js';
 import {
   RETRO_PACK_ID,
   RETRO_UPSCALE_PACK_ID,
@@ -186,14 +187,16 @@ test('createEmptyHdInfo sets page=-1 fallback on every layer', () => {
   }
 });
 
-test('RenderPackRegistry ships Retro + Retro Upscale and supports extensible PBR/mesh packs & ?pack URLs', () => {
+test('RenderPackRegistry ships Retro, Retro Upscale, Retro PBR + Retro Upscaled PBR and supports extensible mesh packs & ?pack URLs', () => {
   const reg = createDefaultRenderPackRegistry();
   const initial = reg.list();
   assert.deepEqual(
-    initial.map((p) => ({ id: p.id, label: p.label, texMode: p.textures?.mode })),
+    initial.map((p) => ({ id: p.id, label: p.label, texMode: p.textures?.mode, matMode: p.materials?.mode })),
     [
-      { id: RETRO_PACK_ID, label: 'Retro', texMode: 'wad' },
-      { id: RETRO_UPSCALE_PACK_ID, label: 'Retro Upscale', texMode: 'upscaled' },
+      { id: RETRO_PACK_ID, label: 'Retro', texMode: 'wad', matMode: 'classic' },
+      { id: RETRO_UPSCALE_PACK_ID, label: 'Retro Upscale', texMode: 'upscaled', matMode: 'classic' },
+      { id: 'retro-pbr', label: 'Retro PBR', texMode: 'wad', matMode: 'pbr' },
+      { id: 'retro-upscaled-pbr', label: 'Retro Upscaled PBR', texMode: 'upscaled', matMode: 'pbr' },
     ],
   );
 
@@ -212,7 +215,8 @@ test('RenderPackRegistry ships Retro + Retro Upscale and supports extensible PBR
   assert.throws(() => reg.register({ id: 'Bad Id!', label: 'Bad', description: '' }));
   assert.throws(() => reg.register({ id: 'empty-label', label: '   ', description: '' }));
 
-  // Dynamic extension (future Card #12 PBR packs + future Detailed Mesh Pack)
+  // Dynamic extension (future Detailed Mesh Pack) + re-registering the built-in
+  // PBR packs keeps their registration order stable.
   const changeEvents: string[][] = [];
   const unsub = reg.onChange((packs) => changeEvents.push(packs.map((p) => p.id)));
 
@@ -290,7 +294,17 @@ test('RenderPackController handles live switching, hooks, rollback on failure, a
     async toggle() { return this.setEnabled(!upscaledEnabled); },
     onChange() { return () => {}; },
   };
-  const mockRenderer = { upscaled: mockUpscaled } as unknown as Renderer;
+  // Minimal realtime-PBR control so PBR-material packs are selectable on this mock backend.
+  let pbrEnabled = false;
+  const mockPbr: PbrControl = {
+    get enabled() { return pbrEnabled; },
+    get status() { return pbrEnabled ? 'on' : 'off'; },
+    get activeManifestUrl() { return null; },
+    get manifest() { return null; },
+    async setConfig(cfg) { pbrEnabled = cfg.enabled; return true; },
+    onChange() { return () => {}; },
+  };
+  const mockRenderer = { upscaled: mockUpscaled, pbr: mockPbr } as unknown as Renderer;
 
   const ctrl = createRenderPackController(mockRenderer, reg);
   const transitions: Array<{ active: string; pending: string | null; status: string }> = [];
@@ -308,10 +322,17 @@ test('RenderPackController handles live switching, hooks, rollback on failure, a
   assert.equal(transitions[1].status, 'ready');
   assert.equal(transitions[1].active, RETRO_UPSCALE_PACK_ID);
 
-  // Cycle back to Retro
+  // Cycle advances through the 4 built-in packs: Retro Upscale -> Retro PBR
   assert.equal(await ctrl.cycle(), true);
+  assert.equal(ctrl.activeId, 'retro-pbr');
+  assert.equal(upscaledEnabled, false);
+  assert.equal(pbrEnabled, true);
+
+  // Back to Retro
+  assert.equal(await ctrl.select(RETRO_PACK_ID), true);
   assert.equal(ctrl.activeId, RETRO_PACK_ID);
   assert.equal(upscaledEnabled, false);
+  assert.equal(pbrEnabled, false);
 
   // Failure when upscaled asset pack fails to load keeps active pack on Retro
   failUpscaled = true;
@@ -348,10 +369,12 @@ test('RenderPackController handles live switching, hooks, rollback on failure, a
   assert.equal(await ctrl.select('retro-upscaled-pbr'), true);
   assert.equal(ctrl.activeId, 'retro-upscaled-pbr');
   assert.equal(upscaledEnabled, true);
+  assert.equal(pbrEnabled, true);
 
   assert.equal(await ctrl.select(RETRO_PACK_ID), true);
   assert.deepEqual(hookLog, ['activate:pbr', 'deactivate:pbr']);
   assert.equal(upscaledEnabled, false);
+  assert.equal(pbrEnabled, false);
 
   // Broken pack rolls upscaled texture mode back to false
   assert.equal(await ctrl.select('broken-mesh'), false);

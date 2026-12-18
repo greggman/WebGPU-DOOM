@@ -4,6 +4,7 @@ import type { PostEffect } from './effect.js';
 // verbatim below for the WebGL2 backend.
 export const mattiasCRT: PostEffect = {
   name: 'MattiasCRT',
+  scope: 'screen',
   author: 'Mattias',
   authorUrl: 'https://www.shadertoy.com/user/Mattias',
   src: 'https://www.shadertoy.com/view/Ms23DR',

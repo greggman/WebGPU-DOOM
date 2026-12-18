@@ -9,10 +9,11 @@
 // and with it the game.
 
 import { FixedMul, FixedDiv, FRACUNIT } from './m_fixed.js';
-import { blockLines, MAPBLOCKSHIFT, type DoomMap } from './map.js';
+import { MAPBLOCKSHIFT, type DoomMap } from './map.js';
 import {
   P_BoxOnLineSide, P_LineOpening, P_PointOnLineSide, P_AproxDistance,
   P_PathTraverse, PT_ADDLINES, PT_ADDTHINGS, P_SetTraceLevel,
+  P_BlockLinesIterator, nextValidCount,
   BOXTOP, BOXBOTTOM, BOXLEFT, BOXRIGHT,
   type Intercept,
 } from './p_maputl.js';
@@ -20,7 +21,7 @@ import { finesine, finecosine, FINEMASK, ANGLETOFINESHIFT } from './tables.js';
 import { P_BlockThingsIterator, P_SetThingPosition, P_UnsetThingPosition } from './p_blockmap.js';
 import { R_PointToAngle2, ANG180 } from './r_point.js';
 import { MAXRADIUS, SlopeType, type PLine, type PMobj, type PSector } from './p_local.js';
-import { P_SetMobjState, P_RemoveMobj, P_SpawnPuff, P_SpawnBlood } from './p_mobj.js';
+import { P_SetMobjState, P_RemoveMobj, P_SpawnMobj, P_SpawnPuff, P_SpawnBlood } from './p_mobj.js';
 import { P_CheckSight } from './p_sight.js';
 import { trace } from './p_maputl.js';
 import { MF, MT, S, mobjInfo } from './info.js';
@@ -55,9 +56,6 @@ export let floatOk = false;
 const specHit: PLine[] = [];
 let numSpecHit = 0;
 
-/** Bumped per check so each line is only visited once across blockmap cells. */
-let validCount = 0;
-
 let level: PlaysimMap;
 let map: DoomMap;
 
@@ -69,6 +67,8 @@ export interface MapEnv {
   useSpecialLine?: (thing: PMobj, line: PLine, side: number) => void;
   /** p_inter.c P_TouchSpecialThing — fired when a MF_PICKUP mobj overlaps an item. */
   touchSpecialThing?: (special: PMobj, toucher: PMobj) => void;
+  /** Current leveltime tic counter (for crusher 4-tic damage cadence). */
+  levelTime?: () => number;
 }
 let mapEnv: MapEnv;
 
@@ -76,7 +76,6 @@ export function P_SetMapLevel(l: PlaysimMap, e: MapEnv): void {
   level = l;
   map = l.source;
   mapEnv = e;
-  validCount = 0;
   P_SetTraceLevel(l);
 }
 
@@ -188,19 +187,6 @@ function PIT_CheckThing(thing: PMobj): boolean {
   return !(thing.flags & MF.MF_SOLID);
 }
 
-/** p_maputl.c P_BlockLinesIterator, with validcount dedup. */
-function blockLinesIterator(bx: number, by: number, fn: (l: PLine) => boolean): boolean {
-  for (const li of blockLines(map, bx, by)) {
-    const ld = level.lines[li];
-    if (!ld) continue;
-    // A line spans several cells; validcount stops it being tested twice.
-    if (ld.validCount === validCount) continue;
-    ld.validCount = validCount;
-    if (!fn(ld)) return false;
-  }
-  return true;
-}
-
 /**
  * P_CheckPosition. Answers "could thing stand at (x,y)" AND leaves tmFloorZ /
  * tmCeilingZ / tmDropoffZ describing the space there.
@@ -223,7 +209,7 @@ export function P_CheckPosition(thing: PMobj, x: number, y: number): boolean {
   tmFloorZ = tmDropoffZ = sec.floorHeight;
   tmCeilingZ = sec.ceilingHeight;
 
-  validCount++;
+  const vc = nextValidCount();
   numSpecHit = 0;
 
   if (tmFlags & MF.MF_NOCLIP) return true;
@@ -255,7 +241,7 @@ export function P_CheckPosition(thing: PMobj, x: number, y: number): boolean {
 
   for (let bx = xl; bx <= xh; bx++) {
     for (let by = yl; by <= yh; by++) {
-      if (!blockLinesIterator(bx, by, PIT_CheckLine)) return false;
+      if (!P_BlockLinesIterator(bx, by, PIT_CheckLine, vc)) return false;
     }
   }
 
@@ -345,6 +331,14 @@ let laDamage = 0;
 
 /** The thing P_AimLineAttack locked onto, or null. */
 export let lineTarget: PMobj | null = null;
+/** The shootable thing the last P_LineAttack actually hit, or null. */
+export let lastShootTarget: PMobj | null = null;
+
+// Floor/ceiling intersection state for vertically pitched player hitscans.
+let shootPitchPlanes = false;
+let shootSector: PSector | null = null;
+let shootPrevFrac = 0;
+let shootHitSomething = false;
 
 /**
  * PTR_AimTraverse: narrow a vertical slope window until something shootable
@@ -401,7 +395,7 @@ function PTR_AimTraverse(inter: Intercept): boolean {
  * cone, derived from the 320x200 view. It's why you can't shoot a target
  * far above or below you no matter where it is.
  */
-export function P_AimLineAttack(t1: PMobj, angle: number, distance: number): number {
+export function P_AimLineAttack(t1: PMobj, angle: number, distance: number, baseSlope = 0): number {
   const fine = (angle >>> ANGLETOFINESHIFT) & FINEMASK;
   shootThing = t1;
 
@@ -410,33 +404,71 @@ export function P_AimLineAttack(t1: PMobj, angle: number, distance: number): num
   const y2 = (t1.y + (distance >> 16) * finesine[fine]) | 0;
   shootZ = (t1.z + (t1.height >> 1) + 8 * FRACUNIT) | 0;
 
-  topSlope = ((100 * FRACUNIT) / 160) | 0;
-  bottomSlope = ((-100 * FRACUNIT) / 160) | 0;
+  const halfWindow = ((100 * FRACUNIT) / 160) | 0;
+  topSlope = (baseSlope + halfWindow) | 0;
+  bottomSlope = (baseSlope - halfWindow) | 0;
 
   attackRange = distance;
   lineTarget = null;
 
   P_PathTraverse(t1.x, t1.y, x2, y2, PT_ADDLINES | PT_ADDTHINGS, PTR_AimTraverse);
 
-  return lineTarget ? aimSlope : 0;
+  return lineTarget ? aimSlope : baseSlope;
 }
 
 export interface ShootEnv {
   /** p_inter.c P_DamageMobj. */
   damageMobj?: (target: PMobj, inflictor: PMobj | null, source: PMobj | null, damage: number) => void;
+  /** p_switch.c P_ShootSpecialLine — shootable switches (24, 46, 47). */
+  shootSpecialLine?: (thing: PMobj, line: PLine) => void;
 }
 let shootEnv: ShootEnv = {};
 export function P_SetShootEnv(e: ShootEnv): void {
   shootEnv = e;
 }
 
+/**
+ * Check whether a vertically pitched hitscan pierced the current sector's floor
+ * or ceiling plane before reaching `upToFrac`. Only active for pitched/manual
+ * player shots so vanilla level-aim traces remain bit-identical.
+ */
+function checkShootPlaneHit(upToFrac: number, spawnPuff: boolean): boolean {
+  if (!shootPitchPlanes || !shootSector || aimSlope === 0) return false;
+  const dist = FixedMul(attackRange, upToFrac);
+  const zAt = (shootZ + FixedMul(aimSlope, dist)) | 0;
+  let planeZ = 0;
+  let sky = false;
+  if (aimSlope < 0 && zAt < shootSector.floorHeight) {
+    planeZ = shootSector.floorHeight;
+    sky = shootSector.floorPic === 'F_SKY1';
+  } else if (aimSlope > 0 && zAt > shootSector.ceilingHeight) {
+    planeZ = shootSector.ceilingHeight;
+    sky = shootSector.ceilingPic === 'F_SKY1';
+  } else {
+    return false;
+  }
+  const hitDist = FixedDiv((planeZ - shootZ) | 0, aimSlope);
+  if (hitDist <= 0) return false;
+  const hitFrac = FixedDiv(hitDist, attackRange);
+  if (hitFrac < shootPrevFrac || hitFrac > upToFrac) return false;
+  shootHitSomething = true;
+  if (spawnPuff && !sky) {
+    const x = (trace.x + FixedMul(trace.dx, hitFrac)) | 0;
+    const y = (trace.y + FixedMul(trace.dy, hitFrac)) | 0;
+    P_SpawnPuff(x, y, planeZ, attackRange === MELEERANGE);
+  }
+  return true;
+}
+
 /** PTR_ShootTraverse. Puffs and blood need p_mobj spawns; damage is wired. */
 function PTR_ShootTraverse(inter: Intercept): boolean {
+  if (checkShootPlaneHit(inter.frac, true)) return false;
+
   if (inter.isALine) {
     const li = inter.line!;
 
     if (li.special) {
-      // P_ShootSpecialLine — shootable switches.
+      shootEnv.shootSpecialLine?.(shootThing, li);
     }
 
     // Decide whether the shot passes THROUGH this line (a two-sided gap it fits)
@@ -459,8 +491,16 @@ function PTR_ShootTraverse(inter: Intercept): boolean {
       }
     }
 
-    if (!hit) return true; // through the gap
+    if (!hit) {
+      if (shootPitchPlanes) {
+        const side = P_PointOnLineSide(trace.x, trace.y, li);
+        shootSector = side === 0 ? li.backSector : li.frontSector;
+        shootPrevFrac = inter.frac;
+      }
+      return true; // through the gap
+    }
 
+    shootHitSomething = true;
     // hitline: spark where it landed, backed off 4 units so the puff isn't
     // inside the surface.
     const frac = (inter.frac - FixedDiv(4 * FRACUNIT, attackRange)) | 0;
@@ -492,6 +532,9 @@ function PTR_ShootTraverse(inter: Intercept): boolean {
   const thingBottomSlope = FixedDiv((th.z - shootZ) | 0, dist);
   if (thingBottomSlope > aimSlope) return true; // under it
 
+  shootHitSomething = true;
+  lastShootTarget = th;
+
   // Hit. Back off 10 units along the trace so the effect isn't inside it.
   const frac = (inter.frac - FixedDiv(10 * FRACUNIT, attackRange)) | 0;
   const x = (trace.x + FixedMul(trace.dx, frac)) | 0;
@@ -512,20 +555,92 @@ function PTR_ShootTraverse(inter: Intercept): boolean {
   return false; // stop at the first thing hit
 }
 
-/** P_LineAttack. damage == 0 is a pure trace that just sets lineTarget. */
+/** P_LineAttack. Fires a hitscan along (angle, slope) and sets lastShootTarget on hit. */
 export function P_LineAttack(
   t1: PMobj, angle: number, distance: number, slope: number, damage: number,
 ): void {
   const fine = (angle >>> ANGLETOFINESHIFT) & FINEMASK;
   shootThing = t1;
   laDamage = damage;
+  lastShootTarget = null;
   const x2 = (t1.x + (distance >> 16) * finecosine[fine]) | 0;
   const y2 = (t1.y + (distance >> 16) * finesine[fine]) | 0;
   shootZ = (t1.z + (t1.height >> 1) + 8 * FRACUNIT) | 0;
   attackRange = distance;
   aimSlope = slope;
 
+  shootPitchPlanes = !!(t1.player && (t1.player.pitch !== 0 || t1.player.autoAim === false));
+  shootSector = shootPitchPlanes ? mapEnv.sectorAt(t1.x, t1.y) : null;
+  shootPrevFrac = 0;
+  shootHitSomething = false;
+
   P_PathTraverse(t1.x, t1.y, x2, y2, PT_ADDLINES | PT_ADDTHINGS, PTR_ShootTraverse);
+  if (!shootHitSomething) checkShootPlaneHit(FRACUNIT, true);
+  shootPitchPlanes = false;
+  shootSector = null;
+}
+
+let traceTarget: PMobj | null = null;
+
+function PTR_TraceTargetTraverse(inter: Intercept): boolean {
+  if (checkShootPlaneHit(inter.frac, false)) return false;
+
+  if (inter.isALine) {
+    const li = inter.line!;
+    if (!(li.flags & ML_TWOSIDED)) return false;
+    const open = P_LineOpening(li);
+    const dist = FixedMul(attackRange, inter.frac);
+    if (li.frontSector!.floorHeight !== li.backSector!.floorHeight) {
+      if (FixedDiv((open.bottom - shootZ) | 0, dist) > aimSlope) return false;
+    }
+    if (li.frontSector!.ceilingHeight !== li.backSector!.ceilingHeight) {
+      if (FixedDiv((open.top - shootZ) | 0, dist) < aimSlope) return false;
+    }
+    if (shootPitchPlanes) {
+      const side = P_PointOnLineSide(trace.x, trace.y, li);
+      shootSector = side === 0 ? li.backSector : li.frontSector;
+      shootPrevFrac = inter.frac;
+    }
+    return true;
+  }
+
+  const th = inter.thing!;
+  if (th === shootThing) return true;
+  if (!(th.flags & MF.MF_SHOOTABLE)) return true;
+
+  const dist = FixedMul(attackRange, inter.frac);
+  if (FixedDiv((th.z + th.height - shootZ) | 0, dist) < aimSlope) return true;
+  if (FixedDiv((th.z - shootZ) | 0, dist) > aimSlope) return true;
+
+  traceTarget = th;
+  return false;
+}
+
+/**
+ * Pure non-spawning target lookup along an exact (angle, slope) ray.
+ * Used by A_BFGSpray when vertical auto-aim is disabled.
+ */
+export function P_TraceLineTarget(
+  t1: PMobj, angle: number, distance: number, slope: number,
+): PMobj | null {
+  const fine = (angle >>> ANGLETOFINESHIFT) & FINEMASK;
+  shootThing = t1;
+  traceTarget = null;
+  const x2 = (t1.x + (distance >> 16) * finecosine[fine]) | 0;
+  const y2 = (t1.y + (distance >> 16) * finesine[fine]) | 0;
+  shootZ = (t1.z + (t1.height >> 1) + 8 * FRACUNIT) | 0;
+  attackRange = distance;
+  aimSlope = slope;
+
+  shootPitchPlanes = slope !== 0;
+  shootSector = shootPitchPlanes ? mapEnv.sectorAt(t1.x, t1.y) : null;
+  shootPrevFrac = 0;
+  shootHitSomething = false;
+
+  P_PathTraverse(t1.x, t1.y, x2, y2, PT_ADDLINES | PT_ADDTHINGS, PTR_TraceTargetTraverse);
+  shootPitchPlanes = false;
+  shootSector = null;
+  return traceTarget;
 }
 
 // ---------------------------------------------------------------------------
@@ -571,7 +686,7 @@ export function P_TeleportMove(thing: PMobj, x: number, y: number): boolean {
   tmFloorZ = tmDropoffZ = sec.floorHeight;
   tmCeilingZ = sec.ceilingHeight;
 
-  validCount++;
+  nextValidCount();
   numSpecHit = 0;
 
   const bm = map.blockMap;
@@ -710,8 +825,15 @@ function PIT_ChangeSector(thing: PMobj): boolean {
 
   noFit = true;
 
-  // Damage every 4th tic while crushing. P_DamageMobj and the blood spray
-  // (which draws P_Random twice) land here once p_inter exists.
+  // Damage every 4th tic while crushing and spray blood in a random XY direction
+  // (p_map.c:1298-1309 PIT_ChangeSector).
+  if (crushChange && !((mapEnv.levelTime?.() ?? 0) & 3)) {
+    shootEnv.damageMobj?.(thing, null, null, 10);
+
+    const mo = P_SpawnMobj(thing.x, thing.y, (thing.z + (thing.height >> 1)) | 0, MT.MT_BLOOD);
+    mo.momx = ((P_Random() - P_Random()) << 12) | 0;
+    mo.momy = ((P_Random() - P_Random()) << 12) | 0;
+  }
 
   return true;
 }

@@ -17,6 +17,8 @@ import type { PostEffect } from './effect.js';
 //    (iUV0) so they hatch like rounded volumes instead of flat cards.
 export const crosshatch: PostEffect = {
   name: 'crosshatch',
+  scope: 'surface',
+  defaultOnOverlay: false,
   author: 'thespite (Jaume Sanchez Elias)',
   authorUrl: 'https://spite.github.io/sketch/',
   src: 'https://github.com/spite/sketch/tree/master/cross-hatch-viii',
@@ -107,8 +109,10 @@ fn mainImage(fragCoord: vec2f) -> vec4f {
   // Brightness is the real scene tone PLUS additive artificial light, so lit /
   // near / camera-facing surfaces read lighter (fewer strokes) and shaded ones
   // stay dense — flat DOOM walls stop being one uniform field.
+  let isOverlay = d < 1.0 && (U.iFilterFlags & 1u) != 0u;
   let scn = sceneLuma(uv);
-  let b = clamp(0.12 + 0.62 * scn + 0.24 * kL + 0.30 * head, 0.0, 1.0);
+  let bWorld = clamp(0.12 + 0.62 * scn + 0.24 * kL + 0.30 * head, 0.0, 1.0);
+  let b = select(bWorld, clamp(0.10 + 0.85 * scn, 0.0, 1.0), isOverlay);
   let l = min(1.0 - b, 0.82);                             // ink density (capped: never solid black)
 
   // Distance-adaptive octaves: the stroke world-frequency halves every depth
@@ -118,7 +122,11 @@ fn mainImage(fragCoord: vec2f) -> vec4f {
   let ld = log2(max(dist, 1.0) / 160.0);
   let oct = floor(ld);
   let fA = 6.4 * exp2(-oct);
-  let line = mix(hatchLayers(P * fA, Nsh, l), hatchLayers(P * (fA * 0.5), Nsh, l), ld - oct);
+  let pA = select(P * fA, vec3f(fragCoord * 0.35, 0.0), isOverlay);
+  let pB = select(P * (fA * 0.5), vec3f(fragCoord * 0.175, 0.0), isOverlay);
+  let nH = select(Nsh, vec3f(0.0, 0.0, 1.0), isOverlay);
+  let blendOct = select(ld - oct, 0.0, isOverlay);
+  let line = mix(hatchLayers(pA, nH, l), hatchLayers(pB, nH, l), blendOct);
   var col = colorBurn(paper, ink, 1.0 - line);
 
   // Ink outline: normal discontinuities (creases) + a depth SECOND difference
@@ -137,10 +145,10 @@ fn mainImage(fragCoord: vec2f) -> vec4f {
          + (1.0 - clamp(dot(normalize(iNormal0(uv - dx)), n0), 0.0, 1.0))
          + (1.0 - clamp(dot(normalize(iNormal0(uv + dy)), n0), 0.0, 1.0))
          + (1.0 - clamp(dot(normalize(iNormal0(uv - dy)), n0), 0.0, 1.0));
-  col = mix(col, ink, smoothstep(0.9, 1.8, en + edgeD * 6.0));
+  if (!isOverlay) { col = mix(col, ink, smoothstep(0.9, 1.8, en + edgeD * 6.0)); }
 
   if (iDepth01(uv) >= 0.999) { col = paper; }             // sky / far = blank paper
-  if (d < 1.0) { col = iColor0(uv).rgb; }                 // UI / weapon: leave alone
+  if (d < 1.0 && !isOverlay) { col = iColor0(uv).rgb; }   // UI / weapon: leave alone unless explicitly targeted
   return vec4f(col, 1.0);
 }`,
   glsl: `
@@ -211,8 +219,9 @@ void mainImage(out vec4 fragColor, in vec2 fc) {
   float dist = length(toEye);
   vec3 L = toEye / max(dist, 0.001);
   float head = max(dot(Nsh, L), 0.0) * clamp(1.0 - dist / 1400.0, 0.0, 1.0);
+  bool isOverlay = d < 1.0 && (iFilterFlags & 1u) != 0u;
   float scn = sceneLuma(uv);
-  float b = clamp(0.12 + 0.62 * scn + 0.24 * kL + 0.30 * head, 0.0, 1.0);
+  float b = isOverlay ? clamp(0.10 + 0.85 * scn, 0.0, 1.0) : clamp(0.12 + 0.62 * scn + 0.24 * kL + 0.30 * head, 0.0, 1.0);
   float l = min(1.0 - b, 0.82);
 
   // Distance-adaptive octaves (see WGSL note): world-frequency halves each depth
@@ -220,7 +229,10 @@ void mainImage(out vec4 fragColor, in vec2 fc) {
   float ld = log2(max(dist, 1.0) / 160.0);
   float oct = floor(ld);
   float fA = 6.4 * exp2(-oct);
-  float line = mix(hatchLayers(P * fA, Nsh, l), hatchLayers(P * (fA * 0.5), Nsh, l), ld - oct);
+  vec3 pA = isOverlay ? vec3(fc * 0.35, 0.0) : P * fA;
+  vec3 pB = isOverlay ? vec3(fc * 0.175, 0.0) : P * (fA * 0.5);
+  vec3 nH = isOverlay ? vec3(0.0, 0.0, 1.0) : Nsh;
+  float line = mix(hatchLayers(pA, nH, l), hatchLayers(pB, nH, l), isOverlay ? 0.0 : (ld - oct));
   vec3 col = colorBurn(paper, ink, 1.0 - line);
 
   // Ink outline: normal creases + depth SECOND difference (Laplacian), so grazing
@@ -237,10 +249,10 @@ void mainImage(out vec4 fragColor, in vec2 fc) {
            + (1.0 - clamp(dot(normalize(iNormal0(uv - dx)), n0), 0.0, 1.0))
            + (1.0 - clamp(dot(normalize(iNormal0(uv + dy)), n0), 0.0, 1.0))
            + (1.0 - clamp(dot(normalize(iNormal0(uv - dy)), n0), 0.0, 1.0));
-  col = mix(col, ink, smoothstep(0.9, 1.8, en + edgeD * 6.0));
+  if (!isOverlay) col = mix(col, ink, smoothstep(0.9, 1.8, en + edgeD * 6.0));
 
   if (iDepth01(uv) >= 0.999) col = paper;
-  if (d < 1.0) col = iColor0(uv).rgb;
+  if (d < 1.0 && !isOverlay) col = iColor0(uv).rgb;
   fragColor = vec4(col, 1.0);
 }`,
 };

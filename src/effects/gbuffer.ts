@@ -16,6 +16,7 @@ export const passthrough: PostEffect = {
 
 export const showNormals: PostEffect = {
   name: 'normals',
+  scope: 'surface',
   author: 'Claude',
   wgsl: `fn mainImage(fragCoord: vec2f) -> vec4f {
     let uv = fragCoord / U.iResolution.xy;
@@ -29,6 +30,7 @@ export const showNormals: PostEffect = {
 
 export const showDepth: PostEffect = {
   name: 'depth',
+  scope: 'surface',
   author: 'Claude',
   // iDepth01 is normalised 0..1 (0 = eye, 1 = far clip). The far clip is distant
   // relative to typical rooms, so a display gamma (0.25, presentation only)
@@ -49,6 +51,7 @@ export const showDepth: PostEffect = {
 // legible — sky and untextured pixels (uv ~0) stay black.
 export const showUVs: PostEffect = {
   name: 'uvs',
+  scope: 'surface',
   author: 'Claude',
   wgsl: `fn mainImage(fragCoord: vec2f) -> vec4f {
     let uv = fragCoord / U.iResolution.xy;
@@ -66,6 +69,7 @@ export const showUVs: PostEffect = {
 
 export const outline: PostEffect = {
   name: 'outline',
+  scope: 'surface',
   author: 'Claude',
   wgsl: `fn mainImage(fragCoord: vec2f) -> vec4f {
     let uv = fragCoord / U.iResolution.xy;
@@ -107,6 +111,7 @@ export const outline: PostEffect = {
 // and MAX_RADIUS (px).
 export const dof: PostEffect = {
   name: 'depth of field',
+  scope: 'screen',
   author: 'Claude',
   wgsl: `fn mainImage(fragCoord: vec2f) -> vec4f {
     let res = U.iResolution.xy;
@@ -149,6 +154,7 @@ export const dof: PostEffect = {
 // while the far plane / sky reads as blank paper.
 export const sketch: PostEffect = {
   name: 'Sketch',
+  scope: 'surface',
   author: 'Claude',
   wgsl: `fn mainImage(fragCoord: vec2f) -> vec4f {
     let uv = fragCoord / U.iResolution.xy;

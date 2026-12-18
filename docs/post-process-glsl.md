@@ -60,6 +60,7 @@ The scene colour is the sampler `iChannel0`; the normal/depth target is
 | `iSpriteFlip(uv)`         | `float` | `1` if the sprite graphic is mirrored for this facing, else `0` |
 | `iSpriteRotation(uv)`     | `float` | which of the 8 view rotations (0..7) the sprite shows |
 | `iSurfaceKind(uv)`        | `float` | what a world surface **is** — see the table below (`0` off world geometry) |
+| `iSurfaceIsLiquid(uv)`    | `bool`  | `true` on animated liquid floor flats (`NUKAGE*`, `FWATER*`, `SWATER*`, `LAVA*`, `BLOOD*`, `SLIME*`) |
 | `iSurfaceFlags(uv)`       | `float` | bit mask of what it **does** (`0` off world geometry) |
 | `iSurfaceHas(uv, k)`      | `bool`  | whether that mask contains flag `k` |
 

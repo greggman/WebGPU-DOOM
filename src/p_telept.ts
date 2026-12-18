@@ -9,7 +9,8 @@ import { FRACUNIT } from './m_fixed.js';
 import { MT } from './info.js';
 import { finesine, finecosine, FINEMASK, ANGLETOFINESHIFT } from './tables.js';
 import { S_StartSound } from './s_sound.js';
-import type { PLine, PMobj } from './p_local.js';
+import { allThinkers } from './p_tick.js';
+import type { PLine, PMobj, PSector } from './p_local.js';
 import type { PlaysimMap } from './p_setup.js';
 
 export interface TeleportEnv {
@@ -17,6 +18,8 @@ export interface TeleportEnv {
   teleportMove: (thing: PMobj, x: number, y: number) => boolean;
   /** p_mobj.c P_SpawnMobj. */
   spawnMobj: (x: number, y: number, z: number, type: number) => PMobj;
+  /** Resolve a subsector index to its PSector (vanilla `m->subsector->sector`). */
+  sectorOfSubSector: (subSector: number) => PSector;
 }
 let env: TeleportEnv;
 let level: PlaysimMap;
@@ -40,10 +43,14 @@ export function EV_Teleport(line: PLine, side: number, thing: PMobj): boolean {
   for (const sec of level.sectors) {
     if (sec.tag !== tag) continue;
 
-    // Find the MT_TELEPORTMAN in this sector.
-    for (let m = sec.thingList; m; m = m.snext) {
-      if (m.type !== MT.MT_TELEPORTMAN) continue;
-      if (m.sector !== sec) continue;
+    // Vanilla p_telept.c scans thinkercap (spawn order) for an MT_TELEPORTMAN
+    // whose subsector belongs to this sector. MT_TELEPORTMAN keeps MF_NOSECTOR,
+    // so it is not linked into sec.thingList.
+    for (const th of allThinkers()) {
+      if (th.removed || !th.mobj) continue;
+      const m = th.mobj;
+      if (m.removed || m.type !== MT.MT_TELEPORTMAN) continue;
+      if (env.sectorOfSubSector(m.subSector) !== sec) continue;
 
       const oldX = thing.x;
       const oldY = thing.y;

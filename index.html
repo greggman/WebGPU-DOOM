@@ -4,13 +4,17 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>WebGPU Doom</title>
-<style>
-  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
-  #screen { display: block; width: 100%; height: 100%; }
-</style>
+<link rel="stylesheet" href="style.css">
 </head>
 <body>
-<canvas id="screen"></canvas>
+<div id="toolbar">
+  <span class="c-title">WebGPU Doom</span>
+  <span class="spacer"></span>
+  <button type="button" class="c-controls" id="controls-btn" aria-expanded="false" aria-controls="controls-panel">Controls <span class="ctrl-caret" aria-hidden="true">▾</span></button>
+</div>
+<div id="stage">
+  <canvas id="screen" tabindex="0"></canvas>
+</div>
 <script type="module">
 import Stats from './stats.module.js';
 window.Stats = Stats;

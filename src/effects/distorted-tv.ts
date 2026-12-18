@@ -2,6 +2,7 @@ import type { PostEffect } from './effect.js';
 
 export const distortedTV: PostEffect = {
   name: 'Distorted TV',
+  scope: 'screen',
   author: 'ehj1',
   authorUrl: 'https://www.shadertoy.com/user/ehj1',
   src: 'https://www.shadertoy.com/view/ldXGW4',

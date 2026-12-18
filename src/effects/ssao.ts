@@ -11,6 +11,8 @@ import type { PostEffect } from './effect.js';
 // other effects do (normal + linear depth), so it is a single pass.
 export const ssao: PostEffect = {
   name: 'SSAO',
+  scope: 'surface',
+  defaultOnOverlay: false,
   author: 'Claude',
   wgsl: `
 fn hash12(p: vec2f) -> f32 {
@@ -21,7 +23,11 @@ fn hash12(p: vec2f) -> f32 {
 fn mainImage(fragCoord: vec2f) -> vec4f {
   let uv = fragCoord / U.iResolution.xy;
   let d = iDepth0(uv);
-  if (d < 1.0) { return iColor0(uv); }                     // UI / weapon: leave alone
+  if (d < 1.0) {
+    if ((U.iFilterFlags & 1u) == 0u) { return iColor0(uv); }       // UI / weapon: leave alone unless explicitly targeted
+    let lum = dot(iColor0(uv).rgb, vec3f(0.299, 0.587, 0.114));
+    return vec4f(vec3f(0.35 + 0.65 * lum), 1.0);
+  }
   if (iDepth01(uv) >= 0.999) { return vec4f(1.0); }        // sky / far = blank white
 
   let P = iWorldPos(uv);
@@ -68,7 +74,12 @@ float hash12(vec2 p) {
 void mainImage(out vec4 fragColor, in vec2 fc) {
   vec2 uv = fc / iResolution.xy;
   float d = iDepth0(uv);
-  if (d < 1.0) { fragColor = iColor0(uv); return; }
+  if (d < 1.0) {
+    if ((iFilterFlags & 1u) == 0u) { fragColor = iColor0(uv); return; }
+    float lum = dot(iColor0(uv).rgb, vec3(0.299, 0.587, 0.114));
+    fragColor = vec4(vec3(0.35 + 0.65 * lum), 1.0);
+    return;
+  }
   if (iDepth01(uv) >= 0.999) { fragColor = vec4(1.0); return; }
 
   vec3 P = iWorldPos(uv);

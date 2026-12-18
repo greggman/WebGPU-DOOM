@@ -54,8 +54,24 @@ export const SPC_MOVING = SPC_DOOR | SPC_LIFT | SPC_MOVER;
  */
 export const SPC_FLOOR_ONLY = SPC_DAMAGE | SPC_SECRET;
 
-/** kind (3 bits) | flags (8 bits) << 8 — the world half of the meta target's .b. */
-export const packSurface = (kind: number, flags: number): number => kind | (flags << 8);
+/**
+ * Bit 3 of the packed world surface metadata word marks liquid flats
+ * (NUKAGE*, FWATER*, SWATER*, LAVA*, BLOOD*, SLIME*). Sits in the unused gap
+ * between the 3-bit surface kind (bits 0..2) and the 8-bit SPC_* flags
+ * (bits 8..15), so iSurfaceKind() and iSurfaceFlags() remain unchanged.
+ */
+export const SURF_LIQUID_BIT = 1 << 3;
+
+const LIQUID_FLAT_RE = /^(?:NUKAGE[1-3]|FWATER[1-4]|SWATER[1-4]|LAVA[1-4]|BLOOD[1-3]|SLIME(?:0[1-9]|1[0-2]))$/;
+
+/** True when `name` is one of DOOM / DOOM II's liquid floor flats. */
+export function isLiquidFlat(name: string): boolean {
+  return LIQUID_FLAT_RE.test(name.toUpperCase());
+}
+
+/** kind (3 bits) | liquid (bit 3) | flags (8 bits) << 8 — the world half of the meta target's .b. */
+export const packSurface = (kind: number, flags: number, liquid = false): number =>
+  (kind & 7) | (liquid ? SURF_LIQUID_BIT : 0) | ((flags & 255) << 8);
 
 // ---- line special tables ---------------------------------------------------
 // Straight from p_spec.ts's dispatch — the numbers are magic in the WADs too, so

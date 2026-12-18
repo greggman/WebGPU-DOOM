@@ -16,6 +16,7 @@ import { P_SetMobjState } from './p_mobj.js';
 import { R_PointToAngle2, ANG90, ANG180 } from './r_point.js';
 import { PST_DEAD } from './p_user.js';
 import { S_StartSound } from './s_sound.js';
+import { pitchToSlope } from './mouse_controls.js';
 import type { PMobj, PPlayer } from './p_local.js';
 
 /** p_pspr.c. */
@@ -48,10 +49,14 @@ export function newPSprites(): PSprite[] {
 }
 
 export interface PsprEnv {
-  aimLineAttack: (t1: PMobj, angle: number, distance: number) => number;
+  aimLineAttack: (t1: PMobj, angle: number, distance: number, baseSlope?: number) => number;
   lineAttack: (t1: PMobj, angle: number, distance: number, slope: number, damage: number) => void;
   /** p_map.c's lineTarget after the last aim. */
   lineTarget: () => PMobj | null;
+  /** Shootable thing struck by the last P_LineAttack (used when auto-aim is off). */
+  lastShootTarget?: () => PMobj | null;
+  /** Pure ray-target lookup along an exact slope (used by A_BFGSpray when auto-aim is off). */
+  traceLineTarget?: (t1: PMobj, angle: number, distance: number, slope: number) => PMobj | null;
   /** p_mobj.c P_SpawnPlayerMissile. */
   spawnPlayerMissile: (source: PMobj, type: number) => PMobj;
   /** p_mobj.c P_SpawnMobj. */
@@ -60,10 +65,27 @@ export interface PsprEnv {
   damageMobj: (target: PMobj, inflictor: PMobj | null, source: PMobj | null, damage: number) => void;
   /** p_enemy.c P_NoiseAlert — firing wakes monsters that can hear the shot. */
   noiseAlert: (target: PMobj, emitter: PMobj) => void;
+  /** Whether a weapon's sprites exist in the loaded WAD (gates plasma/BFG/SSG in shareware). */
+  weaponAvailable?: (weapon: number) => boolean;
 }
 let env: PsprEnv;
 export function P_SetPsprEnv(e: PsprEnv): void {
   env = e;
+}
+
+/**
+ * Detect whether a weapon exists in the loaded WAD by checking its ready sprite
+ * lump. Prevents shareware doom1.wad from granting or auto-switching to the
+ * Plasma Rifle (PLSGA0), BFG 9000 (BFGGA0), or Super Shotgun (SHT2A0).
+ */
+export function isWeaponAvailableInWad(
+  wad: { checkNumForName(name: string): number },
+  weapon: number,
+): boolean {
+  if (weapon === WP.wp_plasma) return wad.checkNumForName('PLSGA0') >= 0;
+  if (weapon === WP.wp_bfg) return wad.checkNumForName('BFGGA0') >= 0;
+  if (weapon === WP.wp_supershotgun) return wad.checkNumForName('SHT2A0') >= 0;
+  return weapon >= 0 && weapon < WP.wp_nochange;
 }
 
 /** p_local.h. */
@@ -115,25 +137,37 @@ export function P_BringUpWeapon(player: PPlayer): void {
   P_SetPsprite(player, ps_weapon, newState);
 }
 
+/** Minimum ammo required per shot for `weapon`. */
+export function P_WeaponAmmoCount(weapon: number): number {
+  if (weapon === WP.wp_bfg) return BFGCELLS;
+  if (weapon === WP.wp_supershotgun) return 2; // double barrel
+  return 1;
+}
+
+/** True if the player has enough ammo to use `weapon` (always true for melee). */
+export function P_HasWeaponAmmo(player: PPlayer, weapon: number): boolean {
+  const info = weaponInfo[weapon];
+  if (!info) return false;
+  if (info.ammo === AM.am_noammo) return true;
+  return player.ammo[info.ammo] >= P_WeaponAmmoCount(weapon);
+}
+
 /**
  * P_CheckAmmo. Returns true if the ready weapon can fire; otherwise picks the
  * next weapon by a FIXED preference order and starts lowering the current one.
  */
 export function P_CheckAmmo(player: PPlayer): boolean {
-  const ammo = weaponInfo[player.readyWeapon].ammo;
-
-  let count = 1;
-  if (player.readyWeapon === WP.wp_bfg) count = BFGCELLS;
-  else if (player.readyWeapon === WP.wp_supershotgun) count = 2; // double barrel
-
-  if (ammo === AM.am_noammo || player.ammo[ammo] >= count) return true;
+  if (P_HasWeaponAmmo(player, player.readyWeapon)) return true;
 
   // Out of ammo. The preference order is hardcoded and not user-selectable.
-  // Shareware has no plasma/BFG, so those branches are gated on gamemode in
-  // vanilla; doom1.wad never has them owned, so the checks are equivalent.
+  // Shareware has no plasma/BFG (and Doom 1 has no super shotgun), so those
+  // branches are gated on weapon availability in the loaded WAD.
+  const canUse = (wp: number): boolean => !env?.weaponAvailable || env.weaponAvailable(wp);
   do {
-    if (player.weaponOwned[WP.wp_plasma] && player.ammo[AM.am_cell]) {
+    if (player.weaponOwned[WP.wp_plasma] && player.ammo[AM.am_cell] && canUse(WP.wp_plasma)) {
       player.pendingWeapon = WP.wp_plasma;
+    } else if (player.weaponOwned[WP.wp_supershotgun] && player.ammo[AM.am_shell] > 2 && canUse(WP.wp_supershotgun)) {
+      player.pendingWeapon = WP.wp_supershotgun;
     } else if (player.weaponOwned[WP.wp_chaingun] && player.ammo[AM.am_clip]) {
       player.pendingWeapon = WP.wp_chaingun;
     } else if (player.weaponOwned[WP.wp_shotgun] && player.ammo[AM.am_shell]) {
@@ -144,7 +178,7 @@ export function P_CheckAmmo(player: PPlayer): boolean {
       player.pendingWeapon = WP.wp_chainsaw;
     } else if (player.weaponOwned[WP.wp_missile] && player.ammo[AM.am_misl]) {
       player.pendingWeapon = WP.wp_missile;
-    } else if (player.weaponOwned[WP.wp_bfg] && player.ammo[AM.am_cell] > 40) {
+    } else if (player.weaponOwned[WP.wp_bfg] && player.ammo[AM.am_cell] > 40 && canUse(WP.wp_bfg)) {
       player.pendingWeapon = WP.wp_bfg;
     } else {
       player.pendingWeapon = WP.wp_fist; // everything failed
@@ -262,20 +296,28 @@ export function A_GunFlash(player: PPlayer, _psp: PSprite): void {
 }
 
 /**
- * P_BulletSlope: vertical autoaim. Tries dead ahead, then ±(1<<26) BAM — about
- * 5.6 degrees either side. That's DOOM's horizontal autoaim, and it's why you
- * can be slightly off-target and still hit.
+ * P_BulletSlope: vertical autoaim (or exact player pitch when auto-aim is off).
+ * With auto-aim on, tries dead ahead, then ±(1<<26) BAM (~5.6° either side),
+ * centered around the player's current vertical pitch.
  */
 function P_BulletSlope(mo: PMobj): void {
+  const player = mo.player;
+  const baseSlope = player ? pitchToSlope(player.pitch) : 0;
+  // Auto-aim is ON unless the player explicitly turned it off (vanilla default).
+  if (player && player.autoAim === false) {
+    bulletSlope = baseSlope;
+    return;
+  }
+
   let an = mo.angle;
-  bulletSlope = env.aimLineAttack(mo, an, 16 * 64 * FRACUNIT);
+  bulletSlope = env.aimLineAttack(mo, an, 16 * 64 * FRACUNIT, baseSlope);
 
   if (!env.lineTarget()) {
     an = (an + (1 << 26)) >>> 0;
-    bulletSlope = env.aimLineAttack(mo, an, 16 * 64 * FRACUNIT);
+    bulletSlope = env.aimLineAttack(mo, an, 16 * 64 * FRACUNIT, baseSlope);
     if (!env.lineTarget()) {
       an = (an - (2 << 26)) >>> 0;
-      bulletSlope = env.aimLineAttack(mo, an, 16 * 64 * FRACUNIT);
+      bulletSlope = env.aimLineAttack(mo, an, 16 * 64 * FRACUNIT, baseSlope);
     }
   }
 }
@@ -295,13 +337,17 @@ export function A_Punch(player: PPlayer, _psp: PSprite): void {
 
   const mo = player.mo!;
   const angle = (mo.angle + ((P_Random() - P_Random()) << 18)) >>> 0;
-  const slope = env.aimLineAttack(mo, angle, MELEERANGE);
+  const baseSlope = pitchToSlope(player.pitch);
+  const autoAim = player.autoAim !== false;
+  const slope = autoAim ? env.aimLineAttack(mo, angle, MELEERANGE, baseSlope) : baseSlope;
   env.lineAttack(mo, angle, MELEERANGE, slope, damage);
 
-  S_StartSound(mo, 'sfx_punch');
-  // Snap to face whatever you hit.
-  const t = env.lineTarget();
-  if (t) mo.angle = R_PointToAngle2(mo.x, mo.y, t.x, t.y);
+  // Snap to face whatever you hit — and only play the punch thud on contact.
+  const t = autoAim ? env.lineTarget() : (env.lastShootTarget?.() ?? env.lineTarget());
+  if (t) {
+    S_StartSound(mo, 'sfx_punch');
+    mo.angle = R_PointToAngle2(mo.x, mo.y, t.x, t.y);
+  }
 }
 
 /** A_FirePistol. */
@@ -358,10 +404,12 @@ export function A_Saw(player: PPlayer, _psp: PSprite): void {
   // MELEERANGE+1 so the puff doesn't skip the flash — vanilla's own comment.
   // The +1 also means P_SpawnPuff's `attackrange == MELEERANGE` test FAILS, so
   // the saw DOES spark off walls where the fist doesn't.
-  const slope = env.aimLineAttack(mo, angle, MELEERANGE + 1);
+  const baseSlope = pitchToSlope(player.pitch);
+  const autoAim = player.autoAim !== false;
+  const slope = autoAim ? env.aimLineAttack(mo, angle, MELEERANGE + 1, baseSlope) : baseSlope;
   env.lineAttack(mo, angle, MELEERANGE + 1, slope, damage);
 
-  const t = env.lineTarget();
+  const t = autoAim ? env.lineTarget() : (env.lastShootTarget?.() ?? env.lineTarget());
   if (!t) { S_StartSound(mo, 'sfx_sawful'); return; }
   S_StartSound(mo, 'sfx_sawhit');
 
@@ -412,11 +460,20 @@ export function A_BFGSpray(mo: PMobj): void {
   const source = mo.target;
   if (!source) return;
 
+  const player = source.player;
+  const autoAim = player ? player.autoAim !== false : true;
+  const baseSlope = player ? pitchToSlope(player.pitch) : 0;
+
   for (let i = 0; i < 40; i++) {
     const an = (mo.angle - ANG90 / 2 + (ANG90 / 40) * i) >>> 0;
-    // An aim trace with damage 0 — it only sets lineTarget.
-    env.aimLineAttack(source, an, 16 * 64 * FRACUNIT);
-    const t = env.lineTarget();
+    let t: PMobj | null;
+    if (autoAim) {
+      // An aim trace with damage 0 — it only sets lineTarget.
+      env.aimLineAttack(source, an, 16 * 64 * FRACUNIT, baseSlope);
+      t = env.lineTarget();
+    } else {
+      t = env.traceLineTarget?.(source, an, 16 * 64 * FRACUNIT, baseSlope) ?? null;
+    }
     if (!t) continue;
 
     env.spawnMobj(t.x, t.y, (t.z + (t.height >> 2)) | 0, MT.MT_EXTRABFG);

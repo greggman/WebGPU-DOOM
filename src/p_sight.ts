@@ -9,7 +9,7 @@
 // This is the gate on all monster AI — A_Look and A_Chase both hang off it.
 
 import { FixedDiv, FixedMul, FRACBITS, MAXINT } from './m_fixed.js';
-import type { DivLine } from './p_maputl.js';
+import { nextValidCount, type DivLine } from './p_maputl.js';
 import type { PMobj, PSector } from './p_local.js';
 import type { PlaysimMap, PNode } from './p_setup.js';
 
@@ -27,7 +27,6 @@ let t2x = 0, t2y = 0;
 let sightZStart = 0;
 let topSlope = 0;
 let bottomSlope = 0;
-let sightValidCount = 0;
 
 /**
  * P_DivlineSide: 0 front, 1 back, 2 exactly on the line.
@@ -73,7 +72,7 @@ function P_InterceptVector2(v2: DivLine, v1: DivLine): number {
 }
 
 /** P_CrossSubsector: narrow the slope window across one BSP leaf. */
-function P_CrossSubsector(num: number): boolean {
+function P_CrossSubsector(num: number, vc: number): boolean {
   const map = level.source;
   const sub = map.subSectors[num];
   if (!sub) return true;
@@ -85,8 +84,8 @@ function P_CrossSubsector(num: number): boolean {
     if (!line) continue;
 
     // Already checked from the other side?
-    if (line.validCount === sightValidCount) continue;
-    line.validCount = sightValidCount;
+    if (line.validCount === vc) continue;
+    line.validCount = vc;
 
     let s1 = P_DivlineSide(line.v1x, line.v1y, strace);
     let s2 = P_DivlineSide(line.v2x, line.v2y, strace);
@@ -135,10 +134,10 @@ function P_CrossSubsector(num: number): boolean {
 }
 
 /** P_CrossBSPNode. */
-function P_CrossBSPNode(bspnum: number): boolean {
+function P_CrossBSPNode(bspnum: number, vc: number): boolean {
   if (bspnum & NF_SUBSECTOR) {
-    if (bspnum === -1) return P_CrossSubsector(0);
-    return P_CrossSubsector(bspnum & ~NF_SUBSECTOR);
+    if (bspnum === -1) return P_CrossSubsector(0, vc);
+    return P_CrossSubsector(bspnum & ~NF_SUBSECTOR, vc);
   }
 
   const bsp: PNode = level.nodes[bspnum];
@@ -147,12 +146,12 @@ function P_CrossBSPNode(bspnum: number): boolean {
   let side = P_DivlineSide(strace.x, strace.y, bsp);
   if (side === 2) side = 0; // "on" the line crosses both
 
-  if (!P_CrossBSPNode(bsp.children[side])) return false;
+  if (!P_CrossBSPNode(bsp.children[side], vc)) return false;
 
   // If the far point is on the same side, the ray never reaches the other half.
   if (side === P_DivlineSide(t2x, t2y, bsp)) return true;
 
-  return P_CrossBSPNode(bsp.children[side ^ 1]);
+  return P_CrossBSPNode(bsp.children[side ^ 1], vc);
 }
 
 /**
@@ -175,7 +174,7 @@ export function P_CheckSight(t1: PMobj, t2: PMobj): boolean {
   const bitNum = 1 << (pnum & 7);
   if (map.reject.length > byteNum && (map.reject[byteNum] & bitNum)) return false;
 
-  sightValidCount++;
+  const vc = nextValidCount();
 
   sightZStart = (t1.z + t1.height - (t1.height >> 2)) | 0;
   topSlope = (t2.z + t2.height - sightZStart) | 0;
@@ -188,7 +187,7 @@ export function P_CheckSight(t1: PMobj, t2: PMobj): boolean {
   strace.dx = (t2.x - t1.x) | 0;
   strace.dy = (t2.y - t1.y) | 0;
 
-  return P_CrossBSPNode(level.nodes.length - 1);
+  return P_CrossBSPNode(level.nodes.length - 1, vc);
 }
 
 function sectorNumOf(mo: PMobj): number {

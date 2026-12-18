@@ -4,10 +4,12 @@ import { FixedMul, FRACUNIT } from './m_fixed.js';
 import { finesine, finecosine, FINEANGLES, FINEMASK, ANGLETOFINESHIFT } from './tables.js';
 import { VIEWHEIGHT, type PPlayer } from './p_local.js';
 import { P_SetMobjState } from './p_mobj.js';
-import { S, MF } from './info.js';
+import { S, MF, WP, weaponInfo } from './info.js';
 import { P_UseLines } from './p_map.js';
-import { P_MovePsprites } from './p_pspr.js';
+import { P_PlayerInSpecialSector } from './p_spec.js';
+import { P_MovePsprites, P_HasWeaponAmmo, WP_NOCHANGE, ps_weapon } from './p_pspr.js';
 import { R_PointToAngle2 } from './r_point.js';
+import type { GameMode } from './wad.js';
 
 /** tables.h — a BAM quarter turn. */
 export const ANG90 = 0x40000000;
@@ -117,6 +119,82 @@ export function P_CalcHeight(player: PPlayer, levelTime: number): void {
 /** d_event.h buttoncode_t. */
 export const BT_ATTACK = 1;
 export const BT_USE = 2;
+/** Flag: weapon change pending; bits 3..5 hold the weapon slot (0..6). */
+export const BT_CHANGE = 4;
+export const BT_WEAPONMASK = 8 + 16 + 32;
+export const BT_WEAPONSHIFT = 3;
+/** Flag: game events (pause/save), not regular player buttons. */
+export const BT_SPECIAL = 128;
+
+export interface UserEnv {
+  gameMode: () => GameMode;
+}
+let userEnv: UserEnv = { gameMode: () => 'registered' };
+export function P_SetUserEnv(e: UserEnv): void {
+  userEnv = e;
+}
+
+/**
+ * Resolve a weapon-slot request (0..6 from keys `1`..`7`) into
+ * `player.pendingWeapon`, following p_user.c P_PlayerThink plus ammo checks:
+ *  - `1` (slot 0): Fist / Chainsaw (toggles when chainsaw is owned)
+ *  - `2` (slot 1): Pistol
+ *  - `3` (slot 2): Shotgun / Super Shotgun (toggles in DOOM II when SSG is owned)
+ *  - `4` (slot 3): Chaingun
+ *  - `5` (slot 4): Rocket Launcher
+ *  - `6` (slot 5): Plasma Rifle (unavailable in shareware)
+ *  - `7` (slot 6): BFG 9000 (unavailable in shareware)
+ * Returns true if a weapon change was scheduled.
+ */
+export function P_SelectWeapon(
+  player: PPlayer,
+  slot: number,
+  gameMode: GameMode = userEnv.gameMode(),
+): boolean {
+  if (player.state === PST_DEAD || player.health <= 0) return false;
+
+  const currentWeapon = player.pendingWeapon !== WP_NOCHANGE ? player.pendingWeapon : player.readyWeapon;
+  let newWeapon = slot;
+
+  if (newWeapon === WP.wp_fist && player.weaponOwned[WP.wp_chainsaw] && currentWeapon !== WP.wp_chainsaw) {
+    newWeapon = WP.wp_chainsaw;
+  }
+
+  if (
+    gameMode === 'commercial' &&
+    newWeapon === WP.wp_shotgun &&
+    player.weaponOwned[WP.wp_supershotgun] &&
+    currentWeapon !== WP.wp_supershotgun &&
+    P_HasWeaponAmmo(player, WP.wp_supershotgun)
+  ) {
+    newWeapon = WP.wp_supershotgun;
+  }
+
+  // Do not go to plasma or BFG in shareware, even if cheated (p_user.c).
+  if (gameMode === 'shareware' && (newWeapon === WP.wp_plasma || newWeapon === WP.wp_bfg)) {
+    return false;
+  }
+
+  if (!player.weaponOwned[newWeapon] || !P_HasWeaponAmmo(player, newWeapon)) {
+    return false;
+  }
+
+  if (newWeapon === currentWeapon) {
+    return false;
+  }
+
+  // If reversing a pending switch back to readyWeapon before lowering began,
+  // simply cancel it; if already lowering, keep pendingWeapon valid so A_Lower
+  // can cleanly re-raise readyWeapon once it reaches WEAPONBOTTOM.
+  const readyInfo = weaponInfo[player.readyWeapon];
+  const isLowering = readyInfo !== undefined && player.psprites[ps_weapon].state === readyInfo.downState;
+  if (newWeapon === player.readyWeapon && !isLowering) {
+    player.pendingWeapon = WP_NOCHANGE;
+  } else {
+    player.pendingWeapon = newWeapon;
+  }
+  return true;
+}
 
 /**
  * P_DeathThink. While dead the weapon lowers, the camera sinks to 6 units off
@@ -153,14 +231,41 @@ export function P_DeathThink(player: PPlayer, levelTime: number): void {
 
 /** P_PlayerThink. */
 export function P_PlayerThink(player: PPlayer, levelTime: number): void {
+  const mo = player.mo!;
+  // Chainsaw hit pulls the player forward into the victim (p_user.c).
+  if (mo.flags & MF.MF_JUSTATTACKED) {
+    player.cmd.angleTurn = 0;
+    player.cmd.forwardMove = (0xc800 / 512) | 0;
+    player.cmd.sideMove = 0;
+    mo.flags &= ~MF.MF_JUSTATTACKED;
+  }
+
   if (player.state === PST_DEAD) { P_DeathThink(player, levelTime); return; }
 
   // reactiontime freezes the player briefly after a teleport — they arrive
   // stunned. Without this you can walk straight back into the teleporter.
-  if (player.mo!.reactionTime) player.mo!.reactionTime--;
+  if (mo.reactionTime) mo.reactionTime--;
   else P_MovePlayer(player);
 
   P_CalcHeight(player, levelTime);
+
+  // Damage floors, secrets, and E1M8's finale run right after P_CalcHeight
+  // (matching linuxdoom-1.10/p_user.c), before use/weapons/powerup decay.
+  if (player.mo!.sector?.special) {
+    P_PlayerInSpecialSector(player, levelTime);
+  }
+
+  // Special commands (pause/save) carry no regular button bits (p_user.c).
+  if (player.cmd.buttons & BT_SPECIAL) {
+    player.cmd.buttons = 0;
+  }
+
+  // Weapon change (p_user.c): sets pendingWeapon; A_WeaponReady in
+  // P_MovePsprites below starts lowering the active weapon when idle.
+  if (player.cmd.buttons & BT_CHANGE) {
+    const slot = (player.cmd.buttons & BT_WEAPONMASK) >> BT_WEAPONSHIFT;
+    P_SelectWeapon(player, slot);
+  }
 
   // Use is EDGE-triggered: holding the key does nothing after the first tic.
   // That's what `usedown` is for — without it, a held key would re-open a door

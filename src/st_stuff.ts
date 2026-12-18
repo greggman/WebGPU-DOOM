@@ -39,6 +39,20 @@ export function drawText(
   return quads;
 }
 
+/** Measure a string's pixel width in DOOM's HUD font (hu_stuff.c / m_menu.c M_StringWidth). */
+export function textWidth(
+  patchOf: Map<string, IndexedImage> | undefined, text: string,
+): number {
+  let w = 0;
+  for (const ch of text.toUpperCase()) {
+    const c = ch.charCodeAt(0);
+    if (c === 32 || c < 33 || c > 95) { w += 4; continue; }
+    const img = patchOf?.get(`STCFN${String(c).padStart(3, '0')}`);
+    w += img ? img.width : 8;
+  }
+  return w;
+}
+
 /**
  * Every weapon/flash sprite frame the player can show — the lumps the on-screen
  * gun is drawn from. Walk each weapon's up/down/ready/attack/flash state chains;
@@ -58,6 +72,11 @@ export function weaponSpriteLumps(): string[] {
   for (const w of weaponInfo) {
     walk(w.upState); walk(w.downState); walk(w.readyState);
     walk(w.atkState); walk(w.flashState);
+    // Chaingun (S_CHAINFLASH1/2) and Plasma (S_PLASMAFLASH1/2) index flashState + 1
+    // directly while FLASH1 jumps straight to S_LIGHTDONE.
+    if (w.flashState && states[w.flashState + 1]?.sprite === states[w.flashState].sprite) {
+      walk(w.flashState + 1);
+    }
   }
   return [...out];
 }

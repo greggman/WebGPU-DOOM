@@ -172,6 +172,7 @@ export function EV_DoCeiling(line: PLine, type: CeilingType): boolean {
       oldDirection: -1,
     };
     ceiling.thinker.tick = () => T_MoveCeiling(ceiling);
+    ceiling.thinker.save = { kind: 'ceiling', data: ceiling };
     sec.specialData = ceiling;
     P_AddThinker(ceiling.thinker);
 
@@ -213,4 +214,22 @@ export function EV_DoCeiling(line: PLine, type: CeilingType): boolean {
     P_AddActiveCeiling(ceiling);
   }
   return rtn;
+}
+
+/** Restore a saved moving-ceiling/crusher thinker (including in-stasis crushers). */
+export function P_RestoreCeiling(
+  sector: PSector,
+  fields: Omit<Ceiling, 'thinker' | 'sector'>,
+): Ceiling {
+  const ceiling: Ceiling = {
+    thinker: { removed: false, tick: null },
+    sector,
+    ...fields,
+  };
+  ceiling.thinker.tick = ceiling.direction === 0 ? null : () => T_MoveCeiling(ceiling);
+  ceiling.thinker.save = { kind: 'ceiling', data: ceiling };
+  sector.specialData = ceiling;
+  P_AddThinker(ceiling.thinker);
+  P_AddActiveCeiling(ceiling);
+  return ceiling;
 }

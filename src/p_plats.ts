@@ -26,7 +26,7 @@ export const enum PlatType {
 }
 
 /** p_spec.h plat_e. */
-const enum PlatStatus { Up = 0, Down = 1, Waiting = 2, InStasis = 3 }
+export const enum PlatStatus { Up = 0, Down = 1, Waiting = 2, InStasis = 3 }
 
 export interface Plat {
   thinker: Thinker;
@@ -167,6 +167,7 @@ export function EV_DoPlat(line: PLine, type: PlatType, amount: number): boolean 
       type,
     };
     plat.thinker.tick = () => T_PlatRaise(plat);
+    plat.thinker.save = { kind: 'plat', data: plat };
     sec.specialData = plat;
     P_AddThinker(plat.thinker);
 
@@ -228,6 +229,24 @@ export function EV_DoPlat(line: PLine, type: PlatType, amount: number): boolean 
     P_AddActivePlat(plat);
   }
   return rtn;
+}
+
+/** Restore a saved platform/lift thinker (including in-stasis lifts). */
+export function P_RestorePlat(
+  sector: PSector,
+  fields: Omit<Plat, 'thinker' | 'sector'>,
+): Plat {
+  const plat: Plat = {
+    thinker: { removed: false, tick: null },
+    sector,
+    ...fields,
+  };
+  plat.thinker.tick = plat.status === PlatStatus.InStasis ? null : () => T_PlatRaise(plat);
+  plat.thinker.save = { kind: 'plat', data: plat };
+  sector.specialData = plat;
+  P_AddThinker(plat.thinker);
+  P_AddActivePlat(plat);
+  return plat;
 }
 
 // P_Random, injected to avoid an import cycle through p_spec.

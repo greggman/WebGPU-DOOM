@@ -8,8 +8,10 @@
 //   - OPL_ENABLE_STEREOEXT is OFF, so panpot / leftpan / rightpan / stereoext
 //     and the reg 0xD0 path are dropped. OPL_QUIRK_CHANNELSAMPLEDELAY is ON
 //     (that is its default when STEREOEXT is off), and is kept.
-//   - The write buffer / timing (OPL3_WriteRegBuffered) is dropped; we call
-//     OPL3_WriteReg immediately, exactly like the tools/oplref/oplref.c harness.
+//   - OPL3_WriteRegBuffered is exposed via writeBuffered() (used by MusicPlayer
+//     so key-off -> key-on transitions on stolen voices and 0-tick re-triggers
+//     advance at least OPL_WRITEBUF_DELAY OPL clocks, matching real hardware and
+//     Chocolate Doom); write() remains immediate for tools/oplvalidate.ts.
 //   - Output is mono: we take the LEFT channel (buf4[0]) like oplref.c, and
 //     convert the int16 result to Float32 by dividing by 32768.
 //
@@ -18,6 +20,8 @@
 /* eslint-disable @typescript-eslint/naming-convention */
 
 const RSM_FRAC = 10;
+const OPL_WRITEBUF_SIZE = 1024;
+const OPL_WRITEBUF_DELAY = 2;
 
 // Channel types
 const ch_2op = 0;
@@ -228,6 +232,11 @@ class Chip {
   samplecnt = 0;      // int32
   oldsamples = [0, 0, 0, 0]; // int16[4]
   samples = [0, 0, 0, 0];    // int16[4]
+  writebuf_samplecnt = 0;
+  writebuf_cur = 0;
+  writebuf_last = 0;
+  writebuf_lasttime = 0;
+  writebuf: { time: number; reg: number; data: number }[] = [];
 }
 
 // Dereference a Ptr.
@@ -913,7 +922,11 @@ function OPL3_ProcessSlot(slot: Slot): void {
 }
 
 // OPL_QUIRK_CHANNELSAMPLEDELAY is ON (STEREOEXT off).
-function OPL3_Generate4Ch(chip: Chip, buf4: number[]): void {
+function OPL3_Generate4Ch(
+  chip: Chip,
+  buf4: number[],
+  onWrite?: (reg: number, val: number) => void,
+): void {
   const mix = [0, 0];
 
   buf4[1] = OPL3_ClipSample(chip.mixbuff[1]);
@@ -999,15 +1012,29 @@ function OPL3_Generate4Ch(chip: Chip, buf4: number[]): void {
   }
 
   chip.eg_state ^= 1;
+
+  while (true) {
+    const wb = chip.writebuf[chip.writebuf_cur];
+    if (wb.time > chip.writebuf_samplecnt || !(wb.reg & 0x200)) break;
+    wb.reg &= 0x1ff;
+    if (onWrite) onWrite(wb.reg, wb.data);
+    OPL3_WriteReg(chip, wb.reg, wb.data);
+    chip.writebuf_cur = (chip.writebuf_cur + 1) % OPL_WRITEBUF_SIZE;
+  }
+  chip.writebuf_samplecnt++;
 }
 
-function OPL3_Generate4ChResampled(chip: Chip, buf4: number[]): void {
+function OPL3_Generate4ChResampled(
+  chip: Chip,
+  buf4: number[],
+  onWrite?: (reg: number, val: number) => void,
+): void {
   while (chip.samplecnt >= chip.rateratio) {
     chip.oldsamples[0] = chip.samples[0];
     chip.oldsamples[1] = chip.samples[1];
     chip.oldsamples[2] = chip.samples[2];
     chip.oldsamples[3] = chip.samples[3];
-    OPL3_Generate4Ch(chip, chip.samples);
+    OPL3_Generate4Ch(chip, chip.samples, onWrite);
     chip.samplecnt -= chip.rateratio;
   }
   buf4[0] = i16(Math.trunc((chip.oldsamples[0] * (chip.rateratio - chip.samplecnt)
@@ -1049,6 +1076,11 @@ function OPL3_Reset(chip: Chip, samplerate: number): void {
   chip.samplecnt = 0;
   chip.oldsamples = [0, 0, 0, 0];
   chip.samples = [0, 0, 0, 0];
+  chip.writebuf_samplecnt = 0;
+  chip.writebuf_cur = 0;
+  chip.writebuf_last = 0;
+  chip.writebuf_lasttime = 0;
+  chip.writebuf = Array.from({ length: OPL_WRITEBUF_SIZE }, () => ({ time: 0, reg: 0, data: 0 }));
 
   for (let slotnum = 0; slotnum < 36; slotnum++) {
     const slot = chip.slot[slotnum];
@@ -1168,6 +1200,34 @@ function OPL3_WriteReg(chip: Chip, reg: number, v: number): void {
   }
 }
 
+function OPL3_WriteRegBuffered(
+  chip: Chip,
+  reg: number,
+  v: number,
+  onWrite?: (reg: number, val: number) => void,
+): void {
+  const writebuf_last = chip.writebuf_last;
+  const wb = chip.writebuf[writebuf_last];
+
+  if (wb.reg & 0x200) {
+    const r = wb.reg & 0x1ff;
+    if (onWrite) onWrite(r, wb.data);
+    OPL3_WriteReg(chip, r, wb.data);
+    chip.writebuf_cur = (writebuf_last + 1) % OPL_WRITEBUF_SIZE;
+    chip.writebuf_samplecnt = wb.time;
+  }
+
+  wb.reg = (reg & 0x1ff) | 0x200;
+  wb.data = v & 0xff;
+  let time1 = chip.writebuf_lasttime + OPL_WRITEBUF_DELAY;
+  const time2 = chip.writebuf_samplecnt;
+  if (time1 < time2) time1 = time2;
+
+  wb.time = time1;
+  chip.writebuf_lasttime = time1;
+  chip.writebuf_last = (writebuf_last + 1) % OPL_WRITEBUF_SIZE;
+}
+
 // Drop-in replacement for the OPL2 class in src/opl2.ts. Same public surface:
 // constructor(outputRate), write(reg, val), generate(out), and the `capture`
 // hook used by the offline oplcap tool.
@@ -1183,17 +1243,28 @@ export class OPL3 {
     OPL3_Reset(this.chip, outputRate);
   }
 
-  /** Write one OPL register. 0x100+ addresses the second bank (voices 9..17). */
+  /** Write one OPL register immediately. 0x100+ addresses the second bank (voices 9..17). */
   write(reg: number, val: number): void {
     if (this.capture) this.capture.push({ t: this.sampleClock, reg, val });
     OPL3_WriteReg(this.chip, reg & 0x1ff, val & 0xff);
   }
 
+  /** Hardware-timed register write (Nuked-OPL3 OPL3_WriteRegBuffered, delay = 2 OPL clocks). */
+  writeBuffered(reg: number, val: number): void {
+    const onWrite = this.capture
+      ? (r: number, v: number): void => { this.capture!.push({ t: this.sampleClock, reg: r, val: v }); }
+      : undefined;
+    OPL3_WriteRegBuffered(this.chip, reg & 0x1ff, val & 0xff, onWrite);
+  }
+
   /** Fill a mono Float32 buffer at the output rate, using the LEFT channel. */
   generate(out: Float32Array): void {
+    const onWrite = this.capture
+      ? (r: number, v: number): void => { this.capture!.push({ t: this.sampleClock, reg: r, val: v }); }
+      : undefined;
     for (let i = 0; i < out.length; i++) {
+      OPL3_Generate4ChResampled(this.chip, this.buf4, onWrite);
       this.sampleClock++;
-      OPL3_Generate4ChResampled(this.chip, this.buf4);
       const s = this.buf4[0] / 32768; // left channel, int16 -> float
       out[i] = s < -1 ? -1 : s > 1 ? 1 : s;
     }

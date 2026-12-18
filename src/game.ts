@@ -16,7 +16,14 @@ import { S_ChangeMusic } from './s_sound.js';
 import { createAudio } from './sound.js';
 import { buildStatusBar, pspriteLump, drawText } from './st_stuff.js';
 import { Menu } from './m_menu.js';
+import { wireControlsUI, type ControlsUIHandle } from './controls-ui.js';
 import { G_LoadLevel, type LevelOptions } from './g_level.js';
+import {
+  InputState,
+  encodeWeaponChangeButton,
+  isTextInputTarget,
+  weaponSlotForGameplay,
+} from './g_input.js';
 import { P_InitSwitchList, P_ConsumeGeoDirty } from './p_switch.js';
 import { M_CheatKey, type CheatEnv } from './m_cheat.js';
 import { AM_Reveal } from './automap.js';
@@ -30,12 +37,6 @@ import type { PPlayer } from './p_local.js';
 import { P_Ticker, P_LevelTime } from './p_ticker.js';
 import { updateAnimTranslation } from './p_anim.js';
 import { FRACBITS, FRACUNIT } from './m_fixed.js';
-import { BT_ATTACK, BT_USE } from './p_user.js';
-import {
-  encodeWeaponChangeButton,
-  isTextInputTarget,
-  weaponSlotForGameplay,
-} from './g_input.js';
 import { sprNames, states, mobjInfo } from './info.js';
 import { SPRITE_FLOATS, type Renderer } from './renderer.js';
 import { SID_ENEMY, SID_POWERUP, SID_EFFECT, SID_WEAPON } from './spriteid.js';
@@ -56,11 +57,6 @@ const PAR_E1 = [30, 75, 120, 90, 90, 165, 105, 30, 135];
 
 /** Vanilla's field of view is 90 degrees horizontal. */
 const FOV_X = Math.PI / 2;
-/** g_game.c forwardmove[1] / sidemove[1] — the run speeds. */
-const FORWARD_RUN = 50;
-const SIDE_RUN = 40;
-/** g_game.c angleturn[] — BAM per tic, as the high byte the ticcmd stores. */
-const TURN_SPEED = 640;
 
 /**
  * PLAYPAL row for the screen tint. v_video.c: pain flashes red (rows 1-8),
@@ -346,10 +342,11 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     return `E${ep}M${map + 1}`;
   }
 
-  // Options state the menu drives.
+  // Options state the in-game menu and top web UI drive.
   let messagesEnabled = true;
   let statusBarVisible = true;
   let mouseFactor = 8; // mouse-look pixels->turn; the sensitivity slider scales it
+  const input = new InputState();
   const menu = new Menu({
     newGame: (chosen) => {
       skill = chosen;
@@ -365,8 +362,20 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     setMouseSens: (v) => { mouseFactor = (8 * (v + 1)) / 6; }, // slider 5 -> the old fixed 8
   });
 
+  let controlsUi: ControlsUIHandle | null = null;
+  controlsUi = wireControlsUI(canvas, {
+    getState: () => ({ alwaysRun: input.alwaysRun }),
+    setAlwaysRun: (on) => {
+      input.setAlwaysRun(on);
+      controlsUi?.sync();
+    },
+    resetDefaults: () => {
+      input.setAlwaysRun(false);
+      controlsUi?.sync();
+    },
+  });
+
   // --- input ---------------------------------------------------------------
-  const keys = new Set<string>();
   // Latched weapon-slot request (0..6 from Digit1..Digit7), drained on the next
   // 35Hz buildTicCmd() so quick taps shorter than one tic are never dropped and
   // holding 1 or 3 does not oscillate between fist/chainsaw or shotgun/SSG.
@@ -375,6 +384,12 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   // Death respawns on USE (p_user.c P_DeathThink), never on fire — so dying with
   // the trigger held doesn't instantly restart before you see what happened.
   const RESTART = new Set(['Space', 'Enter', 'KeyE']);
+  const FREECAM_KEYS = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'ShiftLeft', 'ShiftRight'];
+  const clearHeldInput = (): void => {
+    input.clearHeld();
+    pendingWeaponSlot = null;
+    for (const code of FREECAM_KEYS) freeCam.key(code, false);
+  };
   // Level warp (idclev) and music change (idmus) for the cheat matcher.
   const cheatEnv: CheatEnv = {
     warp: (ep, map) => {
@@ -390,7 +405,13 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     if (isTextInputTarget(e.target)) return;
     audio.unlock(); // browsers only allow audio to start from a user gesture
     // Backtick toggles the console; while open it captures all typing.
-    if (e.code === 'Backquote') { consoleOpen = !consoleOpen; consoleText = ''; pendingWeaponSlot = null; e.preventDefault(); return; }
+    if (e.code === 'Backquote') {
+      consoleOpen = !consoleOpen;
+      consoleText = '';
+      if (consoleOpen) clearHeldInput();
+      e.preventDefault();
+      return;
+    }
     if (consoleOpen) {
       if (e.code === 'Enter') { runConsole(consoleText); consoleText = ''; }
       else if (e.code === 'Backspace') consoleText = consoleText.slice(0, -1);
@@ -435,16 +456,15 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       pendingWeaponSlot = weaponSlot;
       e.preventDefault();
     }
-    keys.add(e.code);
+    input.keyDown(e.code);
     if (e.code === 'Space') e.preventDefault();
   });
-  addEventListener('keyup', (e) => { freeCam.key(e.code, false); keys.delete(e.code); });
-  addEventListener('blur', () => { pendingWeaponSlot = null; });
+  addEventListener('keyup', (e) => { freeCam.key(e.code, false); input.keyUp(e.code); });
+  addEventListener('blur', clearHeldInput);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) clearHeldInput(); });
   // Left mouse fires; it ALSO grabs the pointer on first click. Right mouse
   // uses (matching DOOM's mouse2 = use). Track the button state and drain it in
   // buildTicCmd, same as the keyboard.
-  let mouseFire = false;
-  let mouseUse = false;
   canvas.addEventListener('mousedown', async (e) => {
     if (isTextInputTarget(document.activeElement)) (document.activeElement as HTMLElement).blur();
     audio.unlock();
@@ -455,52 +475,31 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       catch { canvas.requestPointerLock(); }
       return; // the grabbing click doesn't also fire
     }
-    if (e.button === 0) mouseFire = true;
-    if (e.button === 2) mouseUse = true;
+    input.setMouseButton(e.button, true);
   });
   addEventListener('mouseup', (e) => {
-    if (e.button === 0) mouseFire = false;
-    if (e.button === 2) mouseUse = false;
+    input.setMouseButton(e.button, false);
   });
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
   // Mouse turn accumulates between tics, then drains into the ticcmd — the sim
   // only sees input 35 times a second regardless of mouse polling rate.
-  let mouseTurn = 0;
   const SPIKE_PX = 200;
   addEventListener('mousemove', (e) => {
     if (document.pointerLockElement !== canvas) return;
     if (Math.abs(e.movementX) > SPIKE_PX) return; // cursor warp, not a hand
     if (freeCam.active) { freeCam.mouse(e.movementX, e.movementY); return; }
-    mouseTurn -= e.movementX * mouseFactor;
+    input.addMouseTurn(-e.movementX * mouseFactor);
   });
 
   /** g_game.c G_BuildTiccmd. */
   function buildTicCmd(): void {
-    const cmd = cur.level.player.cmd;
-    cmd.forwardMove = 0;
-    cmd.sideMove = 0;
-    cmd.angleTurn = 0;
-    cmd.buttons = 0;
-    if (freeCam.active) { mouseTurn = 0; pendingWeaponSlot = null; return; } // player idles while the free camera flies
-
-    if (keys.has('KeyW') || keys.has('ArrowUp')) cmd.forwardMove += FORWARD_RUN;
-    if (keys.has('KeyS') || keys.has('ArrowDown')) cmd.forwardMove -= FORWARD_RUN;
-    if (keys.has('KeyD')) cmd.sideMove += SIDE_RUN;
-    if (keys.has('KeyA')) cmd.sideMove -= SIDE_RUN;
-    if (keys.has('ArrowLeft')) cmd.angleTurn += TURN_SPEED;
-    if (keys.has('ArrowRight')) cmd.angleTurn -= TURN_SPEED;
-    if (keys.has('Space') || keys.has('KeyE') || mouseUse) cmd.buttons |= BT_USE;
-    if (keys.has('ControlLeft') || mouseFire) cmd.buttons |= BT_ATTACK;
-    if (pendingWeaponSlot !== null) {
-      cmd.buttons |= encodeWeaponChangeButton(pendingWeaponSlot);
+    if (freeCam.active) { pendingWeaponSlot = null; }
+    input.buildTicCmd(cur.level.player.cmd, freeCam.active);
+    if (!freeCam.active && pendingWeaponSlot !== null) {
+      cur.level.player.cmd.buttons |= encodeWeaponChangeButton(pendingWeaponSlot);
       pendingWeaponSlot = null;
     }
-
-    // Drain accumulated mouse motion. angleturn is a signed short in vanilla.
-    const t = Math.max(-32768, Math.min(32767, Math.round(mouseTurn)));
-    cmd.angleTurn += t;
-    mouseTurn = 0;
   }
 
   // --- moving sectors ------------------------------------------------------

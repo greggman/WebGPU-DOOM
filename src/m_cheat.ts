@@ -5,16 +5,23 @@
 
 import { MF, WP } from './info.js';
 import { P_GivePower } from './p_inter.js';
-import type { PPlayer } from './p_local.js';
+import { SK_MEDIUM, SK_NIGHTMARE, type PPlayer } from './p_local.js';
 
 export interface CheatEnv {
   warp?: (episode: number, map: number) => void;
   music?: (name: string) => void;
   revealMap?: () => void; // iddt
+  /** Current gameskill (0..4). Nightmare! disables gameplay cheats as in vanilla DOOM. */
+  skill?: () => number;
 }
 
 const buf: string[] = [];
 const MAXLEN = 10;
+
+/** Clear the rolling cheat key buffer (useful for tests or level resets). */
+export function M_ResetCheatBuffer(): void {
+  buf.length = 0;
+}
 
 function giveArsenal(player: PPlayer, keys: boolean): void {
   player.armorPoints = 200;
@@ -33,6 +40,22 @@ export function M_CheatKey(ch: string, player: PPlayer, env: CheatEnv): void {
   const s = buf.join('');
   const say = (m: string): void => { player.message = m; };
   const mo = player.mo;
+
+  // Vanilla DOS DOOM 1.9 / Chocolate Doom (st_stuff.c & am_map.c):
+  // In Nightmare! (sk_nightmare), only idclev and iddt remain enabled;
+  // all gameplay cheats (iddqd, idkfa, idfa, idclip/idspispopd, idchoppers,
+  // idbehold*, idmypos, idmus) are disabled.
+  if (s.endsWith('iddt')) {
+    env.revealMap?.(); // toggles thing markers on the automap
+    return;
+  }
+  const clev = s.match(/idclev(\d)(\d)$/);
+  if (clev) {
+    env.warp?.(Number(clev[1]), Number(clev[2]));
+    return;
+  }
+
+  if ((env.skill?.() ?? SK_MEDIUM) === SK_NIGHTMARE) return;
 
   if (s.endsWith('iddqd')) {
     player.cheatGod = !player.cheatGod;
@@ -56,15 +79,11 @@ export function M_CheatKey(ch: string, player: PPlayer, env: CheatEnv): void {
     say('CHAINSAW');
   } else if (s.endsWith('idmypos')) {
     if (mo) say(`X ${mo.x >> 16}  Y ${mo.y >> 16}  ANGLE ${Math.round((mo.angle >>> 0) / 4294967296 * 360)}`);
-  } else if (s.endsWith('iddt')) {
-    env.revealMap?.(); // toggles thing markers on the automap
   } else {
     let m: RegExpMatchArray | null;
     if ((m = s.match(/idbehold([vsiral])$/))) {
       P_GivePower(player, 'vsiral'.indexOf(m[1]));
       say('POWERUP');
-    } else if ((m = s.match(/idclev(\d)(\d)$/))) {
-      env.warp?.(Number(m[1]), Number(m[2]));
     } else if ((m = s.match(/idmus(\d)(\d)$/))) {
       env.music?.(`D_E${m[1]}M${m[2]}`);
       say('MUSIC CHANGED');

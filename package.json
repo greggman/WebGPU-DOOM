@@ -28,6 +28,7 @@
     "demotrace": "esbuild tools/demotrace.ts --bundle --platform=node --format=esm --outfile=.demotrace.mjs --log-level=error && node .demotrace.mjs",
     "test:input": "esbuild tools/input-cheats-test.ts --bundle --platform=node --format=esm --log-level=error | node --input-type=module",
     "gen": "node tools/gen-info.js && node tools/gen-tables.js",
+    "gen:bundles": "node tools/gen-texture-bundles.js",
     "musictest": "esbuild tools/musictest.ts --bundle --platform=node --format=esm --outfile=.musictest.mjs --log-level=error && node .musictest.mjs",
     "menutest": "esbuild tools/menutest.ts --bundle --platform=node --format=esm --log-level=error | node --input-type=module",
     "oplcap": "esbuild tools/oplcap.ts --bundle --platform=node --format=esm --outfile=.oplcap.mjs --log-level=error && node .oplcap.mjs",

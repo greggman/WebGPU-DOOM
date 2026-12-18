@@ -20,11 +20,16 @@ import {
   type RenderPackControl,
   type RenderPackState,
 } from './render-packs.js';
+import { AssetFetchGate, defaultAssetFetchGate } from './asset-fetch.js';
 
 /** Optional DOM injection for tests (defaults to the page's `document`). */
 export interface RenderPackUIEnv {
   document?: Document;
+  /** Asset-fetch gate consulted for the "rate limited" status (defaults to the page-wide gate). */
+  assetGate?: AssetFetchGate;
 }
+
+export const RATE_LIMITED_HINT = 'The server is rate limiting this visitor (HTTP 429); please try again in a minute.';
 
 export function wireRenderPackSelector(
   canvas: HTMLCanvasElement,
@@ -33,6 +38,7 @@ export function wireRenderPackSelector(
   env?: RenderPackUIEnv,
 ): HTMLSelectElement {
   const doc = env?.document ?? document;
+  const assetGate = env?.assetGate ?? defaultAssetFetchGate;
   let sel = doc.querySelector<HTMLSelectElement>('#render-pack');
   let statusEl = doc.querySelector<HTMLElement>('#render-pack-status');
   let container: HTMLElement | null = sel?.closest('.c-pack') ?? null;
@@ -121,7 +127,10 @@ export function wireRenderPackSelector(
 
     sel!.dataset.state = state.status;
     sel!.dataset.pack = state.activeId;
-    sel!.title = state.error ?? state.activePack.description;
+    // A pack switch that failed while the edge is rate limiting us (asset-fetch breaker
+    // open) is a transient, retryable condition — say so instead of a bare "Unavailable".
+    const rateLimited = state.status === 'error' && assetGate.rateLimited;
+    sel!.title = rateLimited && state.error ? `${state.error} — ${RATE_LIMITED_HINT}` : (state.error ?? state.activePack.description);
 
     if (statusEl) {
       if (state.status === 'loading') {
@@ -129,7 +138,7 @@ export function wireRenderPackSelector(
         statusEl.style.color = '#9ecbff';
         statusEl.style.display = '';
       } else if (state.status === 'error') {
-        statusEl.textContent = 'Unavailable';
+        statusEl.textContent = rateLimited ? 'Rate limited' : 'Unavailable';
         statusEl.style.color = '#ff8b8b';
         statusEl.style.display = '';
       } else {
@@ -183,6 +192,9 @@ export function wireRenderPackSelector(
     const chosen = sel!.value;
     sel!.blur();
     canvas.focus();
+    // A deliberate pack change always gets one fresh network attempt, even while the
+    // breaker is still open from an earlier rate-limited switch (one request, not 1,700).
+    assetGate.reset();
     void packs.select(chosen).then((ok) => {
       if (ok) {
         onStatusMessage?.(`RENDER PACK: ${packs.activePack.label.toUpperCase()}`);
@@ -194,7 +206,7 @@ export function wireRenderPackSelector(
         const qs = q.toString();
         history.replaceState(null, '', qs ? `?${qs}` : location.pathname);
       } else {
-        onStatusMessage?.('RENDER PACK UNAVAILABLE');
+        onStatusMessage?.(assetGate.rateLimited ? 'RENDER PACK RATE LIMITED - RETRY SHORTLY' : 'RENDER PACK UNAVAILABLE');
       }
     });
   });

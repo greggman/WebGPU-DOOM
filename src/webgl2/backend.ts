@@ -9,13 +9,17 @@
 import { createProgram, dataTexture2D } from './glutil.js';
 import { createWebGL2Wipe } from './wipe.js';
 import { createAutomap } from './automap.js';
+import { automapLumps } from '../am_map.js';
 import type { WebGL2PostProcessFactory } from './postprocess.js';
-import { decodePatch, type IndexedImage } from '../patch.js';
+import { decodePatch, decodeFlat, type IndexedImage } from '../patch.js';
+import { buildPaletteRGBA } from '../palette.js';
 import { spriteTextures } from '../things.js';
 import { initSpriteDefs } from '../sprites.js';
 import { statusBarLumps, weaponSpriteLumps, fontLumps } from '../st_stuff.js';
 import { menuLumps } from '../m_menu.js';
 import { wiLumps } from '../wi_stuff.js';
+import { finaleLumps, finaleFlats } from '../f_finale.js';
+import { borderLumps, borderFlats } from '../viewborder.js';
 import type { Wad } from '../wad.js';
 import type { Texture } from '../textures.js';
 import { vertexStride, type LevelGeometry } from '../level.js';
@@ -192,8 +196,7 @@ export function createWebGL2Backend(
 
   const playpal = wad.lump('PLAYPAL'), colormap = wad.lump('COLORMAP');
   const palRows = Math.floor(playpal.length / (256 * 3));
-  const rgba = new Uint8Array(256 * palRows * 4);
-  for (let i = 0; i < 256 * palRows; i++) { rgba[i * 4] = playpal[i * 3]; rgba[i * 4 + 1] = playpal[i * 3 + 1]; rgba[i * 4 + 2] = playpal[i * 3 + 2]; rgba[i * 4 + 3] = 255; }
+  const rgba = buildPaletteRGBA(playpal, 0, palRows);
   const palTex = dataTexture2D(gl, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, 256, palRows, rgba);
   const cmapRows = Math.floor(colormap.length / 256);
   const cmapTex = dataTexture2D(gl, gl.R8UI, gl.RED_INTEGER, gl.UNSIGNED_BYTE, 256, cmapRows, colormap.subarray(0, 256 * cmapRows));
@@ -205,7 +208,7 @@ export function createWebGL2Backend(
   const U = (p: WebGLProgram, n: string): WebGLUniformLocation | null => gl.getUniformLocation(p, n);
 
   const wipe = createWebGL2Wipe(gl);
-  const automapCtl = createAutomap(gl);
+  const automapCtl = createAutomap(gl, gb);
   const postprocess = opts.postProcessFactory ? opts.postProcessFactory(gl) : null;
 
   // Sprites: shared for every level, decode once (same as the WebGPU backend).
@@ -217,13 +220,32 @@ export function createWebGL2Backend(
   let lastMvp: Float32Array = new Float32Array(16);
   let lastPalRow = 0, lastFixed = -1, lastExtra = 0;
 
-  // HUD atlas: decode every UI patch into its own 2D array.
-  const hudNames = ['TITLEPIC', 'CREDIT', ...statusBarLumps(), ...weaponSpriteLumps(), ...menuLumps(), ...fontLumps(), ...wiLumps()]
-    .filter((n) => wad.checkNumForName(n) >= 0);
+  // HUD atlas: decode every UI patch (plus 64x64 flats for finale/borders) into its own 2D array.
+  const hudPatchCandidates = [
+    'TITLEPIC', 'CREDIT', 'HELP1', 'HELP2', 'HELP',
+    ...statusBarLumps(), ...weaponSpriteLumps(), ...menuLumps(),
+    ...fontLumps(), ...wiLumps(), ...finaleLumps(), ...borderLumps(), ...automapLumps(),
+  ];
+  const hudFlatCandidates = [...finaleFlats(), ...borderFlats()];
   const patchOf = new Map<string, IndexedImage>();
   const hudLayerOf = new Map<string, number>();
   { let hw = 1, hh = 1;
-    const imgs = hudNames.map((n) => { const img = decodePatch(wad.lump(n)); hw = Math.max(hw, img.width); hh = Math.max(hh, img.height); return { n, img }; });
+    const seen = new Set<string>();
+    const imgs: { n: string; img: IndexedImage }[] = [];
+    for (const n of hudPatchCandidates) {
+      if (seen.has(n) || wad.checkNumForName(n) < 0) continue;
+      seen.add(n);
+      const img = decodePatch(wad.lump(n));
+      hw = Math.max(hw, img.width); hh = Math.max(hh, img.height);
+      imgs.push({ n, img });
+    }
+    for (const n of hudFlatCandidates) {
+      if (seen.has(n) || wad.checkNumForName(n) < 0) continue;
+      seen.add(n);
+      const img = decodeFlat(wad.lump(n));
+      hw = Math.max(hw, img.width); hh = Math.max(hh, img.height);
+      imgs.push({ n, img });
+    }
     const hudAtlas = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D_ARRAY, hudAtlas);
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RG8UI, hw, hh, imgs.length);
@@ -354,6 +376,26 @@ export function createWebGL2Backend(
       gl.bindVertexArray(worldVao); gl.bindBuffer(gl.ARRAY_BUFFER, worldVbo);
       gl.bufferData(gl.ARRAY_BUFFER, geo.vertices, gl.STATIC_DRAW); gl.bindVertexArray(null);
     },
+    setGamma(level) {
+      const gRgba = buildPaletteRGBA(playpal, level, palRows);
+      gl.bindTexture(gl.TEXTURE_2D, palTex);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, palRows, gl.RGBA, gl.UNSIGNED_BYTE, gRgba);
+    },
+    setViewRect(vx, vy, vw, vh) {
+      if (width <= 0 || height <= 0) return;
+      const x0 = Math.max(0, Math.min(width - 1, Math.round((vx / 320) * width)));
+      const y0 = Math.max(0, Math.min(height - 1, Math.round((vy / 200) * height)));
+      const x1 = Math.max(x0 + 1, Math.min(width, Math.round(((vx + vw) / 320) * width)));
+      const y1 = Math.max(y0 + 1, Math.min(height, Math.round(((vy + vh) / 200) * height)));
+      const glY = height - y1;
+      gl.enable(gl.SCISSOR_TEST);
+      gl.viewport(x0, glY, x1 - x0, y1 - y0);
+      gl.scissor(x0, glY, x1 - x0, y1 - y0);
+    },
+    resetViewRect() {
+      gl.disable(gl.SCISSOR_TEST);
+      gl.viewport(0, 0, width, height);
+    },
     isMelting: () => wipe.melting(),
     requestWipe: () => wipe.request(),
     beginFrame(clearMagenta) {
@@ -366,6 +408,7 @@ export function createWebGL2Backend(
       } else {
         wipe.beginScene(); // binds the offscreen target + snapshots the old screen
       }
+      gl.disable(gl.SCISSOR_TEST);
       gl.viewport(0, 0, width, height);
       gl.disable(gl.BLEND);
       gl.depthMask(true);

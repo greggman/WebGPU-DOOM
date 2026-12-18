@@ -8,7 +8,9 @@ import type { DoomMap } from './map.js';
 import { buildSubsectorPolys, subsectorSector } from './geometry.js';
 import { loadTextures, type Texture } from './textures.js';
 import { ML_DONTPEGTOP, ML_DONTPEGBOTTOM } from './map.js';
+import { FRACUNIT } from './m_fixed.js';
 import { resolveAnims, type LayerAnim } from './p_anim.js';
+import { LIGHT_MOD_FLAT, wallFakeContrast } from './lighting.js';
 import {
   classifySurfaces, switchTextures, packSurface, SPC_MOVING, SPC_SWITCH, SPC_FLOOR_ONLY,
   SURF_FLOOR, SURF_CEILING, SURF_WALL_UPPER, SURF_WALL_MIDDLE, SURF_WALL_LOWER, SURF_WALL_SOLID,
@@ -28,15 +30,15 @@ import {
 export const mapYToWorldZ = (y: number): number => -y;
 
 /**
- * Bytes per world vertex: pos.xyz, uv.xy, sector, layer — plus the packed
- * surface meta (surfaceid.ts) in G-buffer builds, which is the only consumer.
- * Both backends build their vertex layout from this, so the layout is described
- * in exactly one place.
+ * Bytes per world vertex: pos.xyz, uv.xy, sector, layer, lightMod — plus the
+ * packed surface meta (surfaceid.ts) in G-buffer builds, which is the only
+ * consumer. Both backends build their vertex layout from this, so the layout
+ * is described in exactly one place.
  */
-export const vertexStride = (surfaceMeta: boolean): number => (surfaceMeta ? 32 : 28);
+export const vertexStride = (surfaceMeta: boolean): number => (surfaceMeta ? 36 : 32);
 
 export interface LevelGeometry {
-  /** pos.xyz, uv.xy, sector, layer [, surface meta] — vertexStride() bytes. */
+  /** pos.xyz, uv.xy, sector, layer, lightMod [, surface meta] — vertexStride() bytes. */
   vertices: Float32Array<ArrayBuffer>;
   count: number;
   /** Every texture referenced, in layer order. */
@@ -70,6 +72,13 @@ function flatToTexture(name: string, lump: Uint8Array): Texture {
   return { name, width: 64, height: 64, data, masked: false, leftOffset: 0, topOffset: 0 };
 }
 
+/** Switch partner: SW1* <-> SW2*, matching p_switch.ts P_InitSwitchList. */
+function switchPartner(name: string): string | null {
+  if (name.startsWith('SW1')) return 'SW2' + name.slice(3);
+  if (name.startsWith('SW2')) return 'SW1' + name.slice(3);
+  return null;
+}
+
 /**
  * Build the level's triangles. `wallTex` is passed in rather than loaded here:
  * compositing 125 textures costs ~10ms and must not be repeated when geometry
@@ -77,7 +86,9 @@ function flatToTexture(name: string, lump: Uint8Array): Texture {
  */
 interface GeoCache {
   textures: Texture[];
-  layerOf: Map<string, number>;
+  /** Separate namespaces: flats (64x64) and walls (e.g. STEP1/STEP2 32x8) can share names. */
+  flatLayerOf: Map<string, number>;
+  wallLayerOf: Map<string, number>;
   cells: ReturnType<typeof buildSubsectorPolys>;
   skyLayer: number;
   anims: LayerAnim[];
@@ -99,36 +110,54 @@ const geoCache = new WeakMap<DoomMap, GeoCache>();
 
 function buildGeoCache(wad: Wad, map: DoomMap, wallTex: Map<string, Texture>, surfaceMeta: boolean): GeoCache {
   const textures: Texture[] = [];
-  const layerOf = new Map<string, number>();
-  const layerFor = (t: Texture): number => {
-    let l = layerOf.get(t.name);
-    if (l === undefined) { l = textures.length; textures.push(t); layerOf.set(t.name, l); }
+  const flatLayerOf = new Map<string, number>();
+  const wallLayerOf = new Map<string, number>();
+  const registerLayer = (table: Map<string, number>, t: Texture): number => {
+    let l = table.get(t.name);
+    if (l === undefined) { l = textures.length; textures.push(t); table.set(t.name, l); }
     return l;
   };
+  const flatLayerFor = (pic: string): number => {
+    const existing = flatLayerOf.get(pic);
+    if (existing !== undefined) return existing;
+    if (pic === 'F_SKY1' || wad.checkNumForName(pic) < 0) return -1;
+    return registerLayer(flatLayerOf, flatToTexture(pic, wad.lump(pic)));
+  };
+  const wallLayerFor = (t: Texture): number => registerLayer(wallLayerOf, t);
 
   // Stable texture->layer assignment: register EVERY texture the level references
   // in a fixed order that does NOT depend on which geometry is currently visible.
   // Load-bearing — the atlas uploads ONCE but geometry rebuilds when a sector
   // moves; encounter-order layers would shift as a door reveals wall quads and
   // point the stale atlas at the wrong texture ("wrong until the door closes").
+  //
+  // Flats and walls live in separate layer tables because DOOM keeps flat lumps
+  // and TEXTURE1/2 wall textures in disjoint namespaces (STEP1 and STEP2 exist
+  // in both as 64x64 floor flats and 32x8 stair-riser wall textures).
   for (const sec of map.sectors) {
-    for (const pic of [sec.floorPic, sec.ceilingPic]) {
-      if (pic === 'F_SKY1' || layerOf.has(pic) || wad.checkNumForName(pic) < 0) continue;
-      layerFor(flatToTexture(pic, wad.lump(pic)));
-    }
+    flatLayerFor(sec.floorPic);
+    flatLayerFor(sec.ceilingPic);
   }
   for (const side of map.sideDefs) {
     for (const name of [side.topTexture, side.bottomTexture, side.midTexture]) {
-      if (name === '-' || layerOf.has(name)) continue;
+      if (name === '-') continue;
       const t = wallTex.get(name);
-      if (t) layerFor(t);
+      if (!t) continue;
+      wallLayerFor(t);
+      // Pre-register the SW1<->SW2 partner so activating a switch never misses
+      // the atlas on geometry rebuild (missing layer -> NaN -> layer 0 flat).
+      const partner = switchPartner(name);
+      if (partner) {
+        const pt = wallTex.get(partner);
+        if (pt) wallLayerFor(pt);
+      }
     }
   }
   // The sky is drawn by a full-screen pass, so no sidedef claims its layer.
   const skyName = skyTextureName(map.name);
   const skyTex = wallTex.get(skyName) ?? wallTex.get('SKY1');
   if (!skyTex) throw new Error(`no sky texture (${skyName})`);
-  const skyLayer = layerFor(skyTex);
+  const skyLayer = wallLayerFor(skyTex);
 
   // Animated surfaces: whenever the level uses ANY frame of an animation, force
   // its whole frame sequence into the atlas (only the base frame is normally
@@ -137,16 +166,20 @@ function buildGeoCache(wad: Wad, map: DoomMap, wallTex: Map<string, Texture>, su
   // flattranslation[]/texturetranslation[].
   const anims: LayerAnim[] = [];
   for (const anim of resolveAnims(wad, [...wallTex.keys()])) {
-    if (!anim.names.some((n) => layerOf.has(n))) continue; // no surface uses it
+    const table = anim.istexture ? wallLayerOf : flatLayerOf;
+    if (!anim.names.some((n) => table.has(n))) continue; // no surface uses it
     const layers = anim.names.map((n) => {
-      const tex = anim.istexture ? wallTex.get(n) : flatToTexture(n, wad.lump(n));
-      return tex ? layerFor(tex) : -1;
+      if (anim.istexture) {
+        const tex = wallTex.get(n);
+        return tex ? wallLayerFor(tex) : -1;
+      }
+      return flatLayerFor(n);
     });
     if (layers.every((l) => l >= 0)) anims.push({ layers, speed: anim.speed });
   }
 
   const cache: GeoCache = {
-    textures, layerOf, cells: buildSubsectorPolys(map), skyLayer, anims,
+    textures, flatLayerOf, wallLayerOf, cells: buildSubsectorPolys(map), skyLayer, anims,
     scratch: new Float32Array(1 << 17),
     surfaces: surfaceMeta ? classifySurfaces(map) : null,
     switches: surfaceMeta ? switchTextures(wallTex.keys()) : new Set(),
@@ -167,13 +200,17 @@ export function buildLevelGeometry(
   surfaceMeta = false,
 ): LevelGeometry {
   const cache = geoCache.get(map) ?? buildGeoCache(wad, map, wallTex, surfaceMeta);
-  const { textures, layerOf, cells, skyLayer, anims, surfaces, switches } = cache;
+  const { textures, flatLayerOf, wallLayerOf, cells, skyLayer, anims, surfaces, switches } = cache;
 
-  // 7 floats, or 8 with the packed surface meta the G-buffer builds consume.
+  // 8 floats, or 9 with the packed surface meta the G-buffer builds consume.
   const F = vertexStride(surfaceMeta) / 4;
   let scratch = cache.scratch;
   let n = 0;
-  const vert = (x: number, y: number, z: number, u: number, v: number, light: number, layer: number, meta: number): void => {
+  const vert = (
+    x: number, y: number, z: number,
+    u: number, v: number,
+    light: number, layer: number, lightMod: number, meta: number,
+  ): void => {
     if (n + F > scratch.length) {
       const grown = new Float32Array(scratch.length * 2);
       grown.set(scratch);
@@ -181,7 +218,8 @@ export function buildLevelGeometry(
     }
     scratch[n] = x; scratch[n + 1] = y; scratch[n + 2] = z;
     scratch[n + 3] = u; scratch[n + 4] = v; scratch[n + 5] = light; scratch[n + 6] = layer;
-    if (surfaceMeta) scratch[n + 7] = meta;
+    scratch[n + 7] = lightMod;
+    if (surfaceMeta) scratch[n + 8] = meta;
     n += F;
   };
 
@@ -202,17 +240,20 @@ export function buildLevelGeometry(
       // you stand on, so it drops damage/secret (see SPC_FLOOR_ONLY).
       [sec.ceilingPic, sec.ceilingHeight, true, SURF_CEILING, secFlags & ~SPC_FLOOR_ONLY],
     ] as const) {
-      if (pic === 'F_SKY1' || wad.checkNumForName(pic) < 0) continue;
-      const layer = layerOf.get(pic)!; // pre-registered by buildGeoCache
+      if (pic === 'F_SKY1') continue;
+      const layer = flatLayerOf.get(pic); // pre-registered by buildGeoCache
+      if (layer === undefined) continue;
       const meta = packSurface(kind, flags);
 
       // The cell is convex by construction, so a fan needs no triangulator.
       for (let k = 1; k < poly.length - 1; k++) {
         const tri = flip ? [poly[k + 1], poly[k], poly[0]] : [poly[0], poly[k], poly[k + 1]];
-        // UVs stay in MAP space — flats are aligned to the map grid, not the
-        // world axes, so the negation must not reach them.
+        // r_plane.c R_MapPlane: ds_xfrac = map_x, ds_yfrac = -map_y, so flat
+        // rows advance southward (increasing world Z = -p.y), keeping flats
+        // right-side up when viewed facing North.
         for (const p of tri) {
-          vert(p.x, height, mapYToWorldZ(p.y), p.x / 64, p.y / 64, light, layer, meta);
+          const z = mapYToWorldZ(p.y);
+          vert(p.x, height, z, p.x / 64, z / 64, light, layer, LIGHT_MOD_FLAT, meta);
         }
       }
     }
@@ -237,6 +278,8 @@ export function buildLevelGeometry(
     if (segLen === 0) continue;
 
     const light = front.sector; // sector index; shader resolves live light
+    // r_segs.c R_StoreWallRange: orthogonal fake contrast (-1 E/W, +1 N/S, 0 diag).
+    const lightMod = wallFakeContrast(a.x, a.y, b.x, b.y);
     // r_segs.c: u starts at the sidedef offset plus the seg's distance along
     // its linedef, then advances by world distance across the seg.
     const u0 = front.textureOffset + seg.offset;
@@ -257,7 +300,8 @@ export function buildLevelGeometry(
       if (topH <= botH) return;
       const t = wallTex.get(name);
       if (!t) return;
-      const layer = layerOf.get(t.name)!; // pre-registered by buildGeoCache
+      const layer = wallLayerOf.get(t.name); // pre-registered by buildGeoCache
+      if (layer === undefined) return;
       // A switch is per-QUAD, not per-line: only whichever of the three texture
       // slots wears the SW1/SW2 graphic is the thing you press.
       const meta = packSurface(kind, wallFlags | (switches.has(name) ? SPC_SWITCH : 0));
@@ -267,12 +311,12 @@ export function buildLevelGeometry(
 
       const az = mapYToWorldZ(a.y);
       const bz = mapYToWorldZ(b.y);
-      vert(a.x, topH, az, uL, vT, light, layer, meta);
-      vert(b.x, topH, bz, uR, vT, light, layer, meta);
-      vert(b.x, botH, bz, uR, vB, light, layer, meta);
-      vert(a.x, topH, az, uL, vT, light, layer, meta);
-      vert(b.x, botH, bz, uR, vB, light, layer, meta);
-      vert(a.x, botH, az, uL, vB, light, layer, meta);
+      vert(a.x, topH, az, uL, vT, light, layer, lightMod, meta);
+      vert(b.x, topH, bz, uR, vT, light, layer, lightMod, meta);
+      vert(b.x, botH, bz, uR, vB, light, layer, lightMod, meta);
+      vert(a.x, topH, az, uL, vT, light, layer, lightMod, meta);
+      vert(b.x, botH, bz, uR, vB, light, layer, lightMod, meta);
+      vert(a.x, botH, az, uL, vB, light, layer, lightMod, meta);
     };
 
     if (!backSec) {
@@ -316,24 +360,30 @@ export function buildLevelGeometry(
     }
 
     // Lower: front floor below back floor.
+    // r_segs.c R_StoreWallRange: when both ceilings are sky, vanilla sets
+    // worldtop = worldhigh (backSec.ceilingHeight) before computing
+    // rw_bottomtexturemid for ML_DONTPEGBOTTOM.
     if (frontSec.floorHeight < backSec.floorHeight && front.bottomTexture !== '-') {
       const t = wallTex.get(front.bottomTexture);
       if (t) {
-        const top = ld.flags & ML_DONTPEGBOTTOM ? frontSec.ceilingHeight : backSec.floorHeight;
+        const worldTop = skyBothSides ? backSec.ceilingHeight : frontSec.ceilingHeight;
+        const top = ld.flags & ML_DONTPEGBOTTOM ? worldTop : backSec.floorHeight;
         quad(front.bottomTexture, backSec.floorHeight, frontSec.floorHeight, top + front.rowOffset, SURF_WALL_LOWER);
       }
     }
 
     // Two-sided middle: grates and fences. Masked; the shader already discards
-    // on zero coverage, so it needs no separate pass.
+    // on zero coverage, so it needs no separate pass. Vanilla never tiles
+    // two-sided midtextures vertically: rowOffset shifts the single span
+    // [texTop - t.height, texTop], clamped within the opening [openBot, openTop].
     if (front.midTexture !== '-') {
       const t = wallTex.get(front.midTexture);
       if (t) {
         const openTop = Math.min(frontSec.ceilingHeight, backSec.ceilingHeight);
         const openBot = Math.max(frontSec.floorHeight, backSec.floorHeight);
-        const top = ld.flags & ML_DONTPEGBOTTOM ? openBot + t.height : openTop;
-        quad(front.midTexture, Math.min(openTop, top), Math.max(openBot, top - t.height),
-             top + front.rowOffset, SURF_WALL_MIDDLE);
+        const texTop = (ld.flags & ML_DONTPEGBOTTOM ? openBot + t.height : openTop) + front.rowOffset;
+        quad(front.midTexture, Math.min(openTop, texTop), Math.max(openBot, texTop - t.height),
+             texTop, SURF_WALL_MIDDLE);
       }
     }
   }
@@ -342,6 +392,39 @@ export function buildLevelGeometry(
     vertices: scratch.subarray(0, n) as Float32Array<ArrayBuffer>,
     count: n / F, textures, skyLayer, anims,
   };
+}
+
+export interface SyncSectorSource {
+  floorHeight: number;
+  ceilingHeight: number;
+  floorPic: string;
+  ceilingPic: string;
+}
+
+/**
+ * Mirror live playsim sector heights (fixed_t -> floating map units, preserving
+ * sub-unit motion on slow lifts/stairs) and dynamic floor/ceiling flat changes
+ * back into the renderer's DoomMap. Returns true if any sector changed.
+ */
+export function syncMapSectors(
+  simSectors: readonly SyncSectorSource[],
+  mapSectors: DoomMap['sectors'],
+): boolean {
+  let changed = false;
+  for (let i = 0; i < simSectors.length; i++) {
+    const s = simSectors[i];
+    const m = mapSectors[i];
+    const fh = s.floorHeight / FRACUNIT;
+    const ch = s.ceilingHeight / FRACUNIT;
+    if (m.floorHeight !== fh || m.ceilingHeight !== ch || m.floorPic !== s.floorPic || m.ceilingPic !== s.ceilingPic) {
+      m.floorHeight = fh;
+      m.ceilingHeight = ch;
+      m.floorPic = s.floorPic;
+      m.ceilingPic = s.ceilingPic;
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 /** Player 1 start (THINGS type 1). p_setup.c P_LoadThings. */

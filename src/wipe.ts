@@ -45,6 +45,8 @@ export interface Wipe {
   melting(): boolean;
   /** Render each frame's scene into this view instead of the swapchain. */
   sceneView(): GPUTextureView;
+  /** The underlying offscreen scene texture (for GPU-to-GPU snapshots, e.g. fuzz). */
+  sceneTexture(): GPUTexture;
   /** Recreate the offscreen targets after a canvas resize. */
   resize(w: number, h: number): void;
   /** Request a melt: the current scene becomes the "old" screen. */
@@ -106,6 +108,7 @@ export function createWipe(device: GPUDevice, format: GPUTextureFormat): Wipe {
   return {
     melting: () => active,
     sceneView: () => scene!.createView(),
+    sceneTexture: () => scene!,
     resize,
     request(): void { if (!active) { pending = true; melt.init(); } },
     capture(enc: GPUCommandEncoder): void {

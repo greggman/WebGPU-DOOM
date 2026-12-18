@@ -65,6 +65,18 @@ export function decodePatch(lump: Uint8Array): IndexedImage {
   return { width, height, data, leftOffset, topOffset };
 }
 
+/** Decode a 64x64 DOOM flat lump (4096 palette indices) into an opaque rg8uint image. */
+export function decodeFlat(lump: Uint8Array): IndexedImage {
+  const size = 64;
+  const data = new Uint8Array(size * size * 2);
+  const n = Math.min(size * size, lump.length);
+  for (let i = 0; i < n; i++) {
+    data[i * 2 + 0] = lump[i];
+    data[i * 2 + 1] = 255;
+  }
+  return { width: size, height: size, data, leftOffset: 0, topOffset: 0 };
+}
+
 export function createIndexedTexture(
   device: GPUDevice,
   img: IndexedImage,

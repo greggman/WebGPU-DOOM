@@ -7,7 +7,7 @@
 
 import { P_RunThinkers } from './p_tick.js';
 import { P_PlayerThink } from './p_user.js';
-import { P_PlayerInSpecialSector } from './p_spec.js';
+import { P_PlayerInSpecialSector, P_UpdateLineSpecials } from './p_spec.js';
 import { P_UpdateButtons } from './p_switch.js';
 import type { PPlayer } from './p_local.js';
 
@@ -17,6 +17,10 @@ export function P_ResetLevelTime(): void {
   levelTime = 0;
 }
 
+export function P_SetLevelTime(t: number): void {
+  levelTime = t | 0;
+}
+
 export function P_LevelTime(): number {
   return levelTime;
 }
@@ -24,16 +28,14 @@ export function P_LevelTime(): number {
 export function P_Ticker(players: PPlayer[]): void {
   for (const p of players) {
     P_PlayerThink(p, levelTime);
-    // Damage floors and secrets are checked AFTER the player moves, so you're
-    // scored against the sector you ended the tic in.
-    if (p.state !== 1 /* PST_DEAD */) P_PlayerInSpecialSector(p, levelTime);
   }
 
   P_RunThinkers();
 
-  // P_UpdateSpecials: switch-button timers flip repeatable switches back.
-  // (Texture animation and P_RespawnSpecials still land here too.)
+  // P_UpdateSpecials: switch-button timers flip repeatable switches back, and
+  // special-48 scrolling walls advance 1px/tic left.
   P_UpdateButtons();
+  P_UpdateLineSpecials();
 
   levelTime++;
 }

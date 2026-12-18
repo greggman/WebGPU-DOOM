@@ -1,21 +1,14 @@
-// Line specials. Ported from linuxdoom-1.10/p_spec.c (P_UseSpecialLine).
-//
-// Only the door specials are wired so far — enough to get through a level.
-// Floors, lifts, crushers, lights, teleports and the exit all dispatch from the
-// same switch and land here as they're ported.
+// Line specials. Ported from linuxdoom-1.10/p_spec.c and p_switch.c.
 
-import { EV_VerticalDoor, EV_DoDoor, DoorType } from './p_doors.js';
-import { EV_DoFloor, EV_BuildStairs, FloorType, StairType } from './p_floor.js';
+import { EV_VerticalDoor, EV_DoDoor, EV_DoLockedDoor, DoorType } from './p_doors.js';
+import { EV_DoFloor, EV_BuildStairs, EV_DoDonut, FloorType, StairType } from './p_floor.js';
 import { EV_DoPlat, EV_StopPlat, PlatType } from './p_plats.js';
 import { EV_DoCeiling, EV_CeilingCrushStop, CeilingType } from './p_ceilng.js';
+import { EV_LightTurnOn, EV_TurnTagLightsOff, EV_StartLightStrobing } from './p_lights.js';
 import { P_Random } from './m_random.js';
 import { P_ChangeSwitchTexture } from './p_switch.js';
 import type { PLine, PMobj, PPlayer } from './p_local.js';
-
-// Use-line specials that are REPEATABLE (SR): their switch flips back after a
-// moment. Everything else handled by use flips once and stays (S1). Manual door
-// tracks aren't switch textures, so P_ChangeSwitchTexture no-ops on them.
-const REPEATABLE_USE = new Set([42, 61, 63, 114, 115, 116, 62, 123, 45, 60, 64, 65, 69, 70, 87, 89]);
+import type { SideDef } from './map.js';
 
 export interface SpecEnv {
   /** g_game.c G_ExitLevel / G_SecretExitLevel. */
@@ -28,6 +21,39 @@ export interface SpecEnv {
 let env: SpecEnv = {};
 export function P_SetSpecEnv(e: SpecEnv): void {
   env = e;
+}
+
+// Scrolling walls (p_spec.c linespeciallist[], linedef special 48: Scroll
+// Texture Left). Mutates only renderer-side SideDef.textureOffset (+1 px/tic
+// at 35Hz) and never touches P_Random or playsim state, so demos stay exact.
+let scrollSides: SideDef[] = [];
+let scrollDirty = false;
+
+/** p_spec.c P_SpawnSpecials (line specials portion): collect special-48 lines. */
+export function P_SpawnLineSpecials(lines: readonly PLine[], sideDefs: readonly SideDef[]): void {
+  scrollSides = [];
+  scrollDirty = false;
+  for (const line of lines) {
+    if (line.special !== 48) continue;
+    const side = sideDefs[line.sideNum[0]];
+    if (side) scrollSides.push(side);
+  }
+}
+
+/** p_spec.c P_UpdateSpecials (line specials portion): scroll walls 1px/tic left. */
+export function P_UpdateLineSpecials(): void {
+  if (scrollSides.length === 0) return;
+  for (const side of scrollSides) {
+    side.textureOffset += 1;
+  }
+  scrollDirty = true;
+}
+
+/** True once when any scrolling wall advanced and geometry must be rebuilt. */
+export function P_ConsumeScrollDirty(): boolean {
+  const d = scrollDirty;
+  scrollDirty = false;
+  return d;
 }
 
 /**
@@ -72,7 +98,8 @@ export function P_PlayerInSpecialSector(player: PPlayer, levelTime: number): voi
       sector.special = 0; // once only
       break;
 
-    case 11: // E1M8's finale: the floor kills you, and that ends the episode
+    case 11: // E1M8's finale: strips god mode, drains to <=10 HP, and exits the episode
+      player.cheatGod = false;
       if (!(levelTime & 0x1f)) env.damageMobj?.(mo, null, null, 20);
       if (player.health <= 10) env.exitLevel?.(false);
       break;
@@ -85,13 +112,40 @@ export function P_PlayerInSpecialSector(player: PPlayer, levelTime: number): voi
 }
 
 /**
- * P_UseSpecialLine: the player pressed use against `line`.
+ * P_ShootSpecialLine: a hitscan crossed or hit a shootable trigger line
+ * (p_switch.c). Monsters can only activate special 46 (GR Door Open Stay).
+ */
+export function P_ShootSpecialLine(thing: PMobj, line: PLine): void {
+  if (!thing.player && line.special !== 46) return;
+
+  const orig = line.special;
+  switch (line.special) {
+    case 24: // G1 Floor Raise
+      if (EV_DoFloor(line, FloorType.RaiseFloor)) P_ChangeSwitchTexture(line, false, orig);
+      break;
+
+    case 46: // GR Door Open Stay (e.g. E1M2 secret door #572)
+      if (EV_DoDoor(line, DoorType.Open)) P_ChangeSwitchTexture(line, true, orig);
+      break;
+
+    case 47: // G1 Plat RaiseToNearestAndChange
+      if (EV_DoPlat(line, PlatType.RaiseToNearestAndChange, 0)) P_ChangeSwitchTexture(line, false, orig);
+      break;
+  }
+}
+
+/**
+ * P_UseSpecialLine: the player (or monster) pressed use against `line`.
  *
  * Vanilla's switch is one giant table of magic numbers, and they're magic in
  * the WADs too — a mapper types 1 for "door". Keeping the raw numbers (rather
  * than inventing an enum) is what makes this checkable against the source.
  */
 export function P_UseSpecialLine(thing: PMobj, line: PLine, side: number): boolean {
+  // Back-side activation is rejected in vanilla p_switch.c (all real use
+  // specials, including manual doors and switches, activate from side 0 only).
+  if (side) return false;
+
   const orig = line.special; // captured before a once-only case zeroes it
   // Monsters can only open a few door types.
   if (!thing.player) {
@@ -111,7 +165,7 @@ export function P_UseSpecialLine(thing: PMobj, line: PLine, side: number): boole
   }
 
   switch (line.special) {
-    // --- manual doors (no tag: the line's own back sector) ---
+    // --- manual doors (no tag: the line's own back sector; no switch texture) ---
     case 1:   // DR Door raise
     case 26:  // DR Blue lock
     case 27:  // DR Yellow lock
@@ -123,102 +177,170 @@ export function P_UseSpecialLine(thing: PMobj, line: PLine, side: number): boole
     case 117: // DR Blazing raise
     case 118: // D1 Blazing open
       EV_VerticalDoor(line, thing);
-      break;
+      return true;
 
-    // --- switched doors (tagged) ---
-    case 29: // S1 Door raise
-      if (EV_DoDoor(line, DoorType.Normal)) line.special = 0;
-      break;
-    case 50: // S1 Door close
-      if (EV_DoDoor(line, DoorType.Close)) line.special = 0;
-      break;
-    case 103: // S1 Door open stay
-      if (EV_DoDoor(line, DoorType.Open)) line.special = 0;
-      break;
-    case 111: // S1 Blazing door raise
-      if (EV_DoDoor(line, DoorType.BlazeRaise)) line.special = 0;
-      break;
-    case 112: // S1 Blazing door open
-      if (EV_DoDoor(line, DoorType.BlazeOpen)) line.special = 0;
-      break;
-    case 113: // S1 Blazing door close
-      if (EV_DoDoor(line, DoorType.BlazeClose)) line.special = 0;
-      break;
-
-    // --- repeatable switched doors ---
-    case 42: EV_DoDoor(line, DoorType.Close); break;      // SR Door close
-    case 61: EV_DoDoor(line, DoorType.Open); break;       // SR Door open
-    case 63: EV_DoDoor(line, DoorType.Normal); break;     // SR Door raise
-    case 114: EV_DoDoor(line, DoorType.BlazeRaise); break;
-    case 115: EV_DoDoor(line, DoorType.BlazeOpen); break;
-    case 116: EV_DoDoor(line, DoorType.BlazeClose); break;
-
-    // --- exits. THE most important special: without 11 no level ends. ---
+    // --- S1 switches (once only: flip texture & clear special only on success) ---
+    case 7: // S1 Stairs Build 8 (E1M8 line #233!)
+      if (EV_BuildStairs(line, StairType.Build8)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
+    case 9: // S1 Donut (E1M2 Chainsaw pillar line #604!)
+      if (EV_DoDonut(line)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
     case 11: // S1 Exit level
+      P_ChangeSwitchTexture(line, false, orig);
       env.exitLevel?.(false);
-      line.special = 0;
-      break;
-    case 51: // S1 Secret exit
-      env.exitLevel?.(true);
-      line.special = 0;
-      break;
-
-    // --- lifts (switched) ---
-    case 62: EV_DoPlat(line, PlatType.DownWaitUpStay, 1); break;   // SR
-    case 21: // S1 Lift
-      if (EV_DoPlat(line, PlatType.DownWaitUpStay, 0)) line.special = 0;
-      break;
-    case 122: // S1 Blazing lift
-      if (EV_DoPlat(line, PlatType.BlazeDWUS, 0)) line.special = 0;
-      break;
-    case 123: EV_DoPlat(line, PlatType.BlazeDWUS, 0); break;       // SR
-
-    // --- perpetual lifts ---
-    case 87: EV_DoPlat(line, PlatType.PerpetualRaise, 0); break;   // WR
-    case 89: EV_StopPlat(line); break;                             // WR stop
-
-    // --- floors (switched) ---
+      return true;
+    case 14: // S1 Raise floor 32 and change
+      if (EV_DoPlat(line, PlatType.RaiseAndChange, 32)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
+    case 15: // S1 Raise floor 24 and change
+      if (EV_DoPlat(line, PlatType.RaiseAndChange, 24)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
     case 18: // S1 Floor raise to next
-      if (EV_DoFloor(line, FloorType.RaiseFloorToNearest)) line.special = 0;
-      break;
+      if (EV_DoFloor(line, FloorType.RaiseFloorToNearest)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
     case 20: // S1 Floor raise to nearest and change
-      if (EV_DoPlat(line, PlatType.RaiseToNearestAndChange, 0)) line.special = 0;
-      break;
+      if (EV_DoPlat(line, PlatType.RaiseToNearestAndChange, 0)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
+    case 21: // S1 Lift
+      if (EV_DoPlat(line, PlatType.DownWaitUpStay, 0)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
     case 23: // S1 Floor lower to lowest
-      if (EV_DoFloor(line, FloorType.LowerFloorToLowest)) line.special = 0;
-      break;
+      if (EV_DoFloor(line, FloorType.LowerFloorToLowest)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
+    case 29: // S1 Door raise
+      if (EV_DoDoor(line, DoorType.Normal)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
+    case 41: // S1 Lower ceiling to floor
+      if (EV_DoCeiling(line, CeilingType.LowerToFloor)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
+    case 49: // S1 Ceiling crush and raise
+      if (EV_DoCeiling(line, CeilingType.CrushAndRaise)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
+    case 50: // S1 Door close
+      if (EV_DoDoor(line, DoorType.Close)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
+    case 51: // S1 Secret exit
+      P_ChangeSwitchTexture(line, false, orig);
+      env.exitLevel?.(true);
+      return true;
     case 55: // S1 Floor raise crush
-      if (EV_DoFloor(line, FloorType.RaiseFloorCrush)) line.special = 0;
-      break;
+      if (EV_DoFloor(line, FloorType.RaiseFloorCrush)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
     case 71: // S1 Turbo lower
-      if (EV_DoFloor(line, FloorType.TurboLower)) line.special = 0;
-      break;
+      if (EV_DoFloor(line, FloorType.TurboLower)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
     case 101: // S1 Floor raise
-      if (EV_DoFloor(line, FloorType.RaiseFloor)) line.special = 0;
-      break;
+      if (EV_DoFloor(line, FloorType.RaiseFloor)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
     case 102: // S1 Floor lower
-      if (EV_DoFloor(line, FloorType.LowerFloor)) line.special = 0;
-      break;
+      if (EV_DoFloor(line, FloorType.LowerFloor)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
+    case 103: // S1 Door open stay
+      if (EV_DoDoor(line, DoorType.Open)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
+    case 111: // S1 Blazing door raise
+      if (EV_DoDoor(line, DoorType.BlazeRaise)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
+    case 112: // S1 Blazing door open
+      if (EV_DoDoor(line, DoorType.BlazeOpen)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
+    case 113: // S1 Blazing door close
+      if (EV_DoDoor(line, DoorType.BlazeClose)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
+    case 122: // S1 Blazing lift
+      if (EV_DoPlat(line, PlatType.BlazeDWUS, 0)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
+    case 127: // S1 Stairs Turbo 16
+      if (EV_BuildStairs(line, StairType.Turbo16)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
+    case 131: // S1 Floor raise turbo
+      if (EV_DoFloor(line, FloorType.RaiseFloorTurbo)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
+    case 133: // S1 Blazing locked door open (blue)
+    case 135: // S1 Blazing locked door open (red)
+    case 137: // S1 Blazing locked door open (yellow)
+      if (EV_DoLockedDoor(line, DoorType.BlazeOpen, thing)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
     case 140: // S1 Floor raise 512
-      if (EV_DoFloor(line, FloorType.RaiseFloor512)) line.special = 0;
-      break;
+      if (EV_DoFloor(line, FloorType.RaiseFloor512)) P_ChangeSwitchTexture(line, false, orig);
+      return true;
 
-    // --- floors (repeatable) ---
-    case 45: EV_DoFloor(line, FloorType.LowerFloor); break;         // SR
-    case 60: EV_DoFloor(line, FloorType.LowerFloorToLowest); break; // SR
-    case 64: EV_DoFloor(line, FloorType.RaiseFloor); break;         // SR
-    case 65: EV_DoFloor(line, FloorType.RaiseFloorCrush); break;    // SR
-    case 69: EV_DoFloor(line, FloorType.RaiseFloorToNearest); break;// SR
-    case 70: EV_DoFloor(line, FloorType.TurboLower); break;         // SR
+    // --- SR switches (repeatable: flip texture & start timer only on success) ---
+    case 42: // SR Door close
+      if (EV_DoDoor(line, DoorType.Close)) P_ChangeSwitchTexture(line, true, orig);
+      return true;
+    case 43: // SR Lower ceiling to floor
+      if (EV_DoCeiling(line, CeilingType.LowerToFloor)) P_ChangeSwitchTexture(line, true, orig);
+      return true;
+    case 45: // SR Floor lower
+      if (EV_DoFloor(line, FloorType.LowerFloor)) P_ChangeSwitchTexture(line, true, orig);
+      return true;
+    case 60: // SR Floor lower to lowest
+      if (EV_DoFloor(line, FloorType.LowerFloorToLowest)) P_ChangeSwitchTexture(line, true, orig);
+      return true;
+    case 61: // SR Door open
+      if (EV_DoDoor(line, DoorType.Open)) P_ChangeSwitchTexture(line, true, orig);
+      return true;
+    case 62: // SR Lift
+      if (EV_DoPlat(line, PlatType.DownWaitUpStay, 1)) P_ChangeSwitchTexture(line, true, orig);
+      return true;
+    case 63: // SR Door raise
+      if (EV_DoDoor(line, DoorType.Normal)) P_ChangeSwitchTexture(line, true, orig);
+      return true;
+    case 64: // SR Floor raise
+      if (EV_DoFloor(line, FloorType.RaiseFloor)) P_ChangeSwitchTexture(line, true, orig);
+      return true;
+    case 65: // SR Floor raise crush
+      if (EV_DoFloor(line, FloorType.RaiseFloorCrush)) P_ChangeSwitchTexture(line, true, orig);
+      return true;
+    case 66: // SR Raise floor 24 and change
+      if (EV_DoPlat(line, PlatType.RaiseAndChange, 24)) P_ChangeSwitchTexture(line, true, orig);
+      return true;
+    case 67: // SR Raise floor 32 and change
+      if (EV_DoPlat(line, PlatType.RaiseAndChange, 32)) P_ChangeSwitchTexture(line, true, orig);
+      return true;
+    case 68: // SR Raise floor to nearest and change
+      if (EV_DoPlat(line, PlatType.RaiseToNearestAndChange, 0)) P_ChangeSwitchTexture(line, true, orig);
+      return true;
+    case 69: // SR Floor raise to nearest
+      if (EV_DoFloor(line, FloorType.RaiseFloorToNearest)) P_ChangeSwitchTexture(line, true, orig);
+      return true;
+    case 70: // SR Turbo lower
+      if (EV_DoFloor(line, FloorType.TurboLower)) P_ChangeSwitchTexture(line, true, orig);
+      return true;
+    case 99:  // SR Blazing locked door open (blue)
+    case 134: // SR Blazing locked door open (red)
+    case 136: // SR Blazing locked door open (yellow)
+      if (EV_DoLockedDoor(line, DoorType.BlazeOpen, thing)) P_ChangeSwitchTexture(line, true, orig);
+      return true;
+    case 114: // SR Blazing door raise
+      if (EV_DoDoor(line, DoorType.BlazeRaise)) P_ChangeSwitchTexture(line, true, orig);
+      return true;
+    case 115: // SR Blazing door open
+      if (EV_DoDoor(line, DoorType.BlazeOpen)) P_ChangeSwitchTexture(line, true, orig);
+      return true;
+    case 116: // SR Blazing door close
+      if (EV_DoDoor(line, DoorType.BlazeClose)) P_ChangeSwitchTexture(line, true, orig);
+      return true;
+    case 123: // SR Blazing lift
+      if (EV_DoPlat(line, PlatType.BlazeDWUS, 0)) P_ChangeSwitchTexture(line, true, orig);
+      return true;
+    case 132: // SR Floor raise turbo
+      if (EV_DoFloor(line, FloorType.RaiseFloorTurbo)) P_ChangeSwitchTexture(line, true, orig);
+      return true;
+    case 138: // SR Light turn on 255
+      EV_LightTurnOn(line, 255);
+      P_ChangeSwitchTexture(line, true, orig);
+      return true;
+    case 139: // SR Light turn off 35
+      EV_LightTurnOn(line, 35);
+      P_ChangeSwitchTexture(line, true, orig);
+      return true;
 
     default:
-      return false; // not handled yet
+      return false;
   }
-
-  // The used line flips its switch texture (no-op if it isn't a switch, e.g. a
-  // manual door track). Repeatable switches flip back after a moment.
-  P_ChangeSwitchTexture(line, REPEATABLE_USE.has(orig), orig);
-  return true;
 }
 
 /** P_CrossSpecialLine: a mobj walked over a trigger line. */
@@ -262,18 +384,37 @@ export function P_CrossSpecialLine(line: PLine, side: number, thing: PMobj): boo
     case 56: if (EV_DoFloor(line, FloorType.RaiseFloorCrush)) line.special = 0; return true;
     case 58: if (EV_DoFloor(line, FloorType.RaiseFloor24)) line.special = 0; return true;
     case 59: if (EV_DoFloor(line, FloorType.RaiseFloor24AndChange)) line.special = 0; return true;
+    case 100: if (EV_BuildStairs(line, StairType.Turbo16)) line.special = 0; return true;
     case 119: if (EV_DoFloor(line, FloorType.RaiseFloorToNearest)) line.special = 0; return true;
     case 130: if (EV_DoFloor(line, FloorType.RaiseFloorTurbo)) line.special = 0; return true;
 
     case 10: if (EV_DoPlat(line, PlatType.DownWaitUpStay, 0)) line.special = 0; return true;
+    case 53: EV_DoPlat(line, PlatType.PerpetualRaise, 0); line.special = 0; return true;
+    case 54: EV_StopPlat(line); line.special = 0; return true;
     case 121: if (EV_DoPlat(line, PlatType.BlazeDWUS, 0)) line.special = 0; return true;
 
     case 6:  if (EV_DoCeiling(line, CeilingType.FastCrushAndRaise)) line.special = 0; return true;
     case 25: if (EV_DoCeiling(line, CeilingType.CrushAndRaise)) line.special = 0; return true;
+    case 40:
+      EV_DoCeiling(line, CeilingType.RaiseToHighest);
+      EV_DoFloor(line, FloorType.LowerFloorToLowest);
+      line.special = 0;
+      return true;
     case 44: if (EV_DoCeiling(line, CeilingType.LowerAndCrush)) line.special = 0; return true;
+    case 57: if (EV_CeilingCrushStop(line)) line.special = 0; return true;
+    case 141: EV_DoCeiling(line, CeilingType.SilentCrushAndRaise); line.special = 0; return true;
+
+    case 12: EV_LightTurnOn(line, 0); line.special = 0; return true;
+    case 13: EV_LightTurnOn(line, 255); line.special = 0; return true;
+    case 17: EV_StartLightStrobing(line); line.special = 0; return true;
+    case 35: EV_LightTurnOn(line, 35); line.special = 0; return true;
+    case 104: EV_TurnTagLightsOff(line); line.special = 0; return true;
 
     case 39: // W1 Teleport
       if (env.teleport?.(line, side, thing)) line.special = 0;
+      return true;
+    case 125: // W1 Teleport (monster only)
+      if (!thing.player && env.teleport?.(line, side, thing)) line.special = 0;
       return true;
 
     case 52: // W1 Exit — the classic end-of-level line.
@@ -290,6 +431,9 @@ export function P_CrossSpecialLine(line: PLine, side: number, thing: PMobj): boo
     case 75: EV_DoDoor(line, DoorType.Close); return true;
     case 76: EV_DoDoor(line, DoorType.Close30ThenOpen); return true;
     case 77: EV_DoCeiling(line, CeilingType.FastCrushAndRaise); return true;
+    case 79: EV_LightTurnOn(line, 35); return true;
+    case 80: EV_LightTurnOn(line, 0); return true;
+    case 81: EV_LightTurnOn(line, 255); return true;
     case 82: EV_DoFloor(line, FloorType.LowerFloorToLowest); return true;
     case 83: EV_DoFloor(line, FloorType.LowerFloor); return true;
     case 84: EV_DoFloor(line, FloorType.LowerAndChange); return true;
@@ -312,6 +456,9 @@ export function P_CrossSpecialLine(line: PLine, side: number, thing: PMobj): boo
     case 106: EV_DoDoor(line, DoorType.BlazeOpen); return true;
     case 107: EV_DoDoor(line, DoorType.BlazeClose); return true;
     case 120: EV_DoPlat(line, PlatType.BlazeDWUS, 0); return true;
+    case 126: // WR Teleport (monster only)
+      if (!thing.player) env.teleport?.(line, side, thing);
+      return true;
     case 128: EV_DoFloor(line, FloorType.RaiseFloorToNearest); return true;
     case 129: EV_DoFloor(line, FloorType.RaiseFloorTurbo); return true;
 

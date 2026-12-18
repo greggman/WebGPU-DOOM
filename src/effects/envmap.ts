@@ -12,6 +12,8 @@ import type { PostEffect } from './effect.js';
 // The cubemap is loaded through the generic iChannel URL loader (faces block).
 export const envmap: PostEffect = {
   name: 'chrome',
+  scope: 'surface',
+  defaultOnOverlay: false,
   author: 'Claude',
   src: 'https://github.com/spite/sketch',
   license: 'MIT',
@@ -31,7 +33,17 @@ fn env(dir: vec3f) -> vec3f {
 fn mainImage(fragCoord: vec2f) -> vec4f {
   let uv = fragCoord / U.iResolution.xy;
   let d = iDepth0(uv);
-  if (d < 1.0) { return iColor0(uv); }                     // UI / weapon: leave alone
+  if (d < 1.0) {
+    if ((U.iFilterFlags & 1u) == 0u) { return iColor0(uv); }       // UI / weapon: leave alone unless explicitly targeted
+    let pc = (iUV0(uv) - vec2f(0.5, 0.5)) * 1.4;
+    let z = sqrt(max(0.0, 1.0 - dot(pc, pc)));
+    let N = normalize(U.iCamRight * pc.x - U.iCamUp * pc.y - U.iCamFwd * z);
+    let vd = normalize(U.iCamFwd);
+    let refl = env(reflect(vd, N));
+    let base = iColor0(uv).rgb;
+    let fres = pow(1.0 - max(dot(N, -vd), 0.0), 4.0);
+    return vec4f(mix(refl * (0.7 + 0.6 * base), vec3f(1.0), fres * 0.5), 1.0);
+  }
 
   let P = iWorldPos(uv);
   let viewDir = normalize(P - U.iCamPos);
@@ -72,7 +84,18 @@ vec3 env(vec3 dir) { return textureLod(iChannel1, dir, 0.0).rgb; }
 void mainImage(out vec4 fragColor, in vec2 fc) {
   vec2 uv = fc / iResolution.xy;
   float d = iDepth0(uv);
-  if (d < 1.0) { fragColor = iColor0(uv); return; }
+  if (d < 1.0) {
+    if ((iFilterFlags & 1u) == 0u) { fragColor = iColor0(uv); return; }
+    vec2 pc = (iUV0(uv) - vec2(0.5)) * 1.4;
+    float z = sqrt(max(0.0, 1.0 - dot(pc, pc)));
+    vec3 N = normalize(iCamRight * pc.x - iCamUp * pc.y - iCamFwd * z);
+    vec3 vd = normalize(iCamFwd);
+    vec3 refl = env(reflect(vd, N));
+    vec3 base = iColor0(uv).rgb;
+    float fres = pow(1.0 - max(dot(N, -vd), 0.0), 4.0);
+    fragColor = vec4(mix(refl * (0.7 + 0.6 * base), vec3(1.0), fres * 0.5), 1.0);
+    return;
+  }
 
   vec3 P = iWorldPos(uv);
   vec3 viewDir = normalize(P - iCamPos);

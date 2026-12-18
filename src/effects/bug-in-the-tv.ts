@@ -4,6 +4,7 @@ import type { PostEffect } from './effect.js';
 // of the original are always on in this port.
 export const bugInTheTV: PostEffect = {
   name: "There's a bug in the TV",
+  scope: 'screen',
   author: 'thiagoborn',
   authorUrl: 'https://www.shadertoy.com/user/thiagoborn',
   src: 'https://www.shadertoy.com/view/WsBGRW',

@@ -9,6 +9,7 @@ import type { PostEffect } from './effect.js';
 
 export const spriteId: PostEffect = {
   name: 'Sprite ID',
+  scope: 'surface',
   author: 'Claude',
   wgsl: `fn sidTint(id: f32) -> vec3f {
     if (id < 2.5) { return vec3f(1.0, 0.15, 0.1); }   // 2 enemy   -> red

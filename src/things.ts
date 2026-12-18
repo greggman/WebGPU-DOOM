@@ -106,6 +106,7 @@ export function spriteTextures(wad: Wad, defs: Map<string, SpriteDef>): Texture[
           masked: true,
           leftOffset: img.leftOffset,
           topOffset: img.topOffset,
+          category: 'sprites',
         });
       }
     }

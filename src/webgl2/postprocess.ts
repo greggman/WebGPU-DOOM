@@ -1,6 +1,7 @@
 // WebGL2 post-processing — the analogue of webgpu/postprocess.ts. The scene
-// renders into a G-buffer (colour + normal/depth); this runs the selected
-// effect's GLSL over it before the melt.
+// renders into a G-buffer (colour + normal/depth + integer meta); this pass
+// composites any per-object/surface filters followed by an optional whole-screen
+// post-process filter before the melt.
 //
 // The harness is GLSL ES 3.00 with a `#define texture2D texture` shim, so the
 // effect modules' `glsl` bodies (Shadertoy `mainImage`, Shadertoy uniform names)
@@ -13,6 +14,16 @@ import type { PostEffect } from '../effects/index.js';
 import { PP_TEX_SIZE, PP_TEX_COUNT, generatePPTextures } from '../pptextures.js';
 import { parseChannels, loadChannel, CHANNEL_TYPES, type ChannelSpec, type LoadedChannel } from '../ppchannels.js';
 import type { PostEffectInfo, PostProcessControl, ShaderError } from '../renderer.js';
+import {
+  NONE_EFFECT, CUSTOM_EFFECT, CATEGORY_MASK_ALL,
+  createDefaultFilterConfig, cloneFilterConfig, sanitizeFilterConfig,
+  applySingleEffect, setScreenFilter, setObjectFilter, applyAllObjectsFilter,
+  primaryEffectName, isScreenEffect,
+  type FilterConfig, type ObjectCategoryId, type CustomShaderTarget,
+} from '../filter-config.js';
+import {
+  WATER_PBR_DEFAULT, WATER_PBR_INTERNAL_EFFECT, WATER_PBR_EFFECT, planCombinedPasses,
+} from '../water-pbr.js';
 
 const VS = `#version 300 es
 void main(){ vec2 p=vec2(gl_VertexID==1?3.0:-1.0, gl_VertexID==2?3.0:-1.0); gl_Position=vec4(p,0.0,1.0); }`;
@@ -26,6 +37,7 @@ precision highp usampler2D;
 uniform vec3 iResolution;
 uniform float iTime;
 uniform float iFrame;
+uniform uint iWaterPbr;
 uniform vec4 iMouse;
 uniform sampler2D iChannel0;    // scene colour
 uniform sampler2D iChannelND;   // normal.xyz + linear depth.w
@@ -36,6 +48,10 @@ uniform vec3 iCamUp;
 uniform vec3 iCamFwd;
 uniform float iTanHalfFovX;
 uniform float iTanHalfFovY;
+uniform float iViewOffsetY;
+uniform float iViewScaleY;
+uniform uint iCategoryMask;
+uniform uint iFilterFlags;
 uniform highp sampler2DArray iChannels;   // built-in noise/pattern library (repeat + mipmap)
 out vec4 _outColor;
 const int iNoiseRGBA = 0;   // uncorrelated per-texel rgba white noise
@@ -50,7 +66,10 @@ float iDepth0(vec2 uv){ return texture(iChannelND, uv).w; }    // map units
 // patch; world walls/floors read 0..1 within a tile (wrapped). Sky reads its
 // panorama u/v. Handy for aligning effects to a surface instead of the screen.
 // Integer meta target, point-sampled (texelFetch) so ids never blend at edges.
-uvec4 iMeta(vec2 uv){ return texelFetch(iChannelMeta, ivec2(uv * iResolution.xy), 0); }
+uvec4 iMeta(vec2 uv){
+  ivec2 maxPx = max(ivec2(iResolution.xy) - ivec2(1), ivec2(0));
+  return texelFetch(iChannelMeta, clamp(ivec2(uv * iResolution.xy), ivec2(0), maxPx), 0);
+}
 vec2 iUV0(vec2 uv){ uvec4 m = iMeta(uv); return vec2(m.xy) / 65535.0; }
 // category 1..7: 1 world, 2 enemy, 3 powerup, 4 effect, 5 HUD, 6 HUD num, 7 weapon (0 = sky).
 float iSpriteCategory(vec2 uv){ return float(iMeta(uv).w & 7u); }
@@ -58,10 +77,6 @@ float iSpriteType(vec2 uv){ uvec4 m = iMeta(uv); return (m.w & 7u) == 1u ? 0.0 :
 float iSpriteFlip(vec2 uv){ return float((iMeta(uv).w >> 3u) & 1u); }
 float iSpriteRotation(vec2 uv){ return float((iMeta(uv).w >> 4u) & 7u); }
 // ---- world surfaces (see src/surfaceid.ts) --------------------------------
-// Walls, floors and ceilings share one category, so these say what a surface IS
-// and what it DOES — enough to shade a door, a lift front or a slime pool
-// differently from the plain wall next to it. Both return 0 off world geometry
-// (sprites, HUD, sky), so they need no separate iSpriteCategory guard.
 const float kSurfFloor      = 1.0;
 const float kSurfCeiling    = 2.0;
 const float kSurfWallUpper  = 3.0;  // above a lower back ceiling — door faces
@@ -69,13 +84,8 @@ const float kSurfWallMiddle = 4.0;  // two-sided middle: grates, fences
 const float kSurfWallLower  = 5.0;  // below a higher back floor — lift/step fronts
 const float kSurfWallSolid  = 6.0;  // one-sided wall, floor to ceiling
 float iSurfaceKind(vec2 uv){ uvec4 m = iMeta(uv); return (m.w & 7u) != 1u ? 0.0 : float(m.z & 7u); }
-// What the surface DOES. A MASK, not an enum — the exit switch is both, and a
-// slime floor in a lift sector is both. Test with iSurfaceHas(uv, kSpcDoor).
-// kSpcDamage/kSpcSecret describe the plane you STAND ON, so only a floor ever
-// carries them — the wall retaining a nukage pit and the ceiling above it are
-// not slime. Walls carry the line's own special (door/teleport/exit/switch)
-// plus the moving flags of the sectors either side; a ceiling still moves with
-// its door or crusher, so it keeps those too.
+bool iSurfaceIsLiquid(vec2 uv){ uvec4 m = iMeta(uv); return (m.w & 7u) == 1u && (m.z & 8u) != 0u; }
+bool iWaterPbrEnabled(){ return iWaterPbr != 0u; }
 const float kSpcDoor     = 1.0;
 const float kSpcSwitch   = 2.0;    // wall wearing an SW1/SW2 switch graphic
 const float kSpcLift     = 4.0;
@@ -91,13 +101,39 @@ float iDepth01(vec2 uv){ return clamp(iDepth0(uv) / 20000.0, 0.0, 1.0); }   // 0
 // the camera basis (Y up). Meaningless on sky (no geometry) or UI (depth ~0).
 vec3 iWorldPos(vec2 uv){
   float d = iDepth0(uv);
-  vec2 ndc = vec2(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0);
+  float vpY = ((1.0 - uv.y) - iViewOffsetY) / max(iViewScaleY, 1e-5);
+  vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - vpY * 2.0);
   return iCamPos + d * (iCamFwd + iCamRight * (ndc.x * iTanHalfFovX) + iCamUp * (ndc.y * iTanHalfFovY));
 }
 `;
 
 const FS_FOOTER = `
-void main(){ vec4 c = vec4(0.0); mainImage(c, gl_FragCoord.xy); _outColor = c; }
+uint _pixelCategory(ivec2 px) {
+  ivec2 maxPx = max(ivec2(iResolution.xy) - ivec2(1), ivec2(0));
+  uvec4 m = texelFetch(iChannelMeta, clamp(px, ivec2(0), maxPx), 0);
+  uint cat = m.w & 7u;
+  if (cat == 0u) return 3u;
+  if (cat == 1u) {
+    uint kind = m.z & 7u;
+    if (kind == 1u && (m.z & 8u) != 0u) return 2u;
+    if (kind <= 2u) return 1u;
+    return 0u;
+  }
+  if (cat == 2u) return 4u;
+  if (cat == 3u) return 5u;
+  if (cat == 4u) return 6u;
+  if (cat == 7u) return 7u;
+  return 8u;
+}
+void main(){
+  vec4 c = vec4(0.0);
+  mainImage(c, gl_FragCoord.xy);
+  if (iCategoryMask != 0xffffffffu) {
+    uint bit = 1u << _pixelCategory(ivec2(gl_FragCoord.xy));
+    if ((iCategoryMask & bit) == 0u) discard;
+  }
+  _outColor = c;
+}
 `;
 
 // Lines the fragment harness prepends, to map compile-log line numbers to the editor.
@@ -107,6 +143,7 @@ interface Locs {
   iResolution: WebGLUniformLocation | null;
   iTime: WebGLUniformLocation | null;
   iFrame: WebGLUniformLocation | null;
+  iWaterPbr: WebGLUniformLocation | null;
   iMouse: WebGLUniformLocation | null;
   iChannel0: WebGLUniformLocation | null;
   iChannelND: WebGLUniformLocation | null;
@@ -118,6 +155,10 @@ interface Locs {
   iCamFwd: WebGLUniformLocation | null;
   iTanHalfFovX: WebGLUniformLocation | null;
   iTanHalfFovY: WebGLUniformLocation | null;
+  iViewOffsetY: WebGLUniformLocation | null;
+  iViewScaleY: WebGLUniformLocation | null;
+  iCategoryMask: WebGLUniformLocation | null;
+  iFilterFlags: WebGLUniformLocation | null;
 }
 
 export interface WebGL2PostProcess extends PostProcessControl {
@@ -144,8 +185,6 @@ export function createWebGL2PostProcess(gl: WebGL2RenderingContext): WebGL2PostP
   gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.REPEAT);
   gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.REPEAT);
 
-  // Compile a GLSL `mainImage` body into a program + uniform locations. Throws
-  // (with the shader info log) on a compile/link error.
   // 1x1 black placeholders per target, bound while a channel is still loading.
   const CUBE_FACES = [
     gl.TEXTURE_CUBE_MAP_POSITIVE_X, gl.TEXTURE_CUBE_MAP_NEGATIVE_X,
@@ -170,7 +209,6 @@ export function createWebGL2PostProcess(gl: WebGL2RenderingContext): WebGL2PostP
     let o = 0; for (const a of imgs) { out.set(a, o); o += a.length; }
     return out;
   };
-  // Upload a loaded channel into a GL texture of the matching target.
   const uploadGL = (l: LoadedChannel): WebGLTexture => {
     const kind = l.spec.kind, target = gl[CHANNEL_TYPES[kind].glTarget];
     const tex = gl.createTexture()!;
@@ -211,6 +249,7 @@ export function createWebGL2PostProcess(gl: WebGL2RenderingContext): WebGL2PostP
       iResolution: gl.getUniformLocation(prog, 'iResolution'),
       iTime: gl.getUniformLocation(prog, 'iTime'),
       iFrame: gl.getUniformLocation(prog, 'iFrame'),
+      iWaterPbr: gl.getUniformLocation(prog, 'iWaterPbr'),
       iMouse: gl.getUniformLocation(prog, 'iMouse'),
       iChannel0: gl.getUniformLocation(prog, 'iChannel0'),
       iChannelND: gl.getUniformLocation(prog, 'iChannelND'),
@@ -222,6 +261,10 @@ export function createWebGL2PostProcess(gl: WebGL2RenderingContext): WebGL2PostP
       iCamFwd: gl.getUniformLocation(prog, 'iCamFwd'),
       iTanHalfFovX: gl.getUniformLocation(prog, 'iTanHalfFovX'),
       iTanHalfFovY: gl.getUniformLocation(prog, 'iTanHalfFovY'),
+      iViewOffsetY: gl.getUniformLocation(prog, 'iViewOffsetY'),
+      iViewScaleY: gl.getUniformLocation(prog, 'iViewScaleY'),
+      iCategoryMask: gl.getUniformLocation(prog, 'iCategoryMask'),
+      iFilterFlags: gl.getUniformLocation(prog, 'iFilterFlags'),
     };
     const channels: ChannelBind[] = specs.map((s) => {
       const cb: ChannelBind = { spec: s, loc: gl.getUniformLocation(prog, `iChannel${s.index}`), tex: null, load: Promise.resolve() };
@@ -230,10 +273,23 @@ export function createWebGL2PostProcess(gl: WebGL2RenderingContext): WebGL2PostP
     });
     return { prog, loc, channels, headerLines, parseErrs };
   };
+
   const progs = new Map<string, Prog>();
+  let customProg: Prog | null = null;
   const get = (name: string): Prog => {
+    if (name === CUSTOM_EFFECT && customProg) return customProg;
     let p = progs.get(name);
     if (!p) {
+      if (name === WATER_PBR_INTERNAL_EFFECT) {
+        try {
+          p = compile(WATER_PBR_EFFECT.glsl);
+        } catch (err) {
+          console.warn('water-pbr shader failed to compile — falling back to passthrough:', err);
+          p = progs.get(usable[0].name) ?? compile(usable[0].glsl);
+        }
+        progs.set(name, p);
+        return p;
+      }
       const eff = usable.find((e) => e.name === name) ?? usable[0];
       try {
         p = compile(eff.glsl);
@@ -245,38 +301,135 @@ export function createWebGL2PostProcess(gl: WebGL2RenderingContext): WebGL2PostP
     }
     return p;
   };
+  get(NONE_EFFECT);
+
+  const info: PostEffectInfo[] = usable.map((e) => ({
+    name: e.name,
+    scope: e.scope,
+    defaultOnOverlay: e.defaultOnOverlay,
+    author: e.author,
+    authorUrl: e.authorUrl,
+    src: e.src,
+    license: e.license,
+    licenseUrl: e.licenseUrl,
+    hidden: e.hidden,
+  }));
 
   let colorTex: WebGLTexture | null = null;
   let ndTex: WebGLTexture | null = null;
   let uvTex: WebGLTexture | null = null;
-  let curName = usable[0].name;
-  let cur = get(curName);
+  let scratchTex: WebGLTexture | null = null;
+  let scratchFbo: WebGLFramebuffer | null = null;
+  let scratchW = 0, scratchH = 0;
+
+  let filterConfig: FilterConfig = createDefaultFilterConfig();
+  let focusedEffect = NONE_EFFECT;
+  let focusedTarget: 'screen' | 'surface' = 'surface';
+  let customTarget: CustomShaderTarget | null = null;
+  let waterPbrEnabled = WATER_PBR_DEFAULT;
+  const waterPbrListeners = new Set<(enabled: boolean) => void>();
+
   let time = 0, frame = 0;
   const mouse = new Float32Array([0, 0, 0, 0]);
-  // camPos(3), right(3), up(3), fwd(3), tanX, tanY
-  const cam = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, -1, 1, 1]);
+  // camPos(3), right(3), up(3), fwd(3), tanX, tanY, viewOffsetY, viewScaleY
+  const cam = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, -1, 1, 1, 0, 1]);
 
-  const info: PostEffectInfo[] = usable.map((e) => ({
-    name: e.name, author: e.author, authorUrl: e.authorUrl,
-    src: e.src, license: e.license, licenseUrl: e.licenseUrl, hidden: e.hidden,
-  }));
+  const ensureScratch = (width: number, height: number): void => {
+    if (scratchTex && scratchFbo && scratchW === width && scratchH === height) return;
+    if (scratchTex) gl.deleteTexture(scratchTex);
+    if (scratchFbo) gl.deleteFramebuffer(scratchFbo);
+    scratchTex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, scratchTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    scratchFbo = gl.createFramebuffer()!;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, scratchFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, scratchTex, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    scratchW = width;
+    scratchH = height;
+  };
+
+  const warmPasses = (): void => {
+    for (const pass of planCombinedPasses(filterConfig, customTarget, waterPbrEnabled)) {
+      get(pass.effect);
+    }
+  };
 
   return {
     effects: info,
     language: 'glsl',
-    current: () => curName,
+    current: () => (customTarget ? CUSTOM_EFFECT : primaryEffectName(filterConfig, focusedEffect)),
     setEffect(name: string): void {
-      if (!usable.some((e) => e.name === name)) return;
-      curName = name;
-      cur = get(name);
+      const effInfo = info.find((e) => e.name === name);
+      if (!effInfo) return;
+      customTarget = null;
+      filterConfig = applySingleEffect(name, info);
+      focusedEffect = name;
+      focusedTarget = isScreenEffect(effInfo) ? 'screen' : 'surface';
+      warmPasses();
+    },
+    getFilterConfig: () => cloneFilterConfig(filterConfig),
+    setFilterConfig(cfg: FilterConfig): void {
+      customTarget = null;
+      filterConfig = sanitizeFilterConfig(cfg, info);
+      focusedEffect = primaryEffectName(filterConfig, focusedEffect);
+      focusedTarget = filterConfig.screen === focusedEffect && focusedEffect !== NONE_EFFECT ? 'screen' : 'surface';
+      warmPasses();
+    },
+    setScreenEffect(name: string): void {
+      customTarget = null;
+      filterConfig = setScreenFilter(filterConfig, name, info);
+      focusedTarget = 'screen';
+      focusedEffect = name === NONE_EFFECT ? primaryEffectName(filterConfig) : filterConfig.screen;
+      warmPasses();
+    },
+    setObjectEffect(category: ObjectCategoryId, name: string): void {
+      customTarget = null;
+      filterConfig = setObjectFilter(filterConfig, category, name, info);
+      focusedTarget = 'surface';
+      focusedEffect = name === NONE_EFFECT ? primaryEffectName(filterConfig) : filterConfig.objects[category];
+      warmPasses();
+    },
+    setAllObjectEffects(name: string): void {
+      customTarget = null;
+      filterConfig = applyAllObjectsFilter(filterConfig, name, info);
+      focusedTarget = 'surface';
+      focusedEffect = name === NONE_EFFECT ? primaryEffectName(filterConfig) : name;
+      warmPasses();
+    },
+    resetFilters(): void {
+      customTarget = null;
+      filterConfig = createDefaultFilterConfig();
+      focusedEffect = NONE_EFFECT;
+      focusedTarget = 'surface';
+      warmPasses();
+    },
+    isWaterPbrEnabled: () => waterPbrEnabled,
+    setWaterPbrEnabled(enabled: boolean): void {
+      const next = Boolean(enabled);
+      const changed = next !== waterPbrEnabled;
+      waterPbrEnabled = next;
+      warmPasses();
+      if (changed) {
+        for (const fn of waterPbrListeners) fn(waterPbrEnabled);
+      }
+    },
+    onWaterPbrChange(listener: (enabled: boolean) => void): () => void {
+      waterPbrListeners.add(listener);
+      return () => { waterPbrListeners.delete(listener); };
     },
     setMouse(x, y, down): void { mouse[0] = x; mouse[1] = y; mouse[2] = down ? 1 : 0; },
-    setCamera(pos, right, up, fwd, tanX, tanY): void {
+    setCamera(pos, right, up, fwd, tanX, tanY, viewOffsetY = 0, viewScaleY = 1): void {
       cam[0] = pos[0]; cam[1] = pos[1]; cam[2] = pos[2];
       cam[3] = right[0]; cam[4] = right[1]; cam[5] = right[2];
       cam[6] = up[0]; cam[7] = up[1]; cam[8] = up[2];
       cam[9] = fwd[0]; cam[10] = fwd[1]; cam[11] = fwd[2];
       cam[12] = tanX; cam[13] = tanY;
+      cam[14] = viewOffsetY; cam[15] = viewScaleY;
     },
     sourceOf: (name) => (usable.find((e) => e.name === name)?.glsl ?? usable[0].glsl).trim(),
     async setCustomSource(source: string): Promise<ShaderError[]> {
@@ -284,8 +437,6 @@ export function createWebGL2PostProcess(gl: WebGL2RenderingContext): WebGL2PostP
       try {
         p = compile(source);
       } catch (e) {
-        // ANGLE/desktop GL: "ERROR: 0:<line>: <message>". The spec doesn't mandate
-        // this, so fall back to the whole log if nothing parses.
         const err = e as Error & { headerLines?: number };
         const hl = err.headerLines ?? FS_HEADER_LINES;
         const log = err.message ?? String(e);
@@ -297,8 +448,22 @@ export function createWebGL2PostProcess(gl: WebGL2RenderingContext): WebGL2PostP
         }
         return errs.length ? errs : [{ line: 1, col: 1, message: log }];
       }
-      cur = p; curName = 'custom';
-      // Compile succeeded; wait for the channel textures and report load failures.
+      customProg = p;
+      if (!customTarget) {
+        if (focusedTarget === 'screen' && filterConfig.screen !== NONE_EFFECT) {
+          customTarget = { kind: 'screen' };
+        } else if (
+          focusedTarget === 'surface' &&
+          focusedEffect !== NONE_EFFECT &&
+          focusedEffect !== CUSTOM_EFFECT &&
+          Object.values(filterConfig.objects).includes(focusedEffect)
+        ) {
+          customTarget = { kind: 'surface', replaceEffect: focusedEffect };
+        } else {
+          customTarget = { kind: 'all' };
+        }
+      }
+      warmPasses();
       await Promise.all(p.channels.map((c) => c.load));
       return [
         ...p.parseErrs.map((e) => ({ line: e.line, col: 1, message: e.message, kind: 'resource' as const })),
@@ -309,33 +474,60 @@ export function createWebGL2PostProcess(gl: WebGL2RenderingContext): WebGL2PostP
     render(targetFbo, width, height, dtMs): void {
       time += dtMs / 1000;
       frame += 1;
-      gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
+
+      const passes = planCombinedPasses(filterConfig, customTarget, waterPbrEnabled);
+      if (passes.some((p) => p.target === 'scratch' || p.source === 'scratch')) {
+        ensureScratch(width, height);
+      }
+
       gl.viewport(0, 0, width, height);
       gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
-      gl.useProgram(cur.prog);
-      gl.uniform3f(cur.loc.iResolution, width, height, 1);
-      gl.uniform1f(cur.loc.iTime, time);
-      gl.uniform1f(cur.loc.iFrame, frame);
-      gl.uniform4f(cur.loc.iMouse, mouse[0], mouse[1], mouse[2], 0);
-      gl.uniform3f(cur.loc.iCamPos, cam[0], cam[1], cam[2]);
-      gl.uniform3f(cur.loc.iCamRight, cam[3], cam[4], cam[5]);
-      gl.uniform3f(cur.loc.iCamUp, cam[6], cam[7], cam[8]);
-      gl.uniform3f(cur.loc.iCamFwd, cam[9], cam[10], cam[11]);
-      gl.uniform1f(cur.loc.iTanHalfFovX, cam[12]);
-      gl.uniform1f(cur.loc.iTanHalfFovY, cam[13]);
-      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, colorTex); gl.uniform1i(cur.loc.iChannel0, 0);
-      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, ndTex); gl.uniform1i(cur.loc.iChannelND, 1);
-      gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D_ARRAY, libTex); gl.uniform1i(cur.loc.iChannels, 2);
-      gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, uvTex); gl.uniform1i(cur.loc.iChannelMeta, 3);
-      // User channels (iChannel1..N) on units 4+; placeholder until loaded.
-      cur.channels.forEach((c, i) => {
-        const unit = 4 + i, target = gl[CHANNEL_TYPES[c.spec.kind].glTarget];
-        gl.activeTexture(gl.TEXTURE0 + unit);
-        gl.bindTexture(target, c.tex ?? placeholder[c.spec.kind]);
-        gl.uniform1i(c.loc, unit);
-      });
       gl.bindVertexArray(emptyVao);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      let boundFbo: WebGLFramebuffer | null | undefined = undefined;
+      for (const pass of passes) {
+        const destFbo = pass.target === 'scratch' ? scratchFbo : targetFbo;
+        if (destFbo !== boundFbo) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, destFbo);
+          boundFbo = destFbo;
+        }
+        if (pass.loadOp === 'clear' && pass.categoryMask !== CATEGORY_MASK_ALL) {
+          gl.clearColor(0, 0, 0, 1);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+        }
+
+        const p = get(pass.effect);
+        gl.useProgram(p.prog);
+        gl.uniform3f(p.loc.iResolution, width, height, 1);
+        gl.uniform1f(p.loc.iTime, time);
+        gl.uniform1f(p.loc.iFrame, frame);
+        if (p.loc.iWaterPbr !== null) gl.uniform1ui(p.loc.iWaterPbr, pass.waterPbrUniform);
+        gl.uniform4f(p.loc.iMouse, mouse[0], mouse[1], mouse[2], 0);
+        gl.uniform3f(p.loc.iCamPos, cam[0], cam[1], cam[2]);
+        gl.uniform3f(p.loc.iCamRight, cam[3], cam[4], cam[5]);
+        gl.uniform3f(p.loc.iCamUp, cam[6], cam[7], cam[8]);
+        gl.uniform3f(p.loc.iCamFwd, cam[9], cam[10], cam[11]);
+        gl.uniform1f(p.loc.iTanHalfFovX, cam[12]);
+        gl.uniform1f(p.loc.iTanHalfFovY, cam[13]);
+        if (p.loc.iViewOffsetY !== null) gl.uniform1f(p.loc.iViewOffsetY, cam[14]);
+        if (p.loc.iViewScaleY !== null) gl.uniform1f(p.loc.iViewScaleY, cam[15]);
+        if (p.loc.iCategoryMask !== null) gl.uniform1ui(p.loc.iCategoryMask, pass.categoryMask >>> 0);
+        if (p.loc.iFilterFlags !== null) gl.uniform1ui(p.loc.iFilterFlags, pass.flags >>> 0);
+
+        const srcColor = pass.source === 'scratch' ? scratchTex : colorTex;
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, srcColor); gl.uniform1i(p.loc.iChannel0, 0);
+        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, ndTex); gl.uniform1i(p.loc.iChannelND, 1);
+        gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D_ARRAY, libTex); gl.uniform1i(p.loc.iChannels, 2);
+        gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, uvTex); gl.uniform1i(p.loc.iChannelMeta, 3);
+        p.channels.forEach((c, idx) => {
+          const unit = 4 + idx, target = gl[CHANNEL_TYPES[c.spec.kind].glTarget];
+          gl.activeTexture(gl.TEXTURE0 + unit);
+          gl.bindTexture(target, c.tex ?? placeholder[c.spec.kind]);
+          gl.uniform1i(c.loc, unit);
+        });
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
+
       gl.bindVertexArray(null);
     },
   };

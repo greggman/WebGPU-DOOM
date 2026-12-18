@@ -9,6 +9,7 @@ import type { PostEffect } from './effect.js';
 // texture lookup with no external file.
 export const oldTVEffect: PostEffect = {
   name: 'Old TV effect',
+  scope: 'screen',
   author: 'mackycheese21',
   authorUrl: 'https://www.shadertoy.com/user/mackycheese21',
   src: 'https://www.shadertoy.com/view/XldcDf',

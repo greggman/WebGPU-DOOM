@@ -16,6 +16,9 @@ declare abstract class AudioWorkletProcessor {
 
 interface PlayMsg { type: 'play'; score: ArrayBuffer; loop: boolean }
 interface StopMsg { type: 'stop' }
+interface PauseMsg { type: 'pause' }
+interface ResumeMsg { type: 'resume' }
+type WorkletMsg = PlayMsg | StopMsg | PauseMsg | ResumeMsg;
 
 class MusicProcessor extends AudioWorkletProcessor {
   private player: MusicPlayer;
@@ -23,10 +26,14 @@ class MusicProcessor extends AudioWorkletProcessor {
   constructor(options: { processorOptions: { genmidi: Uint8Array } }) {
     super();
     this.player = new MusicPlayer(options.processorOptions.genmidi, sampleRate);
-    this.port.onmessage = (e: MessageEvent<PlayMsg | StopMsg>): void => {
+    this.port.onmessage = (e: MessageEvent<WorkletMsg>): void => {
       const m = e.data;
-      if (m.type === 'play') this.player.play({ score: new Uint8Array(m.score), instruments: [] }, m.loop);
-      else this.player.stop();
+      switch (m.type) {
+        case 'play': this.player.play({ score: new Uint8Array(m.score), instruments: [] }, m.loop); break;
+        case 'stop': this.player.stop(); break;
+        case 'pause': this.player.pause(); break;
+        case 'resume': this.player.resume(); break;
+      }
     };
   }
 

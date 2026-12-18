@@ -4,6 +4,7 @@ import type { PostEffect } from './effect.js';
 // it with a procedural value-noise hash so no extra texture is needed.
 export const vcrDistortion: PostEffect = {
   name: 'VCR distortion',
+  scope: 'screen',
   author: 'ryk',
   authorUrl: 'https://www.shadertoy.com/user/ryk',
   src: 'https://www.shadertoy.com/view/ldjGzV',

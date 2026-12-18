@@ -82,14 +82,19 @@ const FREQ_CURVE = [
 interface Voice {
   midiCh: number;   // which MUS channel owns it, or -1 = free
   note: number;
+  noteVol: number;  // note velocity 0..127 (for real-time channel-volume updates)
   age: number;      // for stealing the oldest
   b0: number;       // last 0xB0 value (block+fnum), for a clean key-off
-  useNote: number;   // note fed to freqForVoice (after offset/fixed), for re-bending
+  useNote: number;  // note fed to freqForVoice (after offset/fixed), for re-bending
   fineOffset: number; // freq-index detune for the double-voice second voice
+  voice: OplVoice | null; // active GENMIDI patch operator data
+  carReg: number;   // last written 0x40+cSlot value (-1 = unwritten)
+  modReg: number;   // last written 0x40+mSlot value (-1 = unwritten)
 }
 interface MidiCh {
   instrument: number; // GENMIDI index
-  volume: number;     // 0..127
+  volume: number;     // 0..127 (channel volume, DMX default = 127)
+  lastVolume: number; // 0..127 (remembered note velocity for omitted-volume Note-On)
   pitch: number;      // pitch-bend in freq-index units (32/semitone), DMX-style
 }
 
@@ -103,6 +108,7 @@ export class MusicPlayer {
   private pos = 0;
   private delay = 0;      // ticks until the next event group
   private playing = false;
+  private paused = false;
   private loop = true;
   private ageCounter = 0;
 
@@ -113,8 +119,15 @@ export class MusicPlayer {
     this.opl = new OPL3(outputRate);
     this.instruments = parseGenmidi(genmidi);
     this.samplesPerTick = outputRate / MUS_RATE;
-    for (let i = 0; i < NVOICES; i++) this.voices.push({ midiCh: -1, note: 0, age: 0, b0: 0, useNote: 0, fineOffset: 0 });
-    for (let i = 0; i < 16; i++) this.chans.push({ instrument: 0, volume: 100, pitch: 0 });
+    for (let i = 0; i < NVOICES; i++) {
+      this.voices.push({
+        midiCh: -1, note: 0, noteVol: 127, age: 0, b0: 0,
+        useNote: 0, fineOffset: 0, voice: null, carReg: -1, modReg: -1,
+      });
+    }
+    for (let i = 0; i < 16; i++) {
+      this.chans.push({ instrument: 0, volume: 127, lastVolume: 127, pitch: 0 });
+    }
   }
 
   /** Begin recording every OPL register write (offline reference tool only). */
@@ -123,30 +136,46 @@ export class MusicPlayer {
     return this.opl.capture;
   }
 
+  private resetChannels(): void {
+    for (const c of this.chans) {
+      c.instrument = 0;
+      c.volume = 127;
+      c.lastVolume = 127;
+      c.pitch = 0;
+    }
+  }
+
   play(mus: MusScore, loop: boolean): void {
     this.score = mus.score;
     this.pos = 0;
     this.delay = 0;
+    this.tickAcc = 0;
     this.loop = loop;
     this.playing = true;
+    this.paused = false;
     // OPL2 chip init: 0xBD = 0 (DMX clears it → shallow vibrato/tremolo depth; the
     // lead's "wail" is the pitch bend, not chip vibrato). No OPL3 "new" bit — this
     // is a 9-voice YM3812.
-    this.opl.write(0xbd, 0x00);
+    this.opl.writeBuffered(0xbd, 0x00);
     this.allNotesOff();
-    for (const c of this.chans) { c.volume = 100; c.pitch = 0; c.instrument = 0; }
+    this.resetChannels();
   }
-  stop(): void { this.playing = false; this.allNotesOff(); }
+  stop(): void { this.playing = false; this.paused = false; this.allNotesOff(); }
+  pause(): void { this.paused = true; }
+  resume(): void { this.paused = false; }
 
   private allNotesOff(): void {
     for (let i = 0; i < NVOICES; i++) {
-      this.opl.write(bankOf(i) | (0xb0 + chIn(i)), 0); // key off, clear block
+      this.opl.writeBuffered(bankOf(i) | (0xb0 + chIn(i)), 0); // key off, clear block
       this.voices[i].midiCh = -1;
+      this.voices[i].voice = null;
+      this.voices[i].carReg = -1;
+      this.voices[i].modReg = -1;
     }
   }
 
   // --- OPL voice management ------------------------------------------------
-  private alloc(midiCh: number, note: number): number {
+  private alloc(midiCh: number, note: number, noteVol: number): number {
     // Prefer a free voice, taking the one released LONGEST ago (smallest age) so a
     // just-released note keeps ringing. When none are free, steal like DMX's
     // ReplaceExistingVoice: the highest-numbered MIDI channel (ties → later voice),
@@ -160,7 +189,15 @@ export class MusicPlayer {
       }
     }
     const v = bestFree >= 0 ? bestFree : steal;
-    this.voices[v] = { midiCh, note, age: ++this.ageCounter, b0: 0, useNote: note, fineOffset: 0 };
+    if (bestFree < 0) {
+      // Key off the stolen active voice BEFORE reprogramming & key-on so the OPL2
+      // envelope generator transitions through release and retriggers Attack.
+      this.opl.writeBuffered(bankOf(v) | (0xb0 + chIn(v)), this.voices[v].b0);
+    }
+    this.voices[v] = {
+      midiCh, note, noteVol, age: ++this.ageCounter, b0: 0,
+      useNote: note, fineOffset: 0, voice: null, carReg: -1, modReg: -1,
+    };
     return v;
   }
 
@@ -186,7 +223,7 @@ export class MusicPlayer {
     const ch = this.chans[midiCh];
     // Percussion: the note itself selects the drum patch (GENMIDI 128 + note-35).
     let instIdx = ch.instrument;
-    let playNote = note;
+    const playNote = note;
     if (midiCh === PERCUSSION) {
       instIdx = 128 + (note - 35);
       if (instIdx < 128 || instIdx > 174) return;
@@ -194,45 +231,88 @@ export class MusicPlayer {
     const inst = this.instruments[instIdx];
     if (!inst) return;
 
-    // DMX volume curve: fold note-volume and channel-volume through the log
-    // mapping table, giving the carrier attenuation (0..0x3f, 0 = loudest). The
-    // modulator stays at its patch level (that's timbre, not loudness).
-    const midiVol = 2 * (VOLUME_MAP[ch.volume & 0x7f] + 1);
-    const full = (VOLUME_MAP[vol & 0x7f] * midiVol) >> 9; // 0..0x3f
-    const carVolume = 0x3f - full; // carrier level register (attenuation)
     // Double-voice instruments (flag bit 2) stack two voices; DMX detunes the
     // second by (fineTune/2 - 64) freq-index units for the chorused fullness.
     for (let vi = 0; vi < inst.voices.length; vi++) {
       const voice = inst.voices[vi];
       const fineOffset = vi === 1 ? (inst.fineTune >> 1) - 64 : 0;
-      this.loadVoice(midiCh, note, voice, inst, playNote, ch, carVolume, fineOffset);
+      this.loadVoice(midiCh, note, vol, voice, inst, playNote, ch, fineOffset);
     }
   }
 
-  private loadVoice(midiCh: number, note: number, voice: OplVoice, inst: Instrument,
-                    playNote: number, ch: MidiCh, carVolume: number, fineOffset: number): void {
-    const v = this.alloc(midiCh, note);
+  /**
+   * DMX volume curve (Chocolate Doom i_oplmusic.c SetVoiceVolume): fold note
+   * velocity and channel volume through VOLUME_MAP into carrier attenuation
+   * (0..0x3f). For additive/AM patches (feedback bit 0 set), scale the
+   * modulator attenuation too so both summed outputs track dynamics & swells.
+   */
+  private writeVoiceVolume(v: number, ch: MidiCh): void {
+    const vc = this.voices[v];
+    const voice = vc.voice;
+    if (!voice) return;
     const bank = bankOf(v), c = chIn(v);
     const mSlot = bank | OPL_MOD[c], cSlot = bank | OPL_CAR[c];
 
-    this.opl.write(0x20 + mSlot, voice.mod.char);
-    // Reg 0x40 = KSL (scale byte bits 6-7) | output level (bits 0-5).
-    this.opl.write(0x40 + mSlot, (voice.mod.scale & 0xc0) | (voice.mod.level & 0x3f));
-    this.opl.write(0x60 + mSlot, voice.mod.attack);
-    this.opl.write(0x80 + mSlot, voice.mod.sustain);
-    this.opl.write(0xe0 + mSlot, voice.mod.wave);
-    this.opl.write(0x20 + cSlot, voice.car.char);
-    this.opl.write(0x40 + cSlot, (voice.car.scale & 0xc0) | (carVolume & 0x3f));
-    this.opl.write(0x60 + cSlot, voice.car.attack);
-    this.opl.write(0x80 + cSlot, voice.car.sustain);
-    this.opl.write(0xe0 + cSlot, voice.car.wave);
-    // Feedback/connection. (No L/R bits — OPL2 has no stereo routing; the channel
-    // always outputs.)
-    this.opl.write(bank | (0xc0 + c), voice.feedback);
+    const midiVol = 2 * (VOLUME_MAP[ch.volume & 0x7f] + 1);
+    const full = (VOLUME_MAP[vc.noteVol & 0x7f] * midiVol) >> 9; // 0..0x3f
+    const carVol = 0x3f - full; // carrier level register (attenuation)
+
+    const carReg = (voice.car.scale & 0xc0) | (carVol & 0x3f);
+    if (carReg !== vc.carReg) {
+      vc.carReg = carReg;
+      this.opl.writeBuffered(0x40 + cSlot, carReg);
+    }
+
+    if (voice.feedback & 1) {
+      const modBase = voice.mod.level & 0x3f;
+      const modVol = modBase < carVol ? carVol : modBase;
+      const modReg = (voice.mod.scale & 0xc0) | (modVol & 0x3f);
+      if (modReg !== vc.modReg) {
+        vc.modReg = modReg;
+        this.opl.writeBuffered(0x40 + mSlot, modReg);
+      }
+    }
+  }
+
+  /** Channel volume changed (ctrl 3): update all currently sounding voices live. */
+  private updateChannelVolume(midiCh: number): void {
+    const ch = this.chans[midiCh];
+    for (let i = 0; i < NVOICES; i++) {
+      if (this.voices[i].midiCh === midiCh) this.writeVoiceVolume(i, ch);
+    }
+  }
+
+  private loadVoice(midiCh: number, note: number, noteVol: number, voice: OplVoice, inst: Instrument,
+                    playNote: number, ch: MidiCh, fineOffset: number): void {
+    const v = this.alloc(midiCh, note, noteVol);
+    const vc = this.voices[v];
+    vc.voice = voice;
+    const bank = bankOf(v), c = chIn(v);
+    const mSlot = bank | OPL_MOD[c], cSlot = bank | OPL_CAR[c];
+
+    this.opl.writeBuffered(0x20 + mSlot, voice.mod.char);
+    // FM mode: modulator stays at its patch level (timbre). Additive/AM mode
+    // (feedback & 1): writeVoiceVolume scales modulator attenuation alongside carrier.
+    if (!(voice.feedback & 1)) {
+      const modReg = (voice.mod.scale & 0xc0) | (voice.mod.level & 0x3f);
+      vc.modReg = modReg;
+      this.opl.writeBuffered(0x40 + mSlot, modReg);
+    }
+    this.opl.writeBuffered(0x60 + mSlot, voice.mod.attack);
+    this.opl.writeBuffered(0x80 + mSlot, voice.mod.sustain);
+    this.opl.writeBuffered(0xe0 + mSlot, voice.mod.wave);
+    this.opl.writeBuffered(0x20 + cSlot, voice.car.char);
+    this.opl.writeBuffered(0x60 + cSlot, voice.car.attack);
+    this.opl.writeBuffered(0x80 + cSlot, voice.car.sustain);
+    this.opl.writeBuffered(0xe0 + cSlot, voice.car.wave);
+    // Feedback/connection. (No L/R bits — OPL2 has no stereo routing.)
+    this.opl.writeBuffered(bank | (0xc0 + c), voice.feedback);
+    // Set carrier (and additive modulator) attenuation from noteVol + ch.volume.
+    this.writeVoiceVolume(v, ch);
 
     const useNote = (inst.flags & 1) ? inst.fixedNote : (playNote + voice.noteOffset);
-    this.voices[v].useNote = useNote;
-    this.voices[v].fineOffset = fineOffset;
+    vc.useNote = useNote;
+    vc.fineOffset = fineOffset;
     this.writeVoiceFreq(v, ch, true);
   }
 
@@ -243,8 +323,8 @@ export class MusicPlayer {
     const val = this.freqForVoice(vc.useNote, ch.pitch + vc.fineOffset);
     const b0 = (val >> 8) & 0x1f; // fnum-high(2) | block(3), no key bit
     vc.b0 = b0;
-    this.opl.write(bank | (0xa0 + c), val & 0xff);
-    this.opl.write(bank | (0xb0 + c), (keyOn ? 0x20 : 0) | b0);
+    this.opl.writeBuffered(bank | (0xa0 + c), val & 0xff);
+    this.opl.writeBuffered(bank | (0xb0 + c), (keyOn ? 0x20 : 0) | b0);
   }
 
   /** A pitch-bend changed: re-tune every note currently held on this channel. */
@@ -259,9 +339,51 @@ export class MusicPlayer {
     // Stop EVERY voice for this note (a double-voice note holds two).
     for (let i = 0; i < NVOICES; i++) {
       if (this.voices[i].midiCh === midiCh && this.voices[i].note === note) {
-        this.opl.write(bankOf(i) | (0xb0 + chIn(i)), this.voices[i].b0);
+        this.opl.writeBuffered(bankOf(i) | (0xb0 + chIn(i)), this.voices[i].b0);
         this.voices[i].midiCh = -1;
         this.voices[i].age = ++this.ageCounter; // mark release time for FIFO reuse
+      }
+    }
+  }
+
+  /** MUS system events: 10 = All Sounds Off, 11 = All Notes Off, 14 = Reset Controllers. */
+  private systemEvent(chn: number, sys: number): void {
+    switch (sys) {
+      case 10: // All Sounds Off: key off + immediate mute on this channel
+        for (let i = 0; i < NVOICES; i++) {
+          if (this.voices[i].midiCh === chn) {
+            const bank = bankOf(i), c = chIn(i);
+            const mSlot = bank | OPL_MOD[c], cSlot = bank | OPL_CAR[c];
+            this.opl.writeBuffered(0x80 + mSlot, 0x0f);
+            this.opl.writeBuffered(0x80 + cSlot, 0x0f);
+            this.opl.writeBuffered(0x40 + mSlot, 0x3f);
+            this.opl.writeBuffered(0x40 + cSlot, 0x3f);
+            this.opl.writeBuffered(bank | (0xb0 + c), this.voices[i].b0);
+            this.voices[i].midiCh = -1;
+            this.voices[i].voice = null;
+            this.voices[i].carReg = -1;
+            this.voices[i].modReg = -1;
+            this.voices[i].age = ++this.ageCounter;
+          }
+        }
+        break;
+      case 11: // All Notes Off: release all held notes on this channel
+        for (let i = 0; i < NVOICES; i++) {
+          if (this.voices[i].midiCh === chn) {
+            this.opl.writeBuffered(bankOf(i) | (0xb0 + chIn(i)), this.voices[i].b0);
+            this.voices[i].midiCh = -1;
+            this.voices[i].age = ++this.ageCounter;
+          }
+        }
+        break;
+      case 14: { // Reset All Controllers on this channel
+        const ch = this.chans[chn];
+        ch.volume = 127;
+        ch.lastVolume = 127;
+        ch.pitch = 0;
+        this.updateChannelVolume(chn);
+        this.bendChannel(chn);
+        break;
       }
     }
   }
@@ -276,28 +398,39 @@ export class MusicPlayer {
       const chn = ev & 0xf;
       switch (type) {
         case 0: { // release note
+          if (this.pos >= this.score.length) { this.restartOrStop(); return; }
           const note = this.score[this.pos++] & 0x7f;
           this.stopNote(chn, note);
           break;
         }
-        case 1: { // play note
+        case 1: { // play note (reuses per-channel lastVolume when bit 7 is clear)
+          if (this.pos >= this.score.length) { this.restartOrStop(); return; }
           const b = this.score[this.pos++];
           const note = b & 0x7f;
-          let vol = 100;
-          if (b & 0x80) vol = this.score[this.pos++] & 0x7f;
-          this.startNote(chn, note, vol);
+          if (b & 0x80) {
+            if (this.pos >= this.score.length) { this.restartOrStop(); return; }
+            this.chans[chn].lastVolume = this.score[this.pos++] & 0x7f;
+          }
+          this.startNote(chn, note, this.chans[chn].lastVolume);
           break;
         }
         case 2: { // pitch bend (0..255, 128 = centre = ±2 semitones range)
+          if (this.pos >= this.score.length) { this.restartOrStop(); return; }
           const amt = this.score[this.pos++];
           this.chans[chn].pitch = (amt >> 1) - 64; // MUS wheel -> DMX bend units
           this.bendChannel(chn); // re-tune held notes so the bend/vibrato is heard
           break;
         }
-        case 3: this.pos++; break;           // system event
-        case 4: {                            // controller
-          const ctrl = this.score[this.pos++];
-          const val = this.score[this.pos++];
+        case 3: { // system event (1 data byte: 10=AllSoundsOff, 11=AllNotesOff, 14=ResetCtrl)
+          if (this.pos >= this.score.length) { this.restartOrStop(); return; }
+          const sys = this.score[this.pos++] & 0x7f;
+          this.systemEvent(chn, sys);
+          break;
+        }
+        case 4: { // controller (2 data bytes)
+          if (this.pos + 1 >= this.score.length) { this.restartOrStop(); return; }
+          const ctrl = this.score[this.pos++] & 0x7f;
+          const val = this.score[this.pos++] & 0x7f;
           this.controller(chn, ctrl, val);
           break;
         }
@@ -307,7 +440,11 @@ export class MusicPlayer {
       }
       if (ev & 0x80) { // last event of the group: a delay follows
         let d = 0, b: number;
-        do { b = this.score[this.pos++]; d = d * 128 + (b & 0x7f); } while (b & 0x80);
+        do {
+          if (this.pos >= this.score.length) { this.restartOrStop(); return; }
+          b = this.score[this.pos++];
+          d = d * 128 + (b & 0x7f);
+        } while (b & 0x80);
         this.delay = d;
         return;
       }
@@ -317,19 +454,34 @@ export class MusicPlayer {
   private controller(chn: number, ctrl: number, val: number): void {
     switch (ctrl) {
       case 0: this.chans[chn].instrument = val; break; // instrument (program) change
-      case 3: this.chans[chn].volume = val; break;     // channel volume
-      // pan (4), expression, etc. omitted for a first pass.
+      case 3: // channel volume — update sounding voices in real time
+        this.chans[chn].volume = val;
+        this.updateChannelVolume(chn);
+        break;
+      case 10:
+      case 11:
+      case 14:
+        this.systemEvent(chn, ctrl);
+        break;
     }
   }
 
   private restartOrStop(): void {
-    if (this.loop) { this.pos = 0; this.delay = 0; this.allNotesOff(); }
-    else this.playing = false;
+    if (this.loop) {
+      this.pos = 0;
+      this.delay = 0;
+      this.tickAcc = 0;
+      this.allNotesOff();
+      this.resetChannels();
+    } else {
+      this.playing = false;
+      this.allNotesOff();
+    }
   }
 
   /** Render `out.length` mono samples, driving the 140 Hz tick clock. */
   generate(out: Float32Array): void {
-    if (!this.playing) { out.fill(0); return; }
+    if (!this.playing || this.paused) { out.fill(0); return; }
     let i = 0;
     while (i < out.length) {
       if (this.tickAcc <= 0) {

@@ -8,16 +8,21 @@
 </head>
 <body>
 <div id="toolbar">
-  <span class="c-filter">filter: <select id="pp"></select></span>
+  <span class="c-filter c-screen-filter">screen: <select id="pp-screen" aria-label="Screen effect"></select></span>
+  <span class="c-filter c-surface-filter">surfaces: <select id="pp" aria-label="All surfaces effect"></select></span>
+  <button type="button" class="c-filter fx-trigger" id="filters-btn" aria-expanded="false" aria-controls="filter-panel">per-object <span class="fx-badge" id="filters-badge" hidden>0</span> <span class="fx-caret" aria-hidden="true">▾</span></button>
+  <span class="c-pack">render pack: <select id="render-pack" aria-label="Render Pack"></select><span id="render-pack-status" aria-live="polite"></span></span>
   <span class="c-info sep">|</span>
   <span class="c-info"><a id="src" href="" target="_blank" rel="noopener">src</a></span>
   <span class="c-info">author: <a id="author" href="" target="_blank" rel="noopener"></a></span>
   <span class="c-info">license: <a id="license" href="" target="_blank" rel="noopener"></a></span>
   <span class="c-help spacer"></span>
+  <button type="button" class="c-controls" id="controls-btn" aria-expanded="false" aria-controls="controls-panel">Controls <span class="ctrl-caret" aria-hidden="true">▾</span></button>
   <a class="c-help" id="help" href="https://github.com/greggman/WebGPU-DOOM/blob/main/docs/post-process-wgsl.md" target="_blank" rel="noopener" title="Shader inputs &amp; docs">?</a>
   <button class="c-edit" id="editbtn">edit</button>
 </div>
 <div id="stage">
+  <div id="filter-panel" class="fx-panel" hidden role="region" aria-label="Graphical filters"></div>
   <canvas id="screen" tabindex="0"></canvas>
   <div id="splitter"></div>
   <div id="editor">

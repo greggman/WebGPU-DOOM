@@ -10,6 +10,7 @@ import type { PostEffect } from './effect.js';
 // shimmer a touch in motion — part of the 1-bit charm.)
 export const oneBit: PostEffect = {
   name: '1-bit',
+  scope: 'surface',
   author: 'Claude',
   wgsl: `
 fn luma3(c: vec3f) -> f32 { return dot(c, vec3f(0.299, 0.587, 0.114)); }

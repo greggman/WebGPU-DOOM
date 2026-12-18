@@ -18,9 +18,12 @@ import {
   NONE_EFFECT, CUSTOM_EFFECT, CATEGORY_MASK_ALL,
   createDefaultFilterConfig, cloneFilterConfig, sanitizeFilterConfig,
   applySingleEffect, setScreenFilter, setObjectFilter, applyAllObjectsFilter,
-  primaryEffectName, planFilterPasses, isScreenEffect,
+  primaryEffectName, isScreenEffect,
   type FilterConfig, type ObjectCategoryId, type CustomShaderTarget,
 } from '../filter-config.js';
+import {
+  WATER_PBR_DEFAULT, WATER_PBR_INTERNAL_EFFECT, WATER_PBR_EFFECT, planCombinedPasses,
+} from '../water-pbr.js';
 
 const VS = `#version 300 es
 void main(){ vec2 p=vec2(gl_VertexID==1?3.0:-1.0, gl_VertexID==2?3.0:-1.0); gl_Position=vec4(p,0.0,1.0); }`;
@@ -34,6 +37,7 @@ precision highp usampler2D;
 uniform vec3 iResolution;
 uniform float iTime;
 uniform float iFrame;
+uniform uint iWaterPbr;
 uniform vec4 iMouse;
 uniform sampler2D iChannel0;    // scene colour
 uniform sampler2D iChannelND;   // normal.xyz + linear depth.w
@@ -81,6 +85,7 @@ const float kSurfWallLower  = 5.0;  // below a higher back floor — lift/step f
 const float kSurfWallSolid  = 6.0;  // one-sided wall, floor to ceiling
 float iSurfaceKind(vec2 uv){ uvec4 m = iMeta(uv); return (m.w & 7u) != 1u ? 0.0 : float(m.z & 7u); }
 bool iSurfaceIsLiquid(vec2 uv){ uvec4 m = iMeta(uv); return (m.w & 7u) == 1u && (m.z & 8u) != 0u; }
+bool iWaterPbrEnabled(){ return iWaterPbr != 0u; }
 const float kSpcDoor     = 1.0;
 const float kSpcSwitch   = 2.0;    // wall wearing an SW1/SW2 switch graphic
 const float kSpcLift     = 4.0;
@@ -138,6 +143,7 @@ interface Locs {
   iResolution: WebGLUniformLocation | null;
   iTime: WebGLUniformLocation | null;
   iFrame: WebGLUniformLocation | null;
+  iWaterPbr: WebGLUniformLocation | null;
   iMouse: WebGLUniformLocation | null;
   iChannel0: WebGLUniformLocation | null;
   iChannelND: WebGLUniformLocation | null;
@@ -243,6 +249,7 @@ export function createWebGL2PostProcess(gl: WebGL2RenderingContext): WebGL2PostP
       iResolution: gl.getUniformLocation(prog, 'iResolution'),
       iTime: gl.getUniformLocation(prog, 'iTime'),
       iFrame: gl.getUniformLocation(prog, 'iFrame'),
+      iWaterPbr: gl.getUniformLocation(prog, 'iWaterPbr'),
       iMouse: gl.getUniformLocation(prog, 'iMouse'),
       iChannel0: gl.getUniformLocation(prog, 'iChannel0'),
       iChannelND: gl.getUniformLocation(prog, 'iChannelND'),
@@ -273,6 +280,16 @@ export function createWebGL2PostProcess(gl: WebGL2RenderingContext): WebGL2PostP
     if (name === CUSTOM_EFFECT && customProg) return customProg;
     let p = progs.get(name);
     if (!p) {
+      if (name === WATER_PBR_INTERNAL_EFFECT) {
+        try {
+          p = compile(WATER_PBR_EFFECT.glsl);
+        } catch (err) {
+          console.warn('water-pbr shader failed to compile — falling back to passthrough:', err);
+          p = progs.get(usable[0].name) ?? compile(usable[0].glsl);
+        }
+        progs.set(name, p);
+        return p;
+      }
       const eff = usable.find((e) => e.name === name) ?? usable[0];
       try {
         p = compile(eff.glsl);
@@ -309,6 +326,7 @@ export function createWebGL2PostProcess(gl: WebGL2RenderingContext): WebGL2PostP
   let focusedEffect = NONE_EFFECT;
   let focusedTarget: 'screen' | 'surface' = 'surface';
   let customTarget: CustomShaderTarget | null = null;
+  let waterPbrEnabled = WATER_PBR_DEFAULT;
 
   let time = 0, frame = 0;
   const mouse = new Float32Array([0, 0, 0, 0]);
@@ -335,7 +353,7 @@ export function createWebGL2PostProcess(gl: WebGL2RenderingContext): WebGL2PostP
   };
 
   const warmPasses = (): void => {
-    for (const pass of planFilterPasses(filterConfig, customTarget)) {
+    for (const pass of planCombinedPasses(filterConfig, customTarget, waterPbrEnabled)) {
       get(pass.effect);
     }
   };
@@ -387,6 +405,12 @@ export function createWebGL2PostProcess(gl: WebGL2RenderingContext): WebGL2PostP
       filterConfig = createDefaultFilterConfig();
       focusedEffect = NONE_EFFECT;
       focusedTarget = 'surface';
+      warmPasses();
+    },
+    isWaterPbrEnabled: () => waterPbrEnabled,
+    setWaterPbrEnabled(enabled: boolean): void {
+      waterPbrEnabled = Boolean(enabled);
+      warmPasses();
     },
     setMouse(x, y, down): void { mouse[0] = x; mouse[1] = y; mouse[2] = down ? 1 : 0; },
     setCamera(pos, right, up, fwd, tanX, tanY, viewOffsetY = 0, viewScaleY = 1): void {
@@ -429,6 +453,7 @@ export function createWebGL2PostProcess(gl: WebGL2RenderingContext): WebGL2PostP
           customTarget = { kind: 'all' };
         }
       }
+      warmPasses();
       await Promise.all(p.channels.map((c) => c.load));
       return [
         ...p.parseErrs.map((e) => ({ line: e.line, col: 1, message: e.message, kind: 'resource' as const })),
@@ -440,7 +465,7 @@ export function createWebGL2PostProcess(gl: WebGL2RenderingContext): WebGL2PostP
       time += dtMs / 1000;
       frame += 1;
 
-      const passes = planFilterPasses(filterConfig, customTarget);
+      const passes = planCombinedPasses(filterConfig, customTarget, waterPbrEnabled);
       if (passes.some((p) => p.target === 'scratch' || p.source === 'scratch')) {
         ensureScratch(width, height);
       }
@@ -466,6 +491,7 @@ export function createWebGL2PostProcess(gl: WebGL2RenderingContext): WebGL2PostP
         gl.uniform3f(p.loc.iResolution, width, height, 1);
         gl.uniform1f(p.loc.iTime, time);
         gl.uniform1f(p.loc.iFrame, frame);
+        if (p.loc.iWaterPbr !== null) gl.uniform1ui(p.loc.iWaterPbr, pass.waterPbrUniform);
         gl.uniform4f(p.loc.iMouse, mouse[0], mouse[1], mouse[2], 0);
         gl.uniform3f(p.loc.iCamPos, cam[0], cam[1], cam[2]);
         gl.uniform3f(p.loc.iCamRight, cam[3], cam[4], cam[5]);

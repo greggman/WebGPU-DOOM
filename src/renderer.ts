@@ -67,6 +67,10 @@ export interface PostProcessControl {
   setAllObjectEffects(name: string): void;
   /** Reset both whole-screen and all per-object filters back to 'none'. */
   resetFilters(): void;
+  /** Whether realtime PBR rendering on water/liquid surfaces is enabled (default false). */
+  isWaterPbrEnabled(): boolean;
+  /** Toggle realtime PBR rendering on water/liquid surfaces live at runtime. */
+  setWaterPbrEnabled(enabled: boolean): void;
   /** Cursor for iMouse (device px, button state). */
   setMouse(x: number, y: number, down: boolean): void;
   /** Per-frame camera, for world-position reconstruction (iWorldPos). Basis

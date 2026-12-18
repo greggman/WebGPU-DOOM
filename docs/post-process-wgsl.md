@@ -60,6 +60,7 @@ Sample these with a 0..1 UV:
 | `iSurfaceIsLiquid(uv)`| `bool`| `true` on animated liquid floor flats (`NUKAGE*`, `FWATER*`, `SWATER*`, `LAVA*`, `BLOOD*`, `SLIME*`) |
 | `iSurfaceFlags(uv)`   | `f32` | bit mask of what it **does** (`0` off world geometry) |
 | `iSurfaceHas(uv, k)`  | `bool`| whether that mask contains flag `k` |
+| `iWaterPbrEnabled()`  | `bool`| `true` when the Water/Liquid Realtime PBR toggle is enabled (off by default) |
 
 World surfaces (walls, floors and ceilings) all share `iSpriteCategory(uv) == 1`,
 so these two split them apart — enough to shade a door, a lift front or a slime

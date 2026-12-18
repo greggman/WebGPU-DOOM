@@ -72,3 +72,13 @@ export class Wad {
     return this.lumpNum(this.getNumForName(name));
   }
 }
+
+/** doomdef.h GameMode_t — subset relevant to weapon and content availability. */
+export type GameMode = 'shareware' | 'registered' | 'commercial';
+
+/** d_main.c IdentifyVersion: infer IWAD edition from its map lumps. */
+export function detectGameMode(wad: Pick<Wad, 'checkNumForName'>): GameMode {
+  if (wad.checkNumForName('MAP01') >= 0) return 'commercial';
+  if (wad.checkNumForName('E2M1') >= 0) return 'registered';
+  return 'shareware';
+}

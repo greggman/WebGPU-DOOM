@@ -1,0 +1,578 @@
+// Top web UI Controls dropdown/popover for movement (Always Run), mouse,
+// vertical mouselook, auto-aim, and crosshair settings across all 4
+// WebGPU-DOOM entry pages.
+//
+// Keeps DOOM's 320×200 in-game Options menu clean and vanilla while exposing
+// new options in a scrollable top-bar web UI popover with bidirectional
+// sensitivity sync and zero focus/pointer-lock interference during gameplay.
+
+import {
+  MOUSE_SENS_DEFAULT,
+  MOUSE_SENS_MAX,
+  MOUSE_SENS_MIN,
+  clampMouseSens,
+  mouseSensitivityDisplay,
+} from './mouse_controls.js';
+
+export interface ControlsState {
+  alwaysRun: boolean;
+  mouseSens: number;
+  mouseMove: boolean;
+  verticalLook: boolean;
+  invertMouseY: boolean;
+  autoAim: boolean;
+  crosshair: boolean;
+}
+
+export interface ControlsBindings {
+  getState(): ControlsState;
+  setAlwaysRun(on: boolean): void;
+  setMouseSens(v: number): void;
+  setMouseMove(on: boolean): void;
+  setVerticalLook(on: boolean): void;
+  setInvertMouseY(on: boolean): void;
+  setAutoAim(on: boolean): void;
+  setCrosshair(on: boolean): void;
+  resetDefaults(): void;
+}
+
+export interface ControlsUIEnv {
+  document?: Document;
+  window?: Window;
+}
+
+export interface ControlsUIHandle {
+  readonly button: HTMLButtonElement;
+  readonly panel: HTMLElement;
+  sync(): void;
+  open(): void;
+  close(returnFocus?: boolean): void;
+  isOpen(): boolean;
+  destroy(): void;
+}
+
+const PANEL_KEY_GUARD = new Set([
+  'ArrowLeft',
+  'ArrowRight',
+  'ArrowUp',
+  'ArrowDown',
+  'Home',
+  'End',
+  'PageUp',
+  'PageDown',
+  'Space',
+  'Enter',
+]);
+
+const HINT_ALWAYS_RUN_OFF = 'Walk by default; hold Shift to run (original DOOM)';
+const HINT_ALWAYS_RUN_ON = 'Run by default; hold Shift to walk';
+
+function isDefaultState(s: ControlsState): boolean {
+  return (
+    !s.alwaysRun &&
+    s.mouseSens === MOUSE_SENS_DEFAULT &&
+    s.mouseMove === true &&
+    s.verticalLook === false &&
+    s.invertMouseY === false &&
+    s.autoAim === true &&
+    s.crosshair === false
+  );
+}
+
+export function wireControlsUI(
+  canvas: HTMLCanvasElement,
+  bindings: ControlsBindings,
+  env?: ControlsUIEnv,
+): ControlsUIHandle {
+  const doc = env?.document ?? document;
+  const win = env?.window ?? window;
+
+  let button = doc.querySelector<HTMLButtonElement>('#controls-btn');
+  let createdButton = false;
+  if (!button) {
+    button = doc.createElement('button');
+    button.type = 'button';
+    button.id = 'controls-btn';
+    button.className = 'c-controls';
+    button.appendChild(doc.createTextNode('Controls '));
+    const caret = doc.createElement('span');
+    caret.className = 'ctrl-caret';
+    caret.setAttribute('aria-hidden', 'true');
+    caret.textContent = '▾';
+    button.appendChild(caret);
+
+    const toolbar = doc.querySelector('#toolbar');
+    if (toolbar) {
+      const help = toolbar.querySelector('#help');
+      if (help) toolbar.insertBefore(button, help);
+      else toolbar.appendChild(button);
+    } else {
+      button.classList.add('ctrl-floating');
+      doc.body.appendChild(button);
+    }
+    createdButton = true;
+  }
+
+  button.setAttribute('aria-expanded', 'false');
+  button.setAttribute('aria-controls', 'controls-panel');
+
+  const existingPanel = doc.querySelector('#controls-panel');
+  if (existingPanel && existingPanel.parentNode) {
+    existingPanel.parentNode.removeChild(existingPanel);
+  }
+
+  const panel = doc.createElement('div');
+  panel.id = 'controls-panel';
+  panel.className = 'ctrl-panel';
+  panel.setAttribute('role', 'dialog');
+  panel.setAttribute('aria-label', 'Movement, mouse and aim controls');
+  panel.hidden = true;
+
+  // Sticky header
+  const header = doc.createElement('div');
+  header.className = 'ctrl-header';
+
+  const title = doc.createElement('span');
+  title.className = 'ctrl-title';
+  title.textContent = 'Controls';
+
+  const headerActions = doc.createElement('div');
+  headerActions.className = 'ctrl-header-actions';
+
+  const resetBtn = doc.createElement('button');
+  resetBtn.type = 'button';
+  resetBtn.id = 'ctrl-reset';
+  resetBtn.className = 'ctrl-btn';
+  resetBtn.textContent = 'Reset';
+
+  const closeBtn = doc.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.id = 'ctrl-close';
+  closeBtn.className = 'ctrl-btn ctrl-close';
+  closeBtn.setAttribute('aria-label', 'Close controls');
+  closeBtn.textContent = '×';
+
+  headerActions.appendChild(resetBtn);
+  headerActions.appendChild(closeBtn);
+  header.appendChild(title);
+  header.appendChild(headerActions);
+  panel.appendChild(header);
+
+  interface ToggleRow {
+    row: HTMLLabelElement;
+    input: HTMLInputElement;
+    hintEl: HTMLSpanElement;
+  }
+
+  const makeToggleRow = (
+    id: string,
+    labelTitle: string,
+    hintText: string,
+    extraClass?: string,
+  ): ToggleRow => {
+    const row = doc.createElement('label');
+    row.htmlFor = id;
+    row.className = extraClass ? `ctrl-row ${extraClass}` : 'ctrl-row';
+
+    const textCol = doc.createElement('span');
+    textCol.className = 'ctrl-row-text';
+
+    const titleEl = doc.createElement('span');
+    titleEl.className = 'ctrl-row-title';
+    titleEl.textContent = labelTitle;
+
+    const hintEl = doc.createElement('span');
+    hintEl.id = `${id}-hint`;
+    hintEl.className = 'ctrl-row-hint';
+    hintEl.textContent = hintText;
+
+    textCol.appendChild(titleEl);
+    textCol.appendChild(hintEl);
+
+    const input = doc.createElement('input');
+    input.type = 'checkbox';
+    input.id = id;
+    input.className = 'ctrl-switch';
+
+    row.appendChild(textCol);
+    row.appendChild(input);
+    return { row, input, hintEl };
+  };
+
+  // Section 1: Movement
+  const movementSection = doc.createElement('div');
+  movementSection.className = 'ctrl-section';
+
+  const movementHeading = doc.createElement('div');
+  movementHeading.className = 'ctrl-section-title';
+  movementHeading.textContent = 'Movement';
+  movementSection.appendChild(movementHeading);
+
+  const alwaysRunRow = makeToggleRow(
+    'ctrl-always-run',
+    'Always Run',
+    HINT_ALWAYS_RUN_OFF,
+  );
+
+  movementSection.appendChild(alwaysRunRow.row);
+  panel.appendChild(movementSection);
+
+  // Section 2: Mouse
+  const mouseSection = doc.createElement('div');
+  mouseSection.className = 'ctrl-section';
+
+  const mouseHeading = doc.createElement('div');
+  mouseHeading.className = 'ctrl-section-title';
+  mouseHeading.textContent = 'Mouse';
+  mouseSection.appendChild(mouseHeading);
+
+  // Sensitivity slider block
+  const sliderBlock = doc.createElement('div');
+  sliderBlock.className = 'ctrl-slider-block';
+
+  const sliderTop = doc.createElement('div');
+  sliderTop.className = 'ctrl-slider-top';
+
+  const sensLabel = doc.createElement('label');
+  sensLabel.htmlFor = 'ctrl-mouse-sens';
+  sensLabel.className = 'ctrl-label';
+  sensLabel.textContent = 'Mouse Sensitivity';
+
+  const sensVal = doc.createElement('span');
+  sensVal.id = 'ctrl-mouse-sens-val';
+  sensVal.className = 'ctrl-value';
+  sensVal.textContent = mouseSensitivityDisplay(MOUSE_SENS_DEFAULT);
+
+  sliderTop.appendChild(sensLabel);
+  sliderTop.appendChild(sensVal);
+
+  const sensInput = doc.createElement('input');
+  sensInput.type = 'range';
+  sensInput.id = 'ctrl-mouse-sens';
+  sensInput.className = 'ctrl-range';
+  sensInput.min = String(MOUSE_SENS_MIN);
+  sensInput.max = String(MOUSE_SENS_MAX);
+  sensInput.step = '1';
+
+  const scaleRow = doc.createElement('div');
+  scaleRow.className = 'ctrl-scale';
+  for (const labelText of ['0.1×', '1.0× (default)', '10.0×']) {
+    const s = doc.createElement('span');
+    s.textContent = labelText;
+    scaleRow.appendChild(s);
+  }
+
+  sliderBlock.appendChild(sliderTop);
+  sliderBlock.appendChild(sensInput);
+  sliderBlock.appendChild(scaleRow);
+  mouseSection.appendChild(sliderBlock);
+
+  const mouseMoveRow = makeToggleRow(
+    'ctrl-mouse-move',
+    'Mouse Forward/Back',
+    'Push/pull mouse to walk forward & back (original DOOM)',
+  );
+  const verticalLookRow = makeToggleRow(
+    'ctrl-vertical-look',
+    'Vertical Mouse Look',
+    'Look up & down with mouse (±75°; disables mouse walk)',
+  );
+  const invertYRow = makeToggleRow(
+    'ctrl-invert-y',
+    'Invert Mouse Y',
+    'Requires Vertical Mouse Look',
+    'ctrl-subrow',
+  );
+
+  mouseSection.appendChild(mouseMoveRow.row);
+  mouseSection.appendChild(verticalLookRow.row);
+  mouseSection.appendChild(invertYRow.row);
+  panel.appendChild(mouseSection);
+
+  // Section 3: Aim & HUD
+  const aimSection = doc.createElement('div');
+  aimSection.className = 'ctrl-section';
+
+  const aimHeading = doc.createElement('div');
+  aimHeading.className = 'ctrl-section-title';
+  aimHeading.textContent = 'Aim & HUD';
+  aimSection.appendChild(aimHeading);
+
+  const autoAimRow = makeToggleRow(
+    'ctrl-auto-aim',
+    'Auto-Aim',
+    'Vertical aim assist (off fires strictly along yaw/pitch)',
+  );
+  const crosshairRow = makeToggleRow(
+    'ctrl-crosshair',
+    'Visual Crosshair',
+    'Centered aiming reticle during first-person play',
+  );
+
+  aimSection.appendChild(autoAimRow.row);
+  aimSection.appendChild(crosshairRow.row);
+  panel.appendChild(aimSection);
+
+  doc.body.appendChild(panel);
+
+  const focusCanvas = (): void => {
+    try {
+      canvas.focus({ preventScroll: true });
+    } catch {
+      canvas.focus();
+    }
+  };
+
+  const positionPanel = (): void => {
+    if (panel.hidden) return;
+    const vw = Math.max(240, win.innerWidth || 960);
+    const vh = Math.max(180, win.innerHeight || 600);
+    const rect = button!.getBoundingClientRect?.() ?? {
+      left: vw - 110,
+      right: vw - 12,
+      top: 6,
+      bottom: 34,
+      width: 98,
+      height: 28,
+    };
+    const hasRect = rect.width > 0 || rect.height > 0 || rect.bottom > 0;
+    const top = Math.max(8, Math.round((hasRect ? rect.bottom : 36) + 6));
+    const maxHeight = Math.max(120, Math.round(vh - top - 8));
+    panel.style.top = `${top}px`;
+    panel.style.maxHeight = `${maxHeight}px`;
+
+    const measuredW = panel.getBoundingClientRect?.().width || 0;
+    const panelWidth = measuredW > 0 ? measuredW : Math.min(340, vw - 16);
+    const btnCenter = hasRect ? (rect.left + rect.right) / 2 : vw - 60;
+    let left = btnCenter > vw / 2
+      ? (hasRect ? rect.right : vw - 12) - panelWidth
+      : (hasRect ? rect.left : 12);
+    const maxLeft = Math.max(8, vw - panelWidth - 8);
+    left = Math.max(8, Math.min(maxLeft, Math.round(left)));
+    panel.style.left = `${left}px`;
+  };
+
+  const sync = (): void => {
+    const s = bindings.getState();
+    alwaysRunRow.input.checked = s.alwaysRun;
+    alwaysRunRow.hintEl.textContent = s.alwaysRun ? HINT_ALWAYS_RUN_ON : HINT_ALWAYS_RUN_OFF;
+    sensInput.value = String(s.mouseSens);
+    sensVal.textContent = mouseSensitivityDisplay(s.mouseSens);
+    mouseMoveRow.input.checked = s.mouseMove;
+    verticalLookRow.input.checked = s.verticalLook;
+    invertYRow.input.checked = s.invertMouseY;
+    invertYRow.input.disabled = !s.verticalLook;
+    invertYRow.row.classList.toggle('is-disabled', !s.verticalLook);
+    invertYRow.hintEl.textContent = s.verticalLook
+      ? 'Pull back to look up'
+      : 'Requires Vertical Mouse Look';
+    autoAimRow.input.checked = s.autoAim;
+    crosshairRow.input.checked = s.crosshair;
+
+    const customized = !isDefaultState(s);
+    resetBtn.disabled = !customized;
+    if (customized) button!.dataset.custom = 'true';
+    else delete button!.dataset.custom;
+  };
+
+  const isOpen = (): boolean => !panel.hidden;
+
+  const open = (): void => {
+    if (doc.pointerLockElement && typeof doc.exitPointerLock === 'function') {
+      try { doc.exitPointerLock(); } catch { /* ignore */ }
+    }
+    sync();
+    panel.hidden = false;
+    button!.setAttribute('aria-expanded', 'true');
+    button!.classList.add('is-open');
+    positionPanel();
+  };
+
+  const close = (returnFocus = false): void => {
+    if (!panel.hidden) {
+      panel.hidden = true;
+    }
+    button!.setAttribute('aria-expanded', 'false');
+    button!.classList.remove('is-open');
+    const active = doc.activeElement as HTMLElement | null;
+    if (active && (panel.contains(active) || active === button)) {
+      active.blur?.();
+    }
+    if (returnFocus) focusCanvas();
+  };
+
+  const stopEvent = (e: Event): void => e.stopPropagation();
+
+  const onButtonClick = (e: MouseEvent): void => {
+    e.stopPropagation();
+    if (panel.hidden) open();
+    else close(e.detail > 0);
+    if (e.detail > 0) {
+      button!.blur();
+      focusCanvas();
+    }
+  };
+
+  const onCloseClick = (e: MouseEvent): void => {
+    e.stopPropagation();
+    close(true);
+  };
+
+  const onResetClick = (e: MouseEvent): void => {
+    e.stopPropagation();
+    bindings.resetDefaults();
+    sync();
+    if (e.detail > 0) {
+      resetBtn.blur();
+      focusCanvas();
+    }
+  };
+
+  const onSensInput = (): void => {
+    const val = clampMouseSens(Number(sensInput.value));
+    bindings.setMouseSens(val);
+    sync();
+  };
+
+  const onSensPointerUp = (): void => {
+    sensInput.blur();
+    focusCanvas();
+  };
+
+  // Chromium synthesizes a click with detail === 0 and focuses the input when
+  // clicking the wrapping <label> text, so track pointer presses on the row.
+  let pointerToggle = false;
+  const onRowPointerDown = (): void => {
+    pointerToggle = true;
+  };
+  const onRowKeyDown = (): void => {
+    pointerToggle = false;
+  };
+
+  const bindToggle = (toggle: ToggleRow, setter: (on: boolean) => void): (() => void) => {
+    const { row, input } = toggle;
+    const onChange = (): void => {
+      setter(input.checked);
+      sync();
+      if (pointerToggle) {
+        pointerToggle = false;
+        input.blur();
+        focusCanvas();
+      }
+    };
+    const onClick = (e: MouseEvent): void => {
+      e.stopPropagation();
+      if (e.detail > 0 || pointerToggle) {
+        pointerToggle = false;
+        input.blur();
+        focusCanvas();
+      }
+    };
+    row.addEventListener('pointerdown', onRowPointerDown);
+    row.addEventListener('mousedown', onRowPointerDown);
+    row.addEventListener('keydown', onRowKeyDown);
+    input.addEventListener('change', onChange);
+    input.addEventListener('click', onClick);
+    return () => {
+      row.removeEventListener('pointerdown', onRowPointerDown);
+      row.removeEventListener('mousedown', onRowPointerDown);
+      row.removeEventListener('keydown', onRowKeyDown);
+      input.removeEventListener('change', onChange);
+      input.removeEventListener('click', onClick);
+    };
+  };
+
+  const onPanelKeyDown = (e: KeyboardEvent): void => {
+    if (PANEL_KEY_GUARD.has(e.code)) e.stopPropagation();
+  };
+
+  const onDocPointerDown = (e: Event): void => {
+    if (panel.hidden) return;
+    const target = e.target as Node | null;
+    if (target && (panel.contains(target) || button!.contains(target))) return;
+    close(false);
+  };
+
+  const onDocPointerLockChange = (): void => {
+    if (doc.pointerLockElement === canvas && !panel.hidden) {
+      close(false);
+    }
+  };
+
+  const onWinKeyDownCapture = (e: KeyboardEvent): void => {
+    if (panel.hidden) return;
+    if (e.code === 'Escape') {
+      close(true);
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+  };
+
+  const onWinResize = (): void => {
+    if (!panel.hidden) positionPanel();
+  };
+
+  for (const ev of ['mousedown', 'pointerdown'] as const) {
+    button.addEventListener(ev, stopEvent);
+    panel.addEventListener(ev, stopEvent);
+  }
+  panel.addEventListener('click', stopEvent);
+  panel.addEventListener('keydown', onPanelKeyDown);
+
+  button.addEventListener('click', onButtonClick);
+  closeBtn.addEventListener('click', onCloseClick);
+  resetBtn.addEventListener('click', onResetClick);
+
+  sensInput.addEventListener('input', onSensInput);
+  sensInput.addEventListener('change', onSensInput);
+  sensInput.addEventListener('pointerup', onSensPointerUp);
+
+  const unbindToggles = [
+    bindToggle(alwaysRunRow, (on) => bindings.setAlwaysRun(on)),
+    bindToggle(mouseMoveRow, (on) => bindings.setMouseMove(on)),
+    bindToggle(verticalLookRow, (on) => bindings.setVerticalLook(on)),
+    bindToggle(invertYRow, (on) => bindings.setInvertMouseY(on)),
+    bindToggle(autoAimRow, (on) => bindings.setAutoAim(on)),
+    bindToggle(crosshairRow, (on) => bindings.setCrosshair(on)),
+  ];
+
+  doc.addEventListener('pointerdown', onDocPointerDown);
+  doc.addEventListener('pointerlockchange', onDocPointerLockChange);
+  win.addEventListener('keydown', onWinKeyDownCapture, true);
+  win.addEventListener('resize', onWinResize);
+
+  sync();
+
+  const destroy = (): void => {
+    close(false);
+    for (const ev of ['mousedown', 'pointerdown'] as const) {
+      button!.removeEventListener(ev, stopEvent);
+      panel.removeEventListener(ev, stopEvent);
+    }
+    panel.removeEventListener('click', stopEvent);
+    panel.removeEventListener('keydown', onPanelKeyDown);
+    button!.removeEventListener('click', onButtonClick);
+    closeBtn.removeEventListener('click', onCloseClick);
+    resetBtn.removeEventListener('click', onResetClick);
+    sensInput.removeEventListener('input', onSensInput);
+    sensInput.removeEventListener('change', onSensInput);
+    sensInput.removeEventListener('pointerup', onSensPointerUp);
+    for (const unbind of unbindToggles) unbind();
+    doc.removeEventListener('pointerdown', onDocPointerDown);
+    doc.removeEventListener('pointerlockchange', onDocPointerLockChange);
+    win.removeEventListener('keydown', onWinKeyDownCapture, true);
+    win.removeEventListener('resize', onWinResize);
+    if (panel.parentNode) panel.parentNode.removeChild(panel);
+    if (createdButton && button!.parentNode) button!.parentNode.removeChild(button!);
+  };
+
+  return {
+    button,
+    panel,
+    sync,
+    open,
+    close,
+    isOpen,
+    destroy,
+  };
+}

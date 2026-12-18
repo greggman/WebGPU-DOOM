@@ -1,37 +1,53 @@
-// 2D patch overlay: status bar, menus, messages, the intermission.
+// 2D patch overlay: status bar, menus, messages, intermission, and weapon psprites.
 //
-// DOOM's UI is drawn in a fixed 320x200 virtual space and scaled to the screen.
-// Everything is an indexed patch blitted fullbright — no distance shading, no
-// COLORMAP row selection, just PLAYPAL. So this is a much simpler pass than the
-// world renderer: one instanced quad per patch, positions rebuilt each frame.
+// DOOM's UI is drawn in a fixed 320x200 virtual space centered in a 4:3 frame
+// (preserving CRT 1.2x pixel aspect ratio without horizontal stretching on
+// widescreen displays). Regular UI patches resolve directly through PLAYPAL;
+// weapon psprites additionally support COLORMAP shading (sector light,
+// fullbright muzzle flash, Invulnerability row 32, Light-Amp row 1), animated
+// Partial Invisibility fuzz, and clean vertical clipping above STBAR.
 
-import { decodePatch, type IndexedImage } from './patch.js';
+import { decodePatch, decodeFlat, type IndexedImage } from './patch.js';
 import type { Wad } from './wad.js';
 import { SID_HUD } from './spriteid.js';
+import { VIRT_W, VIRT_H, clipHudQuad } from './view.js';
+import { createEmptyHdInfo, WGSL_DOOM_SHADE_HELPERS } from './upscaled.js';
 
-export const VIRT_W = 320;
-export const VIRT_H = 200;
+export { VIRT_W, VIRT_H };
 
-// paletteRow is PER-INSTANCE, not a shared uniform. That matters: the HUD is
-// drawn in several passes per frame (weapon, status bar, menu) that share one
-// instance buffer, and a shared uniform would be clobbered by the last write.
-// Baking the tint into each quad lets every draw own its own region.
+// paletteRow, cmapRow, and fuzz are PER-INSTANCE, not shared uniforms, so
+// multiple HUD batches per frame (weapon, status bar, messages, menu) share
+// one instance buffer without clobbering each other's state.
 const shader = (gb: boolean): string => /* wgsl */ `
-@group(0) @binding(0) var palette : texture_2d<f32>;
-@group(0) @binding(1) var atlas   : texture_2d_array<u32>;
+${WGSL_DOOM_SHADE_HELPERS}
+struct HudGlobals {
+  scale       : vec2f,   // centered 4:3 NDC scale (hudScaleX, hudScaleY)
+  fuzzTick    : u32,     // 35Hz tic counter for animated Partial Invisibility fuzz
+  useUpscaled : u32,     // 1 when Retro Upscale / HD HUD atlas is active
+};
+
+@group(0) @binding(0) var palette   : texture_2d<f32>;
+@group(0) @binding(1) var atlas     : texture_2d_array<u32>;
 @group(0) @binding(2) var<storage, read> sizes : array<vec2f>;
+@group(0) @binding(3) var colormap  : texture_2d<u32>;
+@group(0) @binding(4) var<uniform> hud : HudGlobals;
+@group(0) @binding(5) var hdAtlas   : texture_2d_array<f32>;
+@group(0) @binding(6) var hdSampler : sampler;
+@group(0) @binding(7) var<storage, read> hdInfo : array<HdEntry>;
 
 struct Inst {
-  @location(0) rect    : vec4f,  // x, y, w, h in 320x200 space
-  @location(1) layer   : f32,
-  @location(2) palRow  : f32,
+  @location(0) rect : vec4f,  // clipped x, y, w, h in 320x200 virtual space
+  @location(1) info : vec4f,  // x = layer|(sid<<16), y = palRow|(fuzz<<8), z = cmapRow (-1=none), w = vMax
 };
 struct VsOut {
   @builtin(position) clip : vec4f,
-  @location(0) uv : vec2f,
-  @location(1) @interpolate(flat) layer : u32,
-  @location(2) @interpolate(flat) palRow : u32,
-  @location(3) @interpolate(flat) sid : u32,
+  @location(0) uv      : vec2f,
+  @location(1) virtPos : vec2f,
+  @location(2) @interpolate(flat) layer   : u32,
+  @location(3) @interpolate(flat) palRow  : u32,
+  @location(4) @interpolate(flat) sid     : u32,
+  @location(5) @interpolate(flat) cmapRow : i32,
+  @location(6) @interpolate(flat) fuzz    : u32,
 };
 
 @vertex
@@ -41,15 +57,20 @@ fn vs(@builtin(vertex_index) vi : u32, in : Inst) -> VsOut {
   let c = corner[vi];
   let px = in.rect.x + c.x * in.rect.z;
   let py = in.rect.y + c.y * in.rect.w;
-  // 320x200 -> clip space, y down.
+  // 320x200 -> centered 4:3 NDC space, y down.
+  let ndcX = (px / ${VIRT_W}.0 * 2.0 - 1.0) * hud.scale.x;
+  let ndcY = (1.0 - py / ${VIRT_H}.0 * 2.0) * hud.scale.y;
   var out : VsOut;
-  out.clip = vec4f(px / ${VIRT_W}.0 * 2.0 - 1.0, 1.0 - py / ${VIRT_H}.0 * 2.0, 0.0, 1.0);
-  out.uv = c;
-  // The category (SID_*) is packed into the layer field's high bits so the HUD
-  // needs no extra vertex attribute; mask it back out for the atlas lookup.
-  out.layer = u32(in.layer) & 0xffffu;
-  out.sid = u32(in.layer) >> 16u;
-  out.palRow = u32(in.palRow);
+  out.clip = vec4f(ndcX, ndcY, 0.0, 1.0);
+  out.uv = vec2f(c.x, c.y * in.info.w);
+  out.virtPos = vec2f(px, py);
+  let packedLayer = u32(in.info.x);
+  let packedPal = u32(in.info.y);
+  out.layer = packedLayer & 0xffffu;
+  out.sid = packedLayer >> 16u;
+  out.palRow = packedPal & 0xffu;
+  out.fuzz = (packedPal >> 8u) & 1u;
+  out.cmapRow = i32(in.info.z);
   return out;
 }
 
@@ -58,43 +79,118 @@ ${gb ? 'struct FsOut { @location(0) color : vec4f, @location(1) nd : vec4f, @loc
 
 @fragment
 fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
-  let size = sizes[in.layer];
-  let texel = vec2i(in.uv * size);
-  let idx = textureLoad(atlas, texel, in.layer, 0);
-  if (idx.g == 0u) { discard; }   // patch transparency
-  let rgb = textureLoad(palette, vec2i(i32(idx.r), i32(in.palRow)), 0).rgb;
-  ${gb ? 'var o : FsOut; o.color = vec4f(rgb, 1.0); o.nd = vec4f(0.0, 0.0, 0.0, 0.0); o.mval = vec4u(u32(in.uv.x * 65535.0), u32(in.uv.y * 65535.0), 0u, in.sid); return o;' : 'return vec4f(rgb, 1.0);'}
+  let duvdx = dpdx(in.uv);
+  let duvdy = dpdy(in.uv);
+
+  let hd = hdInfo[in.layer];
+  let useHd = hud.useUpscaled != 0u && hd.info.x >= 0.0;
+  var rgb : vec3f;
+  var alpha = 1.0;
+
+  if (useHd && in.fuzz == 0u) {
+    let halfTexel = vec2f(0.5) / max(hd.info.zw, vec2f(1.0));
+    let sampleUV = hd.rect.xy + clamp(in.uv, halfTexel, vec2f(1.0) - halfTexel) * hd.rect.zw;
+    let hdTex = textureSampleGrad(hdAtlas, hdSampler, sampleUV, i32(hd.info.x), duvdx * hd.rect.zw, duvdy * hd.rect.zw);
+    if (hdTex.a < 0.5) { discard; }
+    if (in.cmapRow >= 0) {
+      rgb = applyDoomShade(hdTex.rgb, in.cmapRow, in.palRow);
+    } else {
+      rgb = applyDoomPaletteTint(hdTex.rgb, in.palRow);
+    }
+  } else {
+    let size = sizes[in.layer];
+    let texel = vec2i(clamp(in.uv * size, vec2f(0.0), size - vec2f(1.0)));
+    let idx = textureLoad(atlas, texel, in.layer, 0);
+    if (idx.g == 0u) { discard; }   // patch transparency
+
+    var palIdx = i32(idx.r);
+    if (in.fuzz != 0u) {
+      // Partial Invisibility animated fuzz quantized to DOOM's 320x200 virtual
+      // pixel grid, advancing at 35Hz (hud.fuzzTick).
+      let cell = vec2u(max(floor(in.virtPos), vec2f(0.0)));
+      let h = (cell.x * 374761393u) ^ (cell.y * 668265263u) ^ (hud.fuzzTick * 2147483647u);
+      let n = (h ^ (h >> 13u)) * 1274126177u;
+      let grain = f32((n >> 24u) & 255u) / 255.0;
+      let darkRow = clamp(18 + i32(grain * 14.0), 18, 31);
+      palIdx = i32(textureLoad(colormap, vec2i(palIdx, darkRow), 0).r);
+      alpha = 0.28 + grain * 0.56;
+    } else if (in.cmapRow >= 0) {
+      palIdx = i32(textureLoad(colormap, vec2i(palIdx, in.cmapRow), 0).r);
+    }
+    rgb = textureLoad(palette, vec2i(palIdx, i32(in.palRow)), 0).rgb;
+  }
+  ${gb ? 'var o : FsOut; o.color = vec4f(rgb, alpha); o.nd = vec4f(0.0, 0.0, 0.0, 0.0); o.mval = vec4u(u32(clamp(in.uv.x, 0.0, 1.0) * 65535.0), u32(clamp(in.uv.y, 0.0, 1.0) * 65535.0), 0u, in.sid); return o;' : 'return vec4f(rgb, alpha);'}
 }
 `;
 
-const INSTANCE_STRIDE = 24; // vec4f rect + f32 layer + f32 palRow
+const FLOATS = 8; // vec4f rect + vec4f meta
+const INSTANCE_STRIDE = FLOATS * 4; // 32 bytes
 
 export interface Hud2D {
   /** Layer index for a patch, by lump name. */
   layerOf: Map<string, number>;
+  /** Ordered lump names matching layer indices 0..N-1. */
+  patchNames: string[];
   /** Patch dimensions and anchor, by lump name (for right/centre alignment). */
   patchOf: Map<string, IndexedImage>;
-  /** Reset the per-frame instance cursor. Call once before the render pass. */
+  /** Update the centered 4:3 NDC scale and 35Hz fuzz tic counter. */
+  setGlobals(scaleX: number, scaleY: number, fuzzTick: number): void;
+  /** Toggle sampling from the upscaled HD HUD atlas. */
+  setUpscaled(on: boolean): void;
+  /** Bind a loaded HD HUD atlas texture + HdEntry table. */
+  setHdAtlas(hdTexture: GPUTexture, hdInfoData: Float32Array<ArrayBuffer>): void;
+  /** Reset the per-frame instance cursor (and free any buffers retired last frame). */
   beginFrame(): void;
-  /** Append a batch of quads and record a draw. Safe to call several times per
-   *  frame — each batch lands in its own buffer region. */
+  /** Append a batch of quads and record a draw. Grows dynamically with no 512 cap. */
   draw(pass: GPURenderPassEncoder, quads: Quad[], paletteRow: number): void;
 }
 
-export interface Quad { name: string; x: number; y: number; sid?: number; }
+export interface Quad {
+  name: string;
+  x: number;
+  y: number;
+  sid?: number;
+  /** Optional COLORMAP row (0..32) for weapon shading/invuln/light-amp; omit or -1 for direct PLAYPAL. */
+  cmapRow?: number;
+  /** Optional animated Partial Invisibility fuzz effect. */
+  fuzz?: boolean;
+  /** Optional bottom clip Y in 320x200 virtual space (e.g. 168 above STBAR). */
+  clipBottom?: number;
+  /** Optional override draw size in 320x200 virtual space (e.g. aspect-corrected crosshair). */
+  w?: number;
+  h?: number;
+}
 
 export function createHud2D(
   device: GPUDevice,
   format: GPUTextureFormat,
   paletteView: GPUTextureView,
+  colormapView: GPUTextureView,
   wad: Wad,
   lumpNames: string[],
   gbufferFormat?: GPUTextureFormat,
+  flatNames: string[] = [],
+  extraPatches: ReadonlyArray<{ name: string; img: IndexedImage }> = [],
 ): Hud2D {
-  // Decode every UI patch into one texture array, padded to the largest.
-  const patches = lumpNames
-    .filter((n) => wad.checkNumForName(n) >= 0)
-    .map((n) => ({ name: n, img: decodePatch(wad.lump(n)) }));
+  // Decode every UI patch (plus optional 64x64 flats like FLOOR4_8 / FLOOR7_2)
+  // into one texture array, padded to the largest.
+  const seen = new Set<string>();
+  const patches: { name: string; img: IndexedImage }[] = [];
+  for (const n of lumpNames) {
+    if (seen.has(n) || wad.checkNumForName(n) < 0) continue;
+    seen.add(n);
+    patches.push({ name: n, img: decodePatch(wad.lump(n)) });
+  }
+  for (const n of flatNames) {
+    if (seen.has(n) || wad.checkNumForName(n) < 0) continue;
+    seen.add(n);
+    patches.push({ name: n, img: decodeFlat(wad.lump(n)) });
+  }
+  for (const ep of extraPatches) {
+    if (seen.has(ep.name)) continue;
+    seen.add(ep.name);
+    patches.push(ep);
+  }
 
   let maxW = 1, maxH = 1;
   for (const p of patches) { maxW = Math.max(maxW, p.img.width); maxH = Math.max(maxH, p.img.height); }
@@ -130,14 +226,38 @@ export function createHud2D(
   });
   device.queue.writeBuffer(sizes, 0, sizeData);
 
+  const hudGlobalsBuf = device.createBuffer({
+    label: 'hud-globals',
+    size: 16,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  const hudGlobalsScratch = new ArrayBuffer(16);
+  const hudGlobalsF32 = new Float32Array(hudGlobalsScratch);
+  const hudGlobalsU32 = new Uint32Array(hudGlobalsScratch);
+  hudGlobalsF32[0] = 1; hudGlobalsF32[1] = 1; hudGlobalsU32[2] = 0; hudGlobalsU32[3] = 0;
+  device.queue.writeBuffer(hudGlobalsBuf, 0, hudGlobalsScratch);
+
   const module = device.createShaderModule({ label: 'hud2d', code: shader(!!gbufferFormat) });
   const layout = device.createBindGroupLayout({
     entries: [
       { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
       { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'uint', viewDimension: '2d-array' } },
       { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+      { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'uint' } },
+      { binding: 4, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+      { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+      { binding: 6, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 7, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
     ],
   });
+
+  const colorBlend: GPUBlendState = {
+    color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+    alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+  };
+  const targets: GPUColorTargetState[] = gbufferFormat
+    ? [{ format, blend: colorBlend }, { format: gbufferFormat }, { format: 'rgba16uint' }]
+    : [{ format, blend: colorBlend }];
 
   const pipeline = device.createRenderPipeline({
     label: 'hud2d',
@@ -149,15 +269,11 @@ export function createHud2D(
         stepMode: 'instance',
         attributes: [
           { shaderLocation: 0, offset: 0, format: 'float32x4' },
-          { shaderLocation: 1, offset: 16, format: 'float32' },
-          { shaderLocation: 2, offset: 20, format: 'float32' },
+          { shaderLocation: 1, offset: 16, format: 'float32x4' },
         ],
       }],
     },
-    fragment: {
-      module, entryPoint: 'fs',
-      targets: gbufferFormat ? [{ format }, { format: gbufferFormat }, { format: 'rgba16uint' }] : [{ format }],
-    },
+    fragment: { module, entryPoint: 'fs', targets },
     primitive: { topology: 'triangle-list' },
     // The HUD shares the world's render pass, which has a depth attachment — so
     // this pipeline must declare a matching depth-stencil state even though it
@@ -166,22 +282,67 @@ export function createHud2D(
     depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
   });
 
-  const bindGroup = device.createBindGroup({
+  const hdSampler = device.createSampler({
+    label: 'hud-hd-sampler',
+    magFilter: 'linear',
+    minFilter: 'linear',
+    mipmapFilter: 'linear',
+    lodMaxClamp: 3,
+  });
+
+  let hdAtlasTex = device.createTexture({
+    label: 'hud-hd-dummy',
+    size: [1, 1, 1],
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+  });
+  const emptyHdInfo = createEmptyHdInfo(patches.length);
+  let hdInfoBuf = device.createBuffer({
+    label: 'hud-hd-info',
+    size: Math.max(32, emptyHdInfo.byteLength),
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  device.queue.writeBuffer(hdInfoBuf, 0, emptyHdInfo);
+
+  const makeBindGroup = (): GPUBindGroup => device.createBindGroup({
     layout,
     entries: [
       { binding: 0, resource: paletteView },
       { binding: 1, resource: atlas.createView() },
       { binding: 2, resource: { buffer: sizes } },
+      { binding: 3, resource: colormapView },
+      { binding: 4, resource: { buffer: hudGlobalsBuf } },
+      { binding: 5, resource: hdAtlasTex.createView({ dimension: '2d-array' }) },
+      { binding: 6, resource: hdSampler },
+      { binding: 7, resource: { buffer: hdInfoBuf } },
     ],
   });
+  let bindGroup = makeBindGroup();
 
-  const FLOATS = 6; // rect(4) + layer + palRow
-  const MAX_QUADS = 512;
-  const instanceData = new Float32Array(MAX_QUADS * FLOATS);
-  const instanceBuf = device.createBuffer({
-    size: MAX_QUADS * INSTANCE_STRIDE,
+  let capacity = 512;
+  let instanceData = new Float32Array(capacity * FLOATS);
+  let instanceBuf = device.createBuffer({
+    label: 'hud-instances',
+    size: capacity * INSTANCE_STRIDE,
     usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
   });
+  // Buffers retired mid-frame must stay alive until after queue.submit(); free
+  // them on the next beginFrame().
+  const retiredBufs: GPUBuffer[] = [];
+
+  function ensureCapacity(needed: number): void {
+    if (needed <= capacity) return;
+    while (capacity < needed) capacity *= 2;
+    const grownData = new Float32Array(capacity * FLOATS);
+    grownData.set(instanceData.subarray(0, cursor * FLOATS));
+    instanceData = grownData;
+    retiredBufs.push(instanceBuf);
+    instanceBuf = device.createBuffer({
+      label: 'hud-instances',
+      size: capacity * INSTANCE_STRIDE,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
+  }
 
   // Per-frame cursor: each draw() batch occupies its own region so multiple
   // batches in one frame don't clobber each other's instance data.
@@ -189,24 +350,64 @@ export function createHud2D(
 
   return {
     layerOf,
+    patchNames: patches.map((p) => p.name),
     patchOf,
-    beginFrame() { cursor = 0; },
+    setGlobals(scaleX, scaleY, fuzzTick) {
+      hudGlobalsF32[0] = scaleX;
+      hudGlobalsF32[1] = scaleY;
+      hudGlobalsU32[2] = fuzzTick >>> 0;
+      device.queue.writeBuffer(hudGlobalsBuf, 0, hudGlobalsScratch);
+    },
+    setUpscaled(on: boolean) {
+      hudGlobalsU32[3] = on ? 1 : 0;
+      device.queue.writeBuffer(hudGlobalsBuf, 0, hudGlobalsScratch);
+    },
+    setHdAtlas(nextTex: GPUTexture, nextInfo: Float32Array<ArrayBuffer>) {
+      hdAtlasTex.destroy();
+      hdInfoBuf.destroy();
+      hdAtlasTex = nextTex;
+      hdInfoBuf = device.createBuffer({
+        label: 'hud-hd-info',
+        size: Math.max(32, nextInfo.byteLength),
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      device.queue.writeBuffer(hdInfoBuf, 0, nextInfo);
+      bindGroup = makeBindGroup();
+    },
+    beginFrame() {
+      cursor = 0;
+      while (retiredBufs.length > 0) retiredBufs.pop()!.destroy();
+    },
     draw(rp, quads, paletteRow) {
+      if (quads.length === 0) return;
+      ensureCapacity(cursor + quads.length);
       const start = cursor;
       let n = 0;
       for (const q of quads) {
         const layer = layerOf.get(q.name);
         const img = patchOf.get(q.name);
-        if (layer === undefined || !img || cursor >= MAX_QUADS) continue;
+        if (layer === undefined || !img) continue;
+        // patch offsets anchor the graphic — weapon sprites, digits and centred overlays use them.
+        const w = q.w ?? img.width;
+        const h = q.h ?? img.height;
+        const clipped = clipHudQuad(
+          q.x - img.leftOffset * (w / img.width),
+          q.y - img.topOffset * (h / img.height),
+          w,
+          h,
+          q.clipBottom,
+        );
+        if (!clipped) continue;
         const o = cursor * FLOATS;
-        // patch offsets anchor the graphic — number digits use them.
-        instanceData[o + 0] = q.x - img.leftOffset;
-        instanceData[o + 1] = q.y - img.topOffset;
-        instanceData[o + 2] = img.width;
-        instanceData[o + 3] = img.height;
-        // Category in the high 16 bits; layer index in the low 16 (< 512 patches).
+        instanceData[o + 0] = clipped.x;
+        instanceData[o + 1] = clipped.y;
+        instanceData[o + 2] = clipped.w;
+        instanceData[o + 3] = clipped.h;
+        // Category in high 16 bits; layer index in low 16.
         instanceData[o + 4] = layer | ((q.sid ?? SID_HUD) << 16);
-        instanceData[o + 5] = paletteRow;
+        instanceData[o + 5] = (paletteRow & 0xff) | (q.fuzz ? 256 : 0);
+        instanceData[o + 6] = q.cmapRow ?? -1;
+        instanceData[o + 7] = clipped.vMax;
         cursor++; n++;
       }
       if (n === 0) return;

@@ -2,6 +2,7 @@ import type { PostEffect } from './effect.js';
 
 export const ledDisplay: PostEffect = {
   name: 'LED Display',
+  scope: 'screen',
   author: 'CloneDeath',
   authorUrl: 'https://www.shadertoy.com/user/CloneDeath',
   src: 'https://www.shadertoy.com/view/lsSSD1',

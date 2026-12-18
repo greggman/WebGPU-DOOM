@@ -69,7 +69,7 @@ async function makeEditor(host: HTMLElement, initial: string, onChange: (text: s
       view = new EditorView({ doc: initial, extensions: lint ? [...base, lint.lintGutter()] : base, parent: host });
     } catch (e) {
       console.warn('lint extension incompatible; editor without inline markers', e);
-      lint = null; host.innerHTML = '';
+      lint = null; host.replaceChildren();
       view = new EditorView({ doc: initial, extensions: base, parent: host });
     }
     return {
@@ -208,9 +208,8 @@ export function wirePostProcessEditor(canvas: HTMLCanvasElement, pp: PostProcess
   splitter.addEventListener('pointerup', endDrag);
   splitter.addEventListener('pointercancel', endDrag);
 
-  // Changing the effect while open reseeds the editor (the dropdown already switched
-  // the running effect, so don't re-apply).
-  sel.addEventListener('change', () => {
+  // Changing any screen or per-object filter while open reseeds the editor.
+  window.addEventListener('pp-filter-change', () => {
     if (!document.body.classList.contains('editing')) return;
     setText(pp.sourceOf(pp.current()));
     showErrors([]);
@@ -220,11 +219,13 @@ export function wirePostProcessEditor(canvas: HTMLCanvasElement, pp: PostProcess
 
   saveBtn.addEventListener('click', async () => {
     if (!editor) return;
-    // The shader lives entirely in #post=; the ?pp= effect param is redundant
-    // (and stale — the running shader is "custom"), so drop it from the link.
+    // The shader lives entirely in #post=; the filter query params are redundant
+    // (and stale — the running shader is "custom"), so drop them from the link.
     const payload = 'post=' + await deflate(editor.getText());
     const q = new URLSearchParams(location.search);
     q.delete('pp');
+    q.delete('screen');
+    q.delete('obj');
     const qs = q.toString();
     history.replaceState(null, '', location.pathname + (qs ? `?${qs}` : '') + '#' + payload);
     try {

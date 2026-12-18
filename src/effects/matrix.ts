@@ -33,6 +33,8 @@ const GLYPHS = `
 
 export const matrix: PostEffect = {
   name: 'matrix',
+  scope: 'surface',
+  defaultOnOverlay: false,
   author: 'Claude',
   wgsl: `
 fn mHash(p: vec2f) -> f32 { return fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.5453); }
@@ -79,7 +81,14 @@ fn mEdge(uv: vec2f) -> f32 {
 fn mainImage(fragCoord: vec2f) -> vec4f {
   let uv = fragCoord / U.iResolution.xy;
   let d = iDepth0(uv);
-  if (d < 1.0) { return iColor0(uv); }                             // UI / weapon: leave alone
+  if (d < 1.0) {
+    if ((U.iFilterFlags & 1u) == 0u) { return iColor0(uv); }       // UI / weapon: leave alone unless explicitly targeted
+    let rr = mRain(fragCoord.x, fragCoord.y, 10.0, 150.0);
+    let code = mix(vec3f(0.15, 1.0, 0.35), vec3f(0.75, 1.0, 0.85), rr.y) * rr.x;
+    let lum = mLuma(iColor0(uv).rgb);
+    let body = vec3f(0.12, 0.9, 0.35) * (0.25 + 1.15 * lum);
+    return vec4f(body + code, 1.0);
+  }
 
   // Glowing outline: brightest on the edge (core), a disk of samples out to R px
   // for the falloff halo. Computed before the sky test so it bleeds into the void.
@@ -166,7 +175,15 @@ float mEdge(vec2 uv){
 void mainImage( out vec4 fragColor, in vec2 fc ) {
   vec2 uv = fc / iResolution.xy;
   float d = iDepth0(uv);
-  if (d < 1.0) { fragColor = iColor0(uv); return; }
+  if (d < 1.0) {
+    if ((iFilterFlags & 1u) == 0u) { fragColor = iColor0(uv); return; }
+    vec2 rr = mRain(fc.x, iResolution.y - fc.y, 10.0, 150.0);
+    vec3 code = mix(vec3(0.15, 1.0, 0.35), vec3(0.75, 1.0, 0.85), rr.y) * rr.x;
+    float lum = mLuma(iColor0(uv).rgb);
+    vec3 body = vec3(0.12, 0.9, 0.35) * (0.25 + 1.15 * lum);
+    fragColor = vec4(body + code, 1.0);
+    return;
+  }
 
   float R = 6.0;
   float core = mEdge(uv);

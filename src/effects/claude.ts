@@ -5,6 +5,7 @@ import type { PostEffect } from './effect.js';
 
 export const blueprint: PostEffect = {
   name: 'blueprint',
+  scope: 'surface',
   author: 'Claude',
   license: 'MIT',
   wgsl: `
@@ -31,6 +32,7 @@ void mainImage(out vec4 c, in vec2 fc) {
 
 export const crt: PostEffect = {
   name: 'crt',
+  scope: 'screen',
   author: 'Claude',
   license: 'MIT',
   wgsl: `
@@ -71,6 +73,7 @@ void mainImage(out vec4 col, in vec2 fc) {
 
 export const vhs: PostEffect = {
   name: 'vhs',
+  scope: 'screen',
   author: 'Claude',
   license: 'MIT',
   wgsl: `
@@ -105,6 +108,7 @@ void mainImage(out vec4 col, in vec2 fc) {
 
 export const halftone: PostEffect = {
   name: 'halftone',
+  scope: 'surface',
   author: 'Claude',
   license: 'MIT',
   wgsl: `
@@ -129,6 +133,7 @@ void mainImage(out vec4 col, in vec2 fc) {
 
 export const grayscale: PostEffect = {
   name: 'grayscale',
+  scope: 'surface',
   author: 'Claude',
   license: 'MIT',
   wgsl: `
@@ -145,6 +150,7 @@ void mainImage(out vec4 col, in vec2 fc) {
 
 export const posterize: PostEffect = {
   name: 'posterize',
+  scope: 'surface',
   author: 'Claude',
   license: 'MIT',
   wgsl: `
@@ -161,6 +167,7 @@ void mainImage(out vec4 col, in vec2 fc) {
 
 export const pixelate: PostEffect = {
   name: 'pixelate',
+  scope: 'surface',
   author: 'Claude',
   license: 'MIT',
   wgsl: `

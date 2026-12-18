@@ -9,19 +9,37 @@
 import { createProgram, dataTexture2D } from './glutil.js';
 import { createWebGL2Wipe } from './wipe.js';
 import { createAutomap } from './automap.js';
+import { automapLumps } from '../am_map.js';
 import type { WebGL2PostProcessFactory } from './postprocess.js';
-import { decodePatch, type IndexedImage } from '../patch.js';
+import { decodePatch, decodeFlat, type IndexedImage } from '../patch.js';
+import { buildPaletteRGBA } from '../palette.js';
 import { spriteTextures } from '../things.js';
-import { initSpriteDefs } from '../sprites.js';
+import { initSpriteDefs, FUZZ_DY, FUZZ_DARKEN } from '../sprites.js';
 import { statusBarLumps, weaponSpriteLumps, fontLumps } from '../st_stuff.js';
+import { CROSSHAIR_PATCH_NAME, createCrosshairPatch } from '../crosshair.js';
+import { STBAR_SIDE_NAME, createStbarSidePatch } from '../stbar_side.js';
 import { menuLumps } from '../m_menu.js';
 import { wiLumps } from '../wi_stuff.js';
+import { finaleLumps, finaleFlats } from '../f_finale.js';
+import { borderLumps, borderFlats } from '../viewborder.js';
 import type { Wad } from '../wad.js';
 import type { Texture } from '../textures.js';
 import { vertexStride, type LevelGeometry } from '../level.js';
 import type { Renderer } from '../renderer.js';
 import type { Quad } from '../hud2d.js';
 import { SID_HUD } from '../spriteid.js';
+import { VIRT_W, VIRT_H, clipHudQuad } from '../view.js';
+import {
+  ATLAS_MIP_LEVELS,
+  createEmptyHdInfo,
+  GLSL_DOOM_SHADE_HELPERS,
+  renderAtlasPages,
+  UpscaledPackLoader,
+  type AssetRequest,
+  type PackedAtlasLayout,
+  type UpscaledControl,
+  type UpscaledStatus,
+} from '../upscaled.js';
 
 // ---- shaders --------------------------------------------------------------
 
@@ -34,52 +52,112 @@ const gbDecl = (gb: boolean): string =>
 const WORLD_VS = (gb: boolean): string => `#version 300 es
 layout(location=0) in vec3 a_pos; layout(location=1) in vec2 a_uv;
 layout(location=2) in float a_sector; layout(location=3) in float a_layer;
-${gb ? 'layout(location=4) in float a_surface;' : ''}   // packed surface kind|flags<<8 (surfaceid.ts)
+layout(location=4) in float a_lightMod;
+${gb ? 'layout(location=5) in float a_surface;' : ''}   // packed surface kind|flags<<8 (surfaceid.ts)
 uniform mat4 u_mvp;
-out vec2 v_uv; flat out int v_sector; out float v_depth; flat out int v_layer;
+out vec2 v_uv; flat out int v_sector; out float v_depth; flat out int v_layer; flat out int v_lightMod;
 ${gb ? 'out vec3 v_wpos; flat out int v_surface;' : ''}
-void main(){ vec4 c=u_mvp*vec4(a_pos,1.0); gl_Position=c; v_uv=a_uv; v_sector=int(a_sector); v_depth=c.w; v_layer=int(a_layer); ${gb ? 'v_wpos=a_pos; v_surface=int(a_surface);' : ''} }`;
+void main(){ vec4 c=u_mvp*vec4(a_pos,1.0); gl_Position=c; v_uv=a_uv; v_sector=int(a_sector); v_depth=c.w; v_layer=int(a_layer); v_lightMod=int(round(a_lightMod)); ${gb ? 'v_wpos=a_pos; v_surface=int(a_surface);' : ''} }`;
 
 const WORLD_FS = (gb: boolean): string => `#version 300 es
-precision highp float; precision highp int; precision highp usampler2DArray; precision highp usampler2D;
+precision highp float; precision highp int; precision highp usampler2DArray; precision highp usampler2D; precision highp sampler2DArray;
 uniform highp usampler2DArray u_atlas; uniform sampler2D u_texInfo; uniform highp usampler2D u_texTrans;
 uniform sampler2D u_sectorLight; uniform highp usampler2D u_colormap; uniform sampler2D u_palette;
+uniform sampler2DArray u_hdAtlas; uniform sampler2D u_hdInfo; uniform int u_useUpscaled;
 uniform int u_fixedMap; uniform int u_paletteRow; uniform float u_extralight;
-in vec2 v_uv; flat in int v_sector; in float v_depth; flat in int v_layer; ${gbDecl(gb)}
+in vec2 v_uv; flat in int v_sector; in float v_depth; flat in int v_layer; flat in int v_lightMod; ${gbDecl(gb)}
 ${gb ? 'in vec3 v_wpos; flat in int v_surface;' : ''}
+${GLSL_DOOM_SHADE_HELPERS}
 void main(){
   ${gb ? 'vec3 nrm = normalize(cross(dFdx(v_wpos), dFdy(v_wpos)));' : ''}
+  vec2 duvdx = dFdx(v_uv), duvdy = dFdy(v_uv);
   int L=int(texelFetch(u_texTrans,ivec2(v_layer,0),0).r);
-  vec2 sz=texelFetch(u_texInfo,ivec2(L,0),0).xy;
-  ivec2 texel=ivec2(fract(v_uv)*sz);
-  uvec2 idx=texelFetch(u_atlas,ivec3(texel,L),0).rg;
-  if(idx.g==0u) discard;
   int row;
   if(u_fixedMap>=0){ row=u_fixedMap; }
-  else { float light=texelFetch(u_sectorLight,ivec2(v_sector,0),0).r;
-    float li=clamp(floor(light/16.0),0.0,15.0);
-    row=int(clamp((15.0-li)*4.0 + clamp(v_depth*(12.0/1024.0),0.0,12.0) - 12.0 - u_extralight*8.0,0.0,31.0)); }
-  uint remap=texelFetch(u_colormap,ivec2(int(idx.r),row),0).r;
-  fragColor=vec4(texelFetch(u_palette,ivec2(int(remap),u_paletteRow),0).rgb,1.0);
+  else {
+    float light=texelFetch(u_sectorLight,ivec2(v_sector,0),0).r;
+    bool isFlat=v_lightMod==2;
+    int contrast=isFlat?0:v_lightMod;
+    int lightnum=clamp(int(floor(light/16.0))+contrast+int(round(u_extralight)),0,15);
+    int startMap=(15-lightnum)*4;
+    int brighten;
+    if(isFlat){
+      int j=int(clamp(floor(v_depth/16.0),0.0,127.0));
+      brighten=80/(j+1);
+    } else {
+      int j=int(clamp(floor(2560.0/max(v_depth,1.0)),0.0,47.0));
+      brighten=j/2;
+    }
+    row=clamp(startMap-brighten,0,31);
+  }
+  vec4 hdRect = texelFetch(u_hdInfo, ivec2(L * 2, 0), 0);
+  vec4 hdMeta = texelFetch(u_hdInfo, ivec2(L * 2 + 1, 0), 0);
+  vec3 rgb;
+  if(u_useUpscaled != 0 && hdMeta.x >= 0.0) {
+    vec2 sampleUV = hdRect.xy + fract(v_uv) * hdRect.zw;
+    vec4 hdTex = textureGrad(u_hdAtlas, vec3(sampleUV, hdMeta.x), duvdx * hdRect.zw, duvdy * hdRect.zw);
+    if(hdTex.a < 0.5) discard;
+    rgb = applyDoomShade(hdTex.rgb, row, u_paletteRow);
+  } else {
+    vec2 sz=texelFetch(u_texInfo,ivec2(L,0),0).xy;
+    ivec2 texel=clamp(ivec2(fract(v_uv)*sz),ivec2(0),ivec2(sz)-ivec2(1));
+    uvec2 idx=texelFetch(u_atlas,ivec3(texel,L),0).rg;
+    if(idx.g==0u) discard;
+    uint remap=texelFetch(u_colormap,ivec2(int(idx.r),row),0).r;
+    rgb=texelFetch(u_palette,ivec2(int(remap),u_paletteRow),0).rgb;
+  }
+  fragColor=vec4(rgb,1.0);
   ${gb ? 'o_nd = vec4(nrm, v_depth); o_meta = uvec4(uvec2(fract(v_uv) * 65535.0), uint(v_surface), 1u);' : ''}
 }`;
 
-const SKY_VS = `#version 300 es
-out vec2 v_ndc;
-void main(){ vec2 p=vec2(gl_VertexID==1?3.0:-1.0, gl_VertexID==2?3.0:-1.0); v_ndc=p; gl_Position=vec4(p,0.0,1.0); }`;
+const SKY_POLY_VS = `#version 300 es
+layout(location=0) in vec3 a_pos;
+uniform mat4 u_mvp;
+void main(){ gl_Position=u_mvp*vec4(a_pos,1.0); }`;
+
+const SKY_BG_VS = `#version 300 es
+void main(){ vec2 p=vec2(gl_VertexID==1?3.0:-1.0, gl_VertexID==2?3.0:-1.0); gl_Position=vec4(p,1.0,1.0); }`;
 
 const SKY_FS = (gb: boolean): string => `#version 300 es
-precision highp float; precision highp int; precision highp usampler2DArray;
-uniform vec3 u_right,u_up,u_forward; uniform float u_tanHalf,u_aspect; uniform int u_skyLayer;
+precision highp float; precision highp int; precision highp usampler2DArray; precision highp sampler2DArray;
+uniform vec3 u_right,u_forward; uniform float u_tanHalfX,u_tanHalfY; uniform vec4 u_vpRect;
+uniform int u_skyLayer,u_paletteRow;
 uniform highp usampler2DArray u_atlas; uniform sampler2D u_texInfo; uniform sampler2D u_palette;
-in vec2 v_ndc; ${gbDecl(gb)} const float PI=3.14159265359;
+uniform sampler2DArray u_hdAtlas; uniform sampler2D u_hdInfo; uniform int u_useUpscaled;
+${gbDecl(gb)} const float PI=3.14159265359;
+${GLSL_DOOM_SHADE_HELPERS}
 void main(){
-  vec3 dir=normalize(u_forward + u_right*(v_ndc.x*u_tanHalf*u_aspect) + u_up*(v_ndc.y*u_tanHalf));
+  vec2 uvVp=(gl_FragCoord.xy-u_vpRect.xy)/u_vpRect.zw;
+  vec2 ndc=uvVp*2.0-1.0;
   vec2 sz=texelFetch(u_texInfo,ivec2(u_skyLayer,0),0).xy;
-  float uu=fract(atan(-dir.z,dir.x)/(2.0*PI)*4.0);
-  float vv=clamp((100.0-dir.y*128.0)/128.0,0.0,1.0);
-  uvec2 idx=texelFetch(u_atlas,ivec3(ivec2(vec2(uu,vv)*sz),u_skyLayer),0).rg;
-  fragColor=vec4(texelFetch(u_palette,ivec2(int(idx.r),0),0).rgb,1.0);
+  vec3 fwdXZ=vec3(u_forward.x,0.0,u_forward.z);
+  vec3 fwdH=fwdXZ/max(length(fwdXZ),1e-5);
+  vec3 horiz=fwdH+u_right*(ndc.x*u_tanHalfX);
+  float uu=fract(atan(-horiz.z,horiz.x)/(2.0*PI)*4.0);
+  float texY=100.0-(ndc.y*160.0*u_tanHalfY+128.0*u_forward.y);
+  float rawV=texY/sz.y;
+  float vv=clamp(rawV,0.0,1.0);
+  vec4 hdRect = texelFetch(u_hdInfo, ivec2(u_skyLayer * 2, 0), 0);
+  vec4 hdMeta = texelFetch(u_hdInfo, ivec2(u_skyLayer * 2 + 1, 0), 0);
+  vec3 rgb;
+  if(u_useUpscaled != 0 && hdMeta.x >= 0.0) {
+    vec3 hdRgb = textureLod(u_hdAtlas, vec3(hdRect.xy + vec2(uu, vv) * hdRect.zw, hdMeta.x), 0.0).rgb;
+    rgb = applyDoomPaletteTint(hdRgb, u_paletteRow);
+  } else {
+    ivec2 maxTexel=ivec2(sz)-ivec2(1);
+    ivec2 texel=clamp(ivec2(int(floor(uu*sz.x)),int(floor(texY))),ivec2(0),maxTexel);
+    uvec2 idx=texelFetch(u_atlas,ivec3(texel,u_skyLayer),0).rg;
+    rgb=texelFetch(u_palette,ivec2(int(idx.r),u_paletteRow),0).rgb;
+    if(rawV<0.08){
+      vec3 cap=vec3(0.0);
+      for(int k=0;k<8;k++){
+        uvec2 ci=texelFetch(u_atlas,ivec3(ivec2(int((float(k)+0.5)*0.125*sz.x),0),u_skyLayer),0).rg;
+        cap+=texelFetch(u_palette,ivec2(int(ci.r),u_paletteRow),0).rgb;
+      }
+      rgb=mix(rgb,cap*0.125,smoothstep(0.08,-0.08,rawV));
+    }
+  }
+  fragColor=vec4(rgb,1.0);
   ${gb ? 'o_nd = vec4(0.0, 0.0, 0.0, 20000.0); o_meta = uvec4(uint(uu * 65535.0), uint(vv * 65535.0), 0u, 0u);' : ''}
 }`;
 
@@ -88,13 +166,12 @@ precision highp float;
 layout(location=0) in vec3 a_pos; layout(location=1) in float a_layer;
 layout(location=2) in float a_flip; layout(location=3) in float a_light;
 uniform mat4 u_mvp; uniform vec3 u_camRight; uniform sampler2D u_texInfo;
-out vec2 v_uv; flat out float v_light; out float v_depth; flat out int v_layer; flat out int v_shadow;
+out vec2 v_uv; flat out float v_light; out float v_depth; flat out int v_layer;
 ${gb ? 'flat out vec3 v_nrm; flat out int v_meta; flat out int v_type;' : ''}
 void main(){
   vec4 info=texelFetch(u_texInfo,ivec2(int(a_layer),0),0);
   vec2 size=info.xy; float leftOff=info.z, topOff=info.w;
-  float lift=max(0.0,size.y-topOff);
-  float top=a_pos.y+topOff+lift, bottom=top-size.y, left=-leftOff, right=left+size.x;
+  float top=a_pos.y+topOff, bottom=top-size.y, left=-leftOff, right=left+size.x;
   ivec2 corners[6]=ivec2[6](ivec2(0,0),ivec2(1,0),ivec2(1,1),ivec2(0,0),ivec2(1,1),ivec2(0,1));
   ivec2 cs=corners[gl_VertexID];
   int flags=int(a_flip);
@@ -103,61 +180,144 @@ void main(){
   float x=cs.x==1?right:left; float y=cs.y==1?bottom:top;
   vec3 world=vec3(a_pos.x,0.0,a_pos.z)+u_camRight*x+vec3(0.0,y,0.0);
   vec4 c=u_mvp*vec4(world,1.0); gl_Position=c;
-  v_uv=uv; v_light=a_light; v_depth=c.w; v_layer=int(a_layer); v_shadow=(flags>>1)&1;
+  v_uv=uv; v_light=a_light; v_depth=c.w; v_layer=int(a_layer);
   ${gb ? 'v_nrm=normalize(cross(u_camRight, vec3(0.0,1.0,0.0))); v_meta=((flags>>2)&7) | ((flags&1)<<3) | (((flags>>5)&7)<<4); v_type=(flags>>8)&255;' : ''}  // unit normal; category/type/flip -> rgba16uint meta
 }`;
 
 const SPRITE_FS = (gb: boolean): string => `#version 300 es
-precision highp float; precision highp int; precision highp usampler2DArray; precision highp usampler2D;
+precision highp float; precision highp int; precision highp usampler2DArray; precision highp usampler2D; precision highp sampler2DArray;
 uniform highp usampler2DArray u_atlas; uniform sampler2D u_texInfo; uniform highp usampler2D u_colormap;
 uniform sampler2D u_palette; uniform int u_fixedMap; uniform int u_paletteRow; uniform float u_extralight;
-in vec2 v_uv; flat in float v_light; in float v_depth; flat in int v_layer; flat in int v_shadow; ${gbDecl(gb)}
+uniform sampler2DArray u_hdAtlas; uniform sampler2D u_hdInfo; uniform int u_useUpscaled;
+in vec2 v_uv; flat in float v_light; in float v_depth; flat in int v_layer; ${gbDecl(gb)}
 ${gb ? 'flat in vec3 v_nrm; flat in int v_meta; flat in int v_type;' : ''}
+${GLSL_DOOM_SHADE_HELPERS}
+void main(){
+  vec2 duvdx = dFdx(v_uv), duvdy = dFdy(v_uv);
+  int row;
+  if(u_fixedMap>=0) row=u_fixedMap;
+  else if(v_light<0.0) row=0;
+  else {
+    int lightnum=clamp(int(round(v_light))+int(round(u_extralight)),0,15);
+    int j=int(clamp(floor(2560.0/max(v_depth,1.0)),0.0,47.0));
+    row=clamp((15-lightnum)*4-(j/2),0,31);
+  }
+  vec4 hdRect = texelFetch(u_hdInfo, ivec2(v_layer * 2, 0), 0);
+  vec4 hdMeta = texelFetch(u_hdInfo, ivec2(v_layer * 2 + 1, 0), 0);
+  bool useHd = (u_useUpscaled != 0 && hdMeta.x >= 0.0);
+  vec3 hdAlbedo = vec3(0.0);
+  uvec2 idx = uvec2(0u);
+  if(useHd) {
+    vec2 halfTexel = vec2(0.5) / max(hdMeta.zw, vec2(1.0));
+    vec2 sampleUV = hdRect.xy + clamp(v_uv, halfTexel, vec2(1.0) - halfTexel) * hdRect.zw;
+    vec4 hdTex = textureGrad(u_hdAtlas, vec3(sampleUV, hdMeta.x), duvdx * hdRect.zw, duvdy * hdRect.zw);
+    if(hdTex.a < 0.5) discard;
+    hdAlbedo = hdTex.rgb;
+  } else {
+    vec2 size=texelFetch(u_texInfo,ivec2(v_layer,0),0).xy;
+    ivec2 texel=ivec2(clamp(v_uv*size,vec2(0.0),size-vec2(1.0)));
+    idx=texelFetch(u_atlas,ivec3(texel,v_layer),0).rg;
+    if(idx.g==0u) discard;
+  }
+  vec3 rgb;
+  if(useHd) { rgb = applyDoomShade(hdAlbedo, row, u_paletteRow); }
+  else {
+    uint remap=texelFetch(u_colormap,ivec2(int(idx.r),row),0).r;
+    rgb=texelFetch(u_palette,ivec2(int(remap),u_paletteRow),0).rgb;
+  }
+  fragColor=vec4(rgb,1.0);
+  ${gb ? 'o_nd=vec4(v_nrm, v_depth); o_meta=uvec4(uvec2(clamp(v_uv,0.0,1.0)*65535.0), uint(v_type), uint(v_meta));' : ''}
+}`;
+
+const SPRITE_FUZZ_FS = (gb: boolean): string => `#version 300 es
+precision highp float; precision highp int; precision highp usampler2DArray;
+uniform highp usampler2DArray u_atlas; uniform sampler2D u_texInfo;
+uniform sampler2D u_fuzzBg; uniform int u_fuzzTick;
+in vec2 v_uv; flat in float v_light; in float v_depth; flat in int v_layer; ${gbDecl(gb)}
+${gb ? 'flat in vec3 v_nrm; flat in int v_meta; flat in int v_type;' : ''}
+const int FUZZ_DY[50] = int[50](${FUZZ_DY.join(', ')});
+const float FUZZ_DARKEN[50] = float[50](${FUZZ_DARKEN.join(', ')});
 void main(){
   vec2 size=texelFetch(u_texInfo,ivec2(v_layer,0),0).xy;
   ivec2 texel=ivec2(clamp(v_uv*size,vec2(0.0),size-vec2(1.0)));
   uvec2 idx=texelFetch(u_atlas,ivec3(texel,v_layer),0).rg;
   if(idx.g==0u) discard;
-  int row;
-  if(u_fixedMap>=0) row=u_fixedMap;
-  else if(v_light<0.0) row=0;
-  else row=int(clamp((15.0-v_light)*4.0 + clamp(v_depth*(12.0/1024.0),0.0,12.0) - 12.0 - u_extralight*8.0,0.0,31.0));
-  if(v_shadow!=0){
-    int dark=min(row+12,31);
-    uint remap=texelFetch(u_colormap,ivec2(int(idx.r),dark),0).r;
-    vec3 rgb=texelFetch(u_palette,ivec2(int(remap),u_paletteRow),0).rgb;
-    ivec2 p=ivec2(gl_FragCoord.xy);
-    float shimmer=((p.x+p.y)&1)==0?0.18:0.0;
-    fragColor=vec4(rgb,0.34+shimmer); ${gb ? 'o_nd=vec4(v_nrm, v_depth); o_meta=uvec4(uvec2(clamp(v_uv,0.0,1.0)*65535.0), uint(v_type), uint(v_meta));' : ''} return;
-  }
-  uint remap=texelFetch(u_colormap,ivec2(int(idx.r),row),0).r;
-  fragColor=vec4(texelFetch(u_palette,ivec2(int(remap),u_paletteRow),0).rgb,1.0);
+  ivec2 texSize=textureSize(u_fuzzBg,0);
+  float cellSize=max(1.0,float(texSize.y)/200.0);
+  uint vx=uint(max(0.0,gl_FragCoord.x)/cellSize);
+  uint vy=uint(max(0.0,float(texSize.y)-gl_FragCoord.y)/cellSize);
+  uint colHash=(vx*1664525u+1013904223u)^(uint(u_fuzzTick)*2246822519u);
+  uint phase=(colHash^(colHash>>16u))%50u;
+  int fuzzIdx=int((vy+phase)%50u);
+  int dyPx=int(round(float(FUZZ_DY[fuzzIdx])*cellSize));
+  int px=clamp(int(gl_FragCoord.x),0,texSize.x-1);
+  int py=clamp(int(gl_FragCoord.y)-dyPx,0,texSize.y-1);
+  vec3 bg=texelFetch(u_fuzzBg,ivec2(px,py),0).rgb;
+  fragColor=vec4(bg*FUZZ_DARKEN[fuzzIdx],1.0);
   ${gb ? 'o_nd=vec4(v_nrm, v_depth); o_meta=uvec4(uvec2(clamp(v_uv,0.0,1.0)*65535.0), uint(v_type), uint(v_meta));' : ''}
 }`;
 
 const HUD_VS = `#version 300 es
 precision highp float;
-layout(location=0) in vec4 a_rect; layout(location=1) in float a_layer; layout(location=2) in float a_palRow;
-out vec2 v_uv; flat out int v_layer; flat out int v_palRow; flat out int v_sid;
+layout(location=0) in vec4 a_rect; layout(location=1) in vec4 a_meta;
+uniform vec2 u_hudScale;
+out vec2 v_uv; out vec2 v_virtPos;
+flat out int v_layer; flat out int v_palRow; flat out int v_sid; flat out int v_cmapRow; flat out int v_fuzz;
 void main(){
   vec2 corners[6]=vec2[6](vec2(0,0),vec2(1,0),vec2(1,1),vec2(0,0),vec2(1,1),vec2(0,1));
   vec2 corner=corners[gl_VertexID];
   vec2 px=a_rect.xy+corner*a_rect.zw;
-  gl_Position=vec4(px.x/320.0*2.0-1.0, 1.0-px.y/200.0*2.0, 0.0, 1.0);
-  // Category (SID_*) is packed into the high 16 bits of a_layer.
-  int packed=int(a_layer);
-  v_uv=corner; v_layer=packed&0xffff; v_sid=packed>>16; v_palRow=int(a_palRow);
+  vec2 ndc=vec2((px.x/${VIRT_W}.0*2.0-1.0)*u_hudScale.x, (1.0-px.y/${VIRT_H}.0*2.0)*u_hudScale.y);
+  gl_Position=vec4(ndc, 0.0, 1.0);
+  int packedLayer=int(a_meta.x);
+  int packedPal=int(a_meta.y);
+  v_uv=vec2(corner.x, corner.y*a_meta.w);
+  v_virtPos=px;
+  v_layer=packedLayer&0xffff; v_sid=packedLayer>>16;
+  v_palRow=packedPal&0xff; v_fuzz=(packedPal>>8)&1;
+  v_cmapRow=int(a_meta.z);
 }`;
 
 const HUD_FS = (gb: boolean): string => `#version 300 es
-precision highp float; precision highp int; precision highp usampler2DArray;
+precision highp float; precision highp int; precision highp usampler2DArray; precision highp usampler2D; precision highp sampler2DArray;
 uniform highp usampler2DArray u_atlas; uniform sampler2D u_sizes; uniform sampler2D u_palette;
-in vec2 v_uv; flat in int v_layer; flat in int v_palRow; flat in int v_sid; ${gbDecl(gb)}
+uniform highp usampler2D u_colormap; uniform uint u_fuzzTick;
+uniform sampler2DArray u_hdAtlas; uniform sampler2D u_hdInfo; uniform int u_useUpscaled;
+in vec2 v_uv; in vec2 v_virtPos;
+flat in int v_layer; flat in int v_palRow; flat in int v_sid; flat in int v_cmapRow; flat in int v_fuzz; ${gbDecl(gb)}
+${GLSL_DOOM_SHADE_HELPERS}
 void main(){
-  vec2 size=texelFetch(u_sizes,ivec2(v_layer,0),0).xy;
-  uvec2 idx=texelFetch(u_atlas,ivec3(ivec2(v_uv*size),v_layer),0).rg;
-  if(idx.g==0u) discard;
-  fragColor=vec4(texelFetch(u_palette,ivec2(int(idx.r),v_palRow),0).rgb,1.0);
+  vec2 duvdx = dFdx(v_uv), duvdy = dFdy(v_uv);
+  vec4 hdRect = texelFetch(u_hdInfo, ivec2(v_layer * 2, 0), 0);
+  vec4 hdMeta = texelFetch(u_hdInfo, ivec2(v_layer * 2 + 1, 0), 0);
+  vec3 rgb;
+  float alpha=1.0;
+  if(u_useUpscaled != 0 && hdMeta.x >= 0.0 && v_fuzz == 0) {
+    vec2 halfTexel = vec2(0.5) / max(hdMeta.zw, vec2(1.0));
+    vec2 sampleUV = hdRect.xy + clamp(v_uv, halfTexel, vec2(1.0) - halfTexel) * hdRect.zw;
+    vec4 hdTex = textureGrad(u_hdAtlas, vec3(sampleUV, hdMeta.x), duvdx * hdRect.zw, duvdy * hdRect.zw);
+    if(hdTex.a < 0.5) discard;
+    rgb = v_cmapRow >= 0 ? applyDoomShade(hdTex.rgb, v_cmapRow, v_palRow) : applyDoomPaletteTint(hdTex.rgb, v_palRow);
+  } else {
+    vec2 size=texelFetch(u_sizes,ivec2(v_layer,0),0).xy;
+    ivec2 texel=ivec2(clamp(v_uv*size,vec2(0.0),size-vec2(1.0)));
+    uvec2 idx=texelFetch(u_atlas,ivec3(texel,v_layer),0).rg;
+    if(idx.g==0u) discard;
+    int palIdx=int(idx.r);
+    if(v_fuzz!=0){
+      uvec2 cell=uvec2(max(floor(v_virtPos),vec2(0.0)));
+      uint h=(cell.x*374761393u)^(cell.y*668265263u)^(u_fuzzTick*2147483647u);
+      uint n=(h^(h>>13u))*1274126177u;
+      float grain=float((n>>24u)&255u)/255.0;
+      int darkRow=clamp(18+int(grain*14.0),18,31);
+      palIdx=int(texelFetch(u_colormap,ivec2(palIdx,darkRow),0).r);
+      alpha=0.28+grain*0.56;
+    } else if(v_cmapRow>=0){
+      palIdx=int(texelFetch(u_colormap,ivec2(palIdx,v_cmapRow),0).r);
+    }
+    rgb=texelFetch(u_palette,ivec2(palIdx,v_palRow),0).rgb;
+  }
+  fragColor=vec4(rgb,alpha);
   ${gb ? 'o_nd=vec4(0.0,0.0,0.0,0.0); o_meta=uvec4(uvec2(clamp(v_uv,0.0,1.0)*65535.0), 0u, uint(v_sid));' : ''}
 }`;
 
@@ -177,10 +337,6 @@ export function createWebGL2Backend(
   if (gb && !gl.getExtension('EXT_color_buffer_float')) {
     console.warn('EXT_color_buffer_float unavailable — post-process G-buffer may fail');
   }
-  // Per-draw-buffer blend control. WebGL2's global BLEND enable would blend the
-  // sprite pass's normal/depth MRT target too (depth is that target's .a, so
-  // SRC_ALPHA blending corrupts it); this lets us blend only the colour target.
-  const drawBuffersIndexed = gb ? gl.getExtension('OES_draw_buffers_indexed') : null;
 
   // Every atlas is tightly packed with no per-row padding. The default
   // UNPACK_ALIGNMENT of 4 would corrupt any RG8UI patch of odd width (row =
@@ -189,63 +345,258 @@ export function createWebGL2Backend(
   // flickering monster frames), odd-width menu patches, and narrow font glyphs
   // like "1". WebGPU is immune because writeTexture takes an explicit bytesPerRow.
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  const drawBuffersIndexed = gb ? gl.getExtension('OES_draw_buffers_indexed') : null;
 
   const playpal = wad.lump('PLAYPAL'), colormap = wad.lump('COLORMAP');
   const palRows = Math.floor(playpal.length / (256 * 3));
-  const rgba = new Uint8Array(256 * palRows * 4);
-  for (let i = 0; i < 256 * palRows; i++) { rgba[i * 4] = playpal[i * 3]; rgba[i * 4 + 1] = playpal[i * 3 + 1]; rgba[i * 4 + 2] = playpal[i * 3 + 2]; rgba[i * 4 + 3] = 255; }
+  const rgba = buildPaletteRGBA(playpal, 0, palRows);
   const palTex = dataTexture2D(gl, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, 256, palRows, rgba);
   const cmapRows = Math.floor(colormap.length / 256);
   const cmapTex = dataTexture2D(gl, gl.R8UI, gl.RED_INTEGER, gl.UNSIGNED_BYTE, 256, cmapRows, colormap.subarray(0, 256 * cmapRows));
 
   const worldProg = createProgram(gl, WORLD_VS(gb), WORLD_FS(gb));
-  const skyProg = createProgram(gl, SKY_VS, SKY_FS(gb));
+  const skyPolyProg = createProgram(gl, SKY_POLY_VS, SKY_FS(gb));
+  const skyBgProg = createProgram(gl, SKY_BG_VS, SKY_FS(gb));
   const spriteProg = createProgram(gl, SPRITE_VS(gb), SPRITE_FS(gb));
+  const spriteFuzzProg = createProgram(gl, SPRITE_VS(gb), SPRITE_FUZZ_FS(gb));
   const hudProg = createProgram(gl, HUD_VS, HUD_FS(gb));
   const U = (p: WebGLProgram, n: string): WebGLUniformLocation | null => gl.getUniformLocation(p, n);
 
   const wipe = createWebGL2Wipe(gl);
-  const automapCtl = createAutomap(gl);
+  const automapCtl = createAutomap(gl, gb);
   const postprocess = opts.postProcessFactory ? opts.postProcessFactory(gl) : null;
 
   // Sprites: shared for every level, decode once (same as the WebGPU backend).
   const sprTex = spriteTextures(wad, initSpriteDefs(wad));
   const sprIndex = new Map<string, number>();
   for (let i = 0; i < sprTex.length; i++) sprIndex.set(sprTex[i].name, i);
+  const weaponSet = new Set(weaponSpriteLumps());
+  const anisoExt = gl.getExtension('EXT_texture_filter_anisotropic');
+  const maxAniso = anisoExt ? Math.min(8, gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT) as number) : 1;
+
+  // Upscaled HD texture support (packed 2048x2048 RGBA8 2D arrays + RGBA32F HdEntry tables).
+  const hdLoader = new UpscaledPackLoader();
+  const makeDummyHdTex = (): WebGLTexture => {
+    const t = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, t);
+    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, 1, 1, 1);
+    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, 0, 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    return t;
+  };
+  const makeHdInfoTex = (infoData: Float32Array<ArrayBuffer>): WebGLTexture =>
+    dataTexture2D(gl, gl.RGBA32F, gl.RGBA, gl.FLOAT, infoData.length / 4, 1, infoData);
+
+  const uploadPackedHdTexture = (layout: PackedAtlasLayout, bitmaps: Map<number, ImageBitmap>): WebGLTexture => {
+    const pages = renderAtlasPages(layout, bitmaps, ATLAS_MIP_LEVELS);
+    const t = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, t);
+    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, ATLAS_MIP_LEVELS, gl.RGBA8, layout.pageSize, layout.pageSize, layout.pageCount);
+    for (let p = 0; p < pages.length; p++) {
+      for (let m = 0; m < pages[p].levels.length; m++) {
+        const c = pages[p].levels[m];
+        gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, m, 0, 0, p, c.width, c.height, 1, gl.RGBA, gl.UNSIGNED_BYTE, c);
+      }
+    }
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAX_LEVEL, ATLAS_MIP_LEVELS - 1);
+    if (anisoExt && maxAniso > 1) {
+      gl.texParameterf(gl.TEXTURE_2D_ARRAY, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, maxAniso);
+    }
+    return t;
+  };
+
+  const dummyHdTex = makeDummyHdTex();
+  let worldHdTex: WebGLTexture | null = null;
+  let worldHdInfoTex: WebGLTexture = makeHdInfoTex(createEmptyHdInfo(1));
+  let spriteHdTex: WebGLTexture | null = null;
+  let spriteHdLayoutInfo: Float32Array<ArrayBuffer> | null = null;
+  let spriteHdInfoTex: WebGLTexture = makeHdInfoTex(createEmptyHdInfo(1));
+  let hudHdTex: WebGLTexture | null = null;
+  let hudHdInfoTex: WebGLTexture = makeHdInfoTex(createEmptyHdInfo(1));
+  let sharedHdPromise: Promise<boolean> | null = null;
+  let currentWorldTextures: Texture[] = [];
+  let currentSkyLayer = 0;
+  let levelGen = 0;
+  let upscaledWant = false;
+  let upscaledEnabled = false;
+  let upscaledStatus: UpscaledStatus = 'off';
+  const upscaledListeners = new Set<(enabled: boolean, status: UpscaledStatus) => void>();
+  const notifyUpscaled = (): void => { for (const fn of upscaledListeners) fn(upscaledEnabled, upscaledStatus); };
+
+  const buildSpriteHdInfoForLevel = (worldCount: number): Float32Array<ArrayBuffer> => {
+    const out = createEmptyHdInfo(worldCount + sprTex.length);
+    if (spriteHdLayoutInfo) out.set(spriteHdLayoutInfo, worldCount * 8);
+    return out;
+  };
+
+  const bindHd = (prog: WebGLProgram, hdTex: WebGLTexture | null, hdInfo: WebGLTexture): void => {
+    gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D_ARRAY, hdTex ?? dummyHdTex); gl.uniform1i(U(prog, 'u_hdAtlas'), 6);
+    gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, hdInfo); gl.uniform1i(U(prog, 'u_hdInfo'), 7);
+    gl.uniform1i(U(prog, 'u_useUpscaled'), upscaledEnabled ? 1 : 0);
+  };
 
   // The world's globals, reused by the sprite pass (same mvp/tint/depth).
   let lastMvp: Float32Array = new Float32Array(16);
   let lastPalRow = 0, lastFixed = -1, lastExtra = 0;
 
-  // HUD atlas: decode every UI patch into its own 2D array.
-  const hudNames = ['TITLEPIC', 'CREDIT', ...statusBarLumps(), ...weaponSpriteLumps(), ...menuLumps(), ...fontLumps(), ...wiLumps()]
-    .filter((n) => wad.checkNumForName(n) >= 0);
+  // HUD atlas: decode every UI patch (plus 64x64 flats for finale/borders) into its own 2D array.
+  const hudPatchCandidates = [
+    'TITLEPIC', 'CREDIT', 'HELP1', 'HELP2', 'HELP',
+    ...statusBarLumps(), ...weaponSpriteLumps(), ...menuLumps(),
+    ...fontLumps(), ...wiLumps(), ...finaleLumps(), ...borderLumps(), ...automapLumps(),
+  ];
+  const hudFlatCandidates = [...finaleFlats(), ...borderFlats()];
   const patchOf = new Map<string, IndexedImage>();
   const hudLayerOf = new Map<string, number>();
+  const hudReqs: AssetRequest[] = [];
   { let hw = 1, hh = 1;
-    const imgs = hudNames.map((n) => { const img = decodePatch(wad.lump(n)); hw = Math.max(hw, img.width); hh = Math.max(hh, img.height); return { n, img }; });
+    const seen = new Set<string>();
+    const imgs: { n: string; img: IndexedImage; cat: 'hud' | 'flats' | 'sprites' }[] = [];
+    for (const n of hudPatchCandidates) {
+      if (seen.has(n) || wad.checkNumForName(n) < 0) continue;
+      seen.add(n);
+      const img = decodePatch(wad.lump(n));
+      hw = Math.max(hw, img.width); hh = Math.max(hh, img.height);
+      imgs.push({ n, img, cat: weaponSet.has(n) ? 'sprites' : 'hud' });
+    }
+    for (const n of hudFlatCandidates) {
+      if (seen.has(n) || wad.checkNumForName(n) < 0) continue;
+      seen.add(n);
+      const img = decodeFlat(wad.lump(n));
+      hw = Math.max(hw, img.width); hh = Math.max(hh, img.height);
+      imgs.push({ n, img, cat: 'flats' });
+    }
+    for (const ep of [
+      { n: CROSSHAIR_PATCH_NAME, img: createCrosshairPatch() },
+      { n: STBAR_SIDE_NAME, img: createStbarSidePatch() },
+    ]) {
+      if (seen.has(ep.n)) continue;
+      seen.add(ep.n);
+      hw = Math.max(hw, ep.img.width); hh = Math.max(hh, ep.img.height);
+      imgs.push({ n: ep.n, img: ep.img, cat: 'hud' });
+    }
     const hudAtlas = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D_ARRAY, hudAtlas);
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RG8UI, hw, hh, imgs.length);
     const sizes = new Float32Array(imgs.length * 4);
     for (let i = 0; i < imgs.length; i++) {
-      const { n, img } = imgs[i]; patchOf.set(n, img); hudLayerOf.set(n, i);
+      const { n, img, cat } = imgs[i]; patchOf.set(n, img); hudLayerOf.set(n, i);
+      hudReqs.push({ layer: i, category: cat, name: n });
       sizes[i * 4] = img.width; sizes[i * 4 + 1] = img.height;
       gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, i, img.width, img.height, 1, gl.RG_INTEGER, gl.UNSIGNED_BYTE, img.data);
     }
     var hudAtlasTex = hudAtlas, hudSizesTex = dataTexture2D(gl, gl.RGBA32F, gl.RGBA, gl.FLOAT, imgs.length, 1, sizes);
   }
+  gl.deleteTexture(hudHdInfoTex);
+  hudHdInfoTex = makeHdInfoTex(createEmptyHdInfo(hudReqs.length));
+
+  async function ensureSharedHdLoaded(): Promise<boolean> {
+    if (spriteHdTex && hudHdTex) return true;
+    if (!sharedHdPromise) {
+      sharedHdPromise = (async () => {
+        const manifest = await hdLoader.loadManifest();
+        if (!manifest) return false;
+        const sprReqs: AssetRequest[] = sprTex.map((t, i) => ({ layer: i, category: 'sprites', name: t.name }));
+        const [sprPacked, hudPacked] = await Promise.all([
+          hdLoader.loadAndPack(sprTex.length, sprReqs),
+          hdLoader.loadAndPack(hudReqs.length, hudReqs),
+        ]);
+        if (!sprPacked || !hudPacked) return false;
+        if (sprPacked.loadedCount === 0 && hudPacked.loadedCount === 0) return false;
+        spriteHdTex = uploadPackedHdTexture(sprPacked.layout, sprPacked.bitmaps);
+        spriteHdLayoutInfo = sprPacked.layout.infoData;
+        hudHdTex = uploadPackedHdTexture(hudPacked.layout, hudPacked.bitmaps);
+        gl.deleteTexture(hudHdInfoTex);
+        hudHdInfoTex = makeHdInfoTex(hudPacked.layout.infoData);
+        return true;
+      })();
+    }
+    const ok = await sharedHdPromise;
+    if (!ok) sharedHdPromise = null;
+    return ok;
+  }
+
+  async function loadWorldHdForCurrentLevel(gen: number): Promise<boolean> {
+    if (currentWorldTextures.length === 0) return true;
+    const reqs: AssetRequest[] = currentWorldTextures.map((t, i) => ({
+      layer: i,
+      category: t.category === 'flats' ? 'flats' : 'walls',
+      name: t.name,
+      skyWrapX: i === currentSkyLayer,
+    }));
+    const packed = await hdLoader.loadAndPack(currentWorldTextures.length, reqs);
+    if (!packed || gen !== levelGen) return false;
+    const nextTex = uploadPackedHdTexture(packed.layout, packed.bitmaps);
+    if (gen !== levelGen) { gl.deleteTexture(nextTex); return false; }
+    if (worldHdTex) gl.deleteTexture(worldHdTex);
+    worldHdTex = nextTex;
+    gl.deleteTexture(worldHdInfoTex);
+    worldHdInfoTex = makeHdInfoTex(packed.layout.infoData);
+    gl.deleteTexture(spriteHdInfoTex);
+    spriteHdInfoTex = makeHdInfoTex(buildSpriteHdInfoForLevel(currentWorldTextures.length));
+    return true;
+  }
+
+  const upscaled: UpscaledControl = {
+    get enabled() { return upscaledEnabled; },
+    get status() { return upscaledStatus; },
+    get manifest() { return hdLoader.manifest; },
+    async setEnabled(on: boolean): Promise<boolean> {
+      upscaledWant = on;
+      if (!on) {
+        upscaledEnabled = false;
+        upscaledStatus = 'off';
+        notifyUpscaled();
+        return false;
+      }
+      if (upscaledEnabled && upscaledStatus === 'on' && (currentWorldTextures.length === 0 || worldHdTex)) return true;
+      upscaledStatus = 'loading';
+      notifyUpscaled();
+      const sharedOk = await ensureSharedHdLoaded();
+      if (!upscaledWant) return false;
+      if (!sharedOk) {
+        upscaledEnabled = false;
+        upscaledStatus = 'error';
+        notifyUpscaled();
+        return false;
+      }
+      if (currentWorldTextures.length > 0 && !worldHdTex) {
+        await loadWorldHdForCurrentLevel(levelGen);
+      }
+      if (!upscaledWant) return false;
+      upscaledEnabled = true;
+      upscaledStatus = 'on';
+      notifyUpscaled();
+      return true;
+    },
+    toggle(): Promise<boolean> { return this.setEnabled(!upscaledWant); },
+    onChange(listener) {
+      upscaledListeners.add(listener);
+      return () => { upscaledListeners.delete(listener); };
+    },
+  };
 
   // Per-level GPU set + per-frame state.
   let atlas: WebGLTexture | null = null, texInfo: WebGLTexture | null = null;
   let sectorLightTex: WebGLTexture | null = null, texTransTex: WebGLTexture | null = null;
   let worldVao: WebGLVertexArrayObject | null = null, worldVbo: WebGLBuffer | null = null;
-  let vertexCount = 0, layerCount = 0, sectorCount = 0, spriteLayerOffset = 0;
+  let skyVao: WebGLVertexArrayObject | null = null, skyVbo: WebGLBuffer | null = null;
+  let vertexCount = 0, skyVertexCount = 0, layerCount = 0, sectorCount = 0, spriteLayerOffset = 0;
   let width = 0, height = 0;
+  let vpX = 0, vpY = 0, vpW = 1, vpH = 1;
+  let baseVpX = 0, baseVpY = 0, baseVpW = 1, baseVpH = 1;
+  let hudScaleX = 1, hudScaleY = 1, fuzzTick = 0;
 
   // Post-process G-buffer: colour + normal/depth, both sampled by the filter.
   let gFbo: WebGLFramebuffer | null = null;
   let gColorTex: WebGLTexture | null = null, gNdTex: WebGLTexture | null = null, gUvTex: WebGLTexture | null = null, gDepthRb: WebGLRenderbuffer | null = null;
+  // Snapshot of the rendered opaque scene colour, sampled by MF_SHADOW fuzz sprites.
+  let fuzzBgTex: WebGLTexture | null = null;
 
   const emptyVao = gl.createVertexArray()!;
   const spriteVao = gl.createVertexArray()!;
@@ -269,6 +620,8 @@ export function createWebGL2Backend(
     width = canvas.width = Math.max(1, Math.floor(canvas.clientWidth * dpr));
     height = canvas.height = Math.max(1, Math.floor(canvas.clientHeight * dpr));
     wipe.resize(width, height);
+    if (fuzzBgTex) gl.deleteTexture(fuzzBgTex);
+    fuzzBgTex = makeColorTex(gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, gl.NEAREST);
     if (postprocess) {
       if (gColorTex) gl.deleteTexture(gColorTex);
       if (gNdTex) gl.deleteTexture(gNdTex);
@@ -322,17 +675,34 @@ export function createWebGL2Backend(
   resize();
 
   return {
+    clipZeroToOne: false,
     patchOf,
     get width() { return width; },
     get height() { return height; },
     automap: automapCtl,
     postProcess: postprocess ?? undefined,
+    upscaled,
     spriteLayerOf(name) { const i = sprIndex.get(name); return i === undefined ? undefined : spriteLayerOffset + i; },
     resize,
     setLevel(geo, sectors) {
+      levelGen++;
       sectorCount = sectors; layerCount = geo.textures.length; spriteLayerOffset = geo.textures.length;
       vertexCount = geo.count;
+      skyVertexCount = geo.skyCount;
+      currentWorldTextures = geo.textures;
+      currentSkyLayer = geo.skyLayer;
+      if (worldHdTex) { gl.deleteTexture(worldHdTex); worldHdTex = null; }
+      gl.deleteTexture(worldHdInfoTex);
+      worldHdInfoTex = makeHdInfoTex(createEmptyHdInfo(geo.textures.length));
+      gl.deleteTexture(spriteHdInfoTex);
+      spriteHdInfoTex = makeHdInfoTex(buildSpriteHdInfoForLevel(geo.textures.length));
       makeAtlas([...geo.textures, ...sprTex]);
+      if (upscaledWant) {
+        const gen = levelGen;
+        void ensureSharedHdLoaded().then((ok) => {
+          if (ok && upscaledWant && gen === levelGen) void loadWorldHdForCurrentLevel(gen);
+        });
+      }
       if (!worldVao) { worldVao = gl.createVertexArray(); worldVbo = gl.createBuffer(); }
       gl.bindVertexArray(worldVao); gl.bindBuffer(gl.ARRAY_BUFFER, worldVbo);
       gl.bufferData(gl.ARRAY_BUFFER, geo.vertices, gl.STATIC_DRAW);
@@ -341,7 +711,12 @@ export function createWebGL2Backend(
       gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, stride, 12);
       gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 1, gl.FLOAT, false, stride, 20);
       gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 1, gl.FLOAT, false, stride, 24);
-      if (gb) { gl.enableVertexAttribArray(4); gl.vertexAttribPointer(4, 1, gl.FLOAT, false, stride, 28); }
+      gl.enableVertexAttribArray(4); gl.vertexAttribPointer(4, 1, gl.FLOAT, false, stride, 28);
+      if (gb) { gl.enableVertexAttribArray(5); gl.vertexAttribPointer(5, 1, gl.FLOAT, false, stride, 32); }
+      if (!skyVao) { skyVao = gl.createVertexArray(); skyVbo = gl.createBuffer(); }
+      gl.bindVertexArray(skyVao); gl.bindBuffer(gl.ARRAY_BUFFER, skyVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, geo.skyVertices, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 12, 0);
       gl.bindVertexArray(null);
       const trans = new Uint32Array(layerCount); for (let i = 0; i < layerCount; i++) trans[i] = i;
       if (texTransTex) gl.deleteTexture(texTransTex);
@@ -351,8 +726,38 @@ export function createWebGL2Backend(
     },
     updateGeometry(geo) {
       vertexCount = geo.count;
+      skyVertexCount = geo.skyCount;
       gl.bindVertexArray(worldVao); gl.bindBuffer(gl.ARRAY_BUFFER, worldVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, geo.vertices, gl.STATIC_DRAW); gl.bindVertexArray(null);
+      gl.bufferData(gl.ARRAY_BUFFER, geo.vertices, gl.STATIC_DRAW);
+      gl.bindVertexArray(skyVao); gl.bindBuffer(gl.ARRAY_BUFFER, skyVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, geo.skyVertices, gl.STATIC_DRAW);
+      gl.bindVertexArray(null);
+    },
+    setGamma(level) {
+      const gRgba = buildPaletteRGBA(playpal, level, palRows);
+      gl.bindTexture(gl.TEXTURE_2D, palTex);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, palRows, gl.RGBA, gl.UNSIGNED_BYTE, gRgba);
+    },
+    setViewRect(vx, vy, vw, vh) {
+      if (width <= 0 || height <= 0) return;
+      const boxW = width * hudScaleX;
+      const boxH = height * hudScaleY;
+      const boxX = (width - boxW) * 0.5;
+      const boxY = (height - boxH) * 0.5;
+      const x0 = Math.max(0, Math.min(width - 1, Math.round(boxX + (vx / 320) * boxW)));
+      const y0 = Math.max(0, Math.min(height - 1, Math.round(boxY + (vy / 200) * boxH)));
+      const x1 = Math.max(x0 + 1, Math.min(width, Math.round(boxX + ((vx + vw) / 320) * boxW)));
+      const y1 = Math.max(y0 + 1, Math.min(height, Math.round(boxY + ((vy + vh) / 200) * boxH)));
+      vpX = x0; vpY = y0; vpW = x1 - x0; vpH = y1 - y0;
+      const glY = height - y1;
+      gl.enable(gl.SCISSOR_TEST);
+      gl.viewport(x0, glY, x1 - x0, y1 - y0);
+      gl.scissor(x0, glY, x1 - x0, y1 - y0);
+    },
+    resetViewRect() {
+      gl.disable(gl.SCISSOR_TEST);
+      vpX = baseVpX; vpY = baseVpY; vpW = baseVpW; vpH = baseVpH;
+      gl.viewport(0, 0, width, height);
     },
     isMelting: () => wipe.melting(),
     requestWipe: () => wipe.request(),
@@ -366,13 +771,14 @@ export function createWebGL2Backend(
       } else {
         wipe.beginScene(); // binds the offscreen target + snapshots the old screen
       }
+      gl.disable(gl.SCISSOR_TEST);
       gl.viewport(0, 0, width, height);
       gl.disable(gl.BLEND);
       gl.depthMask(true);
       if (postprocess) {
-        // Colour: magenta/black; normal/depth: zero normal, far depth; uv: zero.
+        // Colour: magenta/black; normal/depth: zero (non-world/UI outside 3D viewport); uv: zero.
         gl.clearBufferfv(gl.COLOR, 0, [clearMagenta ? 1 : 0, 0, clearMagenta ? 1 : 0, 1]);
-        gl.clearBufferfv(gl.COLOR, 1, [0, 0, 0, 20000]);
+        gl.clearBufferfv(gl.COLOR, 1, [0, 0, 0, 0]);
         gl.clearBufferuiv(gl.COLOR, 2, [0, 0, 0, 0]); // integer meta target
         gl.clearBufferfv(gl.DEPTH, 0, [1]);
       } else {
@@ -380,92 +786,172 @@ export function createWebGL2Backend(
         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       }
     },
+    setViewport(x, y, w, h, sx, sy, tick) {
+      vpX = x; vpY = y; vpW = w; vpH = h;
+      baseVpX = x; baseVpY = y; baseVpW = w; baseVpH = h;
+      hudScaleX = sx; hudScaleY = sy; fuzzTick = tick >>> 0;
+    },
     hudBeginFrame: () => {},
-    drawSky(right, up, forward, tanHalfY, aspect, skyLayer) {
-      gl.disable(gl.DEPTH_TEST);
-      gl.useProgram(skyProg);
-      gl.uniform3fv(U(skyProg, 'u_right'), right); gl.uniform3fv(U(skyProg, 'u_up'), up); gl.uniform3fv(U(skyProg, 'u_forward'), forward);
-      gl.uniform1f(U(skyProg, 'u_tanHalf'), tanHalfY); gl.uniform1f(U(skyProg, 'u_aspect'), aspect); gl.uniform1i(U(skyProg, 'u_skyLayer'), skyLayer);
-      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas); gl.uniform1i(U(skyProg, 'u_atlas'), 0);
-      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texInfo); gl.uniform1i(U(skyProg, 'u_texInfo'), 1);
-      gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, palTex); gl.uniform1i(U(skyProg, 'u_palette'), 5);
+    drawSky(mvp, right, _up, forward, tanHalfX, tanHalfY, skyLayer, paletteRow) {
+      const glVpY = height - vpY - vpH;
+      gl.viewport(vpX, glVpY, vpW, vpH);
+      gl.disable(gl.BLEND);
+      gl.enable(gl.DEPTH_TEST);
+      const setSkyUniforms = (prog: WebGLProgram): void => {
+        gl.uniform3fv(U(prog, 'u_right'), right);
+        gl.uniform3fv(U(prog, 'u_forward'), forward);
+        gl.uniform1f(U(prog, 'u_tanHalfX'), tanHalfX);
+        gl.uniform1f(U(prog, 'u_tanHalfY'), tanHalfY);
+        gl.uniform4f(U(prog, 'u_vpRect'), vpX, glVpY, vpW, vpH);
+        gl.uniform1i(U(prog, 'u_skyLayer'), skyLayer);
+        gl.uniform1i(U(prog, 'u_paletteRow'), paletteRow);
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas); gl.uniform1i(U(prog, 'u_atlas'), 0);
+        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texInfo); gl.uniform1i(U(prog, 'u_texInfo'), 1);
+        gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, palTex); gl.uniform1i(U(prog, 'u_palette'), 5);
+        bindHd(prog, worldHdTex, worldHdInfoTex);
+      };
+      if (skyVertexCount > 0) {
+        gl.depthFunc(gl.LESS); gl.depthMask(true);
+        gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CCW);
+        gl.useProgram(skyPolyProg);
+        gl.uniformMatrix4fv(U(skyPolyProg, 'u_mvp'), false, mvp);
+        setSkyUniforms(skyPolyProg);
+        gl.bindVertexArray(skyVao); gl.drawArrays(gl.TRIANGLES, 0, skyVertexCount);
+        gl.disable(gl.CULL_FACE);
+      }
+      gl.depthFunc(gl.LEQUAL); gl.depthMask(false);
+      gl.useProgram(skyBgProg);
+      setSkyUniforms(skyBgProg);
       gl.bindVertexArray(emptyVao); gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.depthMask(true); gl.depthFunc(gl.LESS);
     },
     drawWorld(mvp, paletteRow, fixedMap, extralight, sectorLight, texTrans) {
+      gl.viewport(vpX, height - vpY - vpH, vpW, vpH);
       gl.bindTexture(gl.TEXTURE_2D, sectorLightTex); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, sectorCount, 1, gl.RED, gl.FLOAT, sectorLight);
       gl.bindTexture(gl.TEXTURE_2D, texTransTex); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, layerCount, 1, gl.RED_INTEGER, gl.UNSIGNED_INT, texTrans);
-      gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(true); gl.disable(gl.BLEND);
+      gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(true); gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE);
       gl.useProgram(worldProg);
       gl.uniformMatrix4fv(U(worldProg, 'u_mvp'), false, mvp);
       gl.uniform1i(U(worldProg, 'u_fixedMap'), fixedMap); gl.uniform1i(U(worldProg, 'u_paletteRow'), paletteRow); gl.uniform1f(U(worldProg, 'u_extralight'), extralight);
       bindWorldTextures(worldProg);
       gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, texTransTex); gl.uniform1i(U(worldProg, 'u_texTrans'), 2);
       gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, sectorLightTex); gl.uniform1i(U(worldProg, 'u_sectorLight'), 3);
+      bindHd(worldProg, worldHdTex, worldHdInfoTex);
       gl.bindVertexArray(worldVao); gl.drawArrays(gl.TRIANGLES, 0, vertexCount);
       lastMvp = mvp; lastPalRow = paletteRow; lastFixed = fixedMap; lastExtra = extralight;
     },
-    drawSprites(inst, count, cameraRight) {
-      if (count <= 0) return;
+    drawSprites(inst, opaqueCount, fuzzCount, cameraRight, fuzzTick) {
+      const total = opaqueCount + fuzzCount;
+      if (total <= 0) return;
+      gl.viewport(vpX, height - vpY - vpH, vpW, vpH);
       gl.bindVertexArray(spriteVao); gl.bindBuffer(gl.ARRAY_BUFFER, spriteVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, inst.subarray(0, count * 6), gl.DYNAMIC_DRAW);
+      gl.bufferData(gl.ARRAY_BUFFER, inst.subarray(0, total * 6), gl.DYNAMIC_DRAW);
       for (let i = 0; i < 4; i++) { gl.enableVertexAttribArray(i); gl.vertexAttribDivisor(i, 1); }
-      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
-      gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 24, 12);
-      gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 24, 16);
-      gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 24, 20);
-      gl.enable(gl.DEPTH_TEST); gl.depthMask(true);
+
+      if (opaqueCount > 0) {
+        gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+        gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 24, 12);
+        gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 24, 16);
+        gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 24, 20);
+        gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(true); gl.disable(gl.BLEND);
+        gl.useProgram(spriteProg);
+        gl.uniformMatrix4fv(U(spriteProg, 'u_mvp'), false, lastMvp);
+        gl.uniform3fv(U(spriteProg, 'u_camRight'), cameraRight);
+        gl.uniform1i(U(spriteProg, 'u_fixedMap'), lastFixed); gl.uniform1i(U(spriteProg, 'u_paletteRow'), lastPalRow); gl.uniform1f(U(spriteProg, 'u_extralight'), lastExtra);
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas); gl.uniform1i(U(spriteProg, 'u_atlas'), 0);
+        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texInfo); gl.uniform1i(U(spriteProg, 'u_texInfo'), 1);
+        gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, cmapTex); gl.uniform1i(U(spriteProg, 'u_colormap'), 4);
+        gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, palTex); gl.uniform1i(U(spriteProg, 'u_palette'), 5);
+        bindHd(spriteProg, spriteHdTex, spriteHdInfoTex);
+        gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, opaqueCount);
+      }
+
+      if (fuzzCount > 0) {
+        // Snapshot current FBO COLOR_ATTACHMENT0 (gColorTex in post-process, or
+        // wipe's sceneTex in plain mode), then draw MF_SHADOW fuzz sprites with
+        // depthMask(false) and no blending so they refract the scene behind them
+        // without erasing behind-actors or requiring OES_draw_buffers_indexed.
+        gl.readBuffer(gl.COLOR_ATTACHMENT0);
+        gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D, fuzzBgTex);
+        gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+
+        const base = opaqueCount * 24;
+        gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, base + 0);
+        gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 24, base + 12);
+        gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 24, base + 16);
+        gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 24, base + 20);
+        gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(false); gl.disable(gl.BLEND);
+        gl.useProgram(spriteFuzzProg);
+        gl.uniformMatrix4fv(U(spriteFuzzProg, 'u_mvp'), false, lastMvp);
+        gl.uniform3fv(U(spriteFuzzProg, 'u_camRight'), cameraRight);
+        gl.uniform1i(U(spriteFuzzProg, 'u_fuzzTick'), fuzzTick | 0);
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas); gl.uniform1i(U(spriteFuzzProg, 'u_atlas'), 0);
+        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texInfo); gl.uniform1i(U(spriteFuzzProg, 'u_texInfo'), 1);
+        gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D, fuzzBgTex); gl.uniform1i(U(spriteFuzzProg, 'u_fuzzBg'), 6);
+        gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, fuzzCount);
+        gl.depthMask(true);
+      }
+
+      for (let i = 0; i < 4; i++) gl.vertexAttribDivisor(i, 0);
+      gl.bindVertexArray(null);
+    },
+    drawAutomap() {
+      gl.viewport(vpX, height - vpY - vpH, vpW, vpH);
+      automapCtl.draw();
+    },
+    drawHud(quads, paletteRow) {
+      let n = 0;
+      const data = new Float32Array(quads.length * 8);
+      for (const q of quads) {
+        const layer = hudLayerOf.get(q.name); const img = patchOf.get(q.name);
+        if (layer === undefined || !img) continue;
+        const w = q.w ?? img.width;
+        const h = q.h ?? img.height;
+        const clipped = clipHudQuad(
+          q.x - img.leftOffset * (w / img.width),
+          q.y - img.topOffset * (h / img.height),
+          w,
+          h,
+          q.clipBottom,
+        );
+        if (!clipped) continue;
+        const o = n * 8;
+        data[o] = clipped.x; data[o + 1] = clipped.y; data[o + 2] = clipped.w; data[o + 3] = clipped.h;
+        data[o + 4] = layer | ((q.sid ?? SID_HUD) << 16);
+        data[o + 5] = (paletteRow & 0xff) | (q.fuzz ? 256 : 0);
+        data[o + 6] = q.cmapRow ?? -1;
+        data[o + 7] = clipped.vMax;
+        n++;
+      }
+      if (n === 0) return;
+      gl.viewport(0, 0, width, height);
+      gl.bindVertexArray(hudVao); gl.bindBuffer(gl.ARRAY_BUFFER, hudVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, data.subarray(0, n * 8), gl.DYNAMIC_DRAW);
+      gl.enableVertexAttribArray(0); gl.vertexAttribDivisor(0, 1); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 32, 0);
+      gl.enableVertexAttribArray(1); gl.vertexAttribDivisor(1, 1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 16);
+      gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
       if (drawBuffersIndexed) {
-        // Blend the colour target (0) for spectre-fuzz translucency; leave the
-        // normal/depth (1) and uv (2) targets unblended so their data stays intact.
         drawBuffersIndexed.enableiOES(gl.BLEND, 0);
         drawBuffersIndexed.disableiOES(gl.BLEND, 1);
         drawBuffersIndexed.disableiOES(gl.BLEND, 2);
         gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       } else if (gb) {
-        // No per-buffer blend: keep depth/normal correct by drawing opaque (fuzz
-        // sprites lose translucency).
         gl.disable(gl.BLEND);
       } else {
         gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       }
-      gl.useProgram(spriteProg);
-      gl.uniformMatrix4fv(U(spriteProg, 'u_mvp'), false, lastMvp);
-      gl.uniform3fv(U(spriteProg, 'u_camRight'), cameraRight);
-      gl.uniform1i(U(spriteProg, 'u_fixedMap'), lastFixed); gl.uniform1i(U(spriteProg, 'u_paletteRow'), lastPalRow); gl.uniform1f(U(spriteProg, 'u_extralight'), lastExtra);
-      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas); gl.uniform1i(U(spriteProg, 'u_atlas'), 0);
-      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texInfo); gl.uniform1i(U(spriteProg, 'u_texInfo'), 1);
-      gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, cmapTex); gl.uniform1i(U(spriteProg, 'u_colormap'), 4);
-      gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, palTex); gl.uniform1i(U(spriteProg, 'u_palette'), 5);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
-      for (let i = 0; i < 4; i++) gl.vertexAttribDivisor(i, 0);
-      gl.bindVertexArray(null);
-    },
-    drawAutomap() { automapCtl.draw(); },
-    drawHud(quads, paletteRow) {
-      let n = 0;
-      const data = new Float32Array(quads.length * 6);
-      for (const q of quads) {
-        const layer = hudLayerOf.get(q.name); const img = patchOf.get(q.name);
-        if (layer === undefined || !img) continue;
-        const o = n * 6;
-        data[o] = q.x - img.leftOffset; data[o + 1] = q.y - img.topOffset; data[o + 2] = img.width; data[o + 3] = img.height;
-        // Category in the high 16 bits; layer index in the low 16.
-        data[o + 4] = layer | ((q.sid ?? SID_HUD) << 16); data[o + 5] = paletteRow; n++;
-      }
-      if (n === 0) return;
-      gl.bindVertexArray(hudVao); gl.bindBuffer(gl.ARRAY_BUFFER, hudVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, data.subarray(0, n * 6), gl.DYNAMIC_DRAW);
-      gl.enableVertexAttribArray(0); gl.vertexAttribDivisor(0, 1); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 24, 0);
-      gl.enableVertexAttribArray(1); gl.vertexAttribDivisor(1, 1); gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 24, 16);
-      gl.enableVertexAttribArray(2); gl.vertexAttribDivisor(2, 1); gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 24, 20);
-      gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
       gl.useProgram(hudProg);
+      gl.uniform2f(U(hudProg, 'u_hudScale'), hudScaleX, hudScaleY);
+      gl.uniform1ui(U(hudProg, 'u_fuzzTick'), fuzzTick);
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, hudAtlasTex); gl.uniform1i(U(hudProg, 'u_atlas'), 0);
       gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, hudSizesTex); gl.uniform1i(U(hudProg, 'u_sizes'), 1);
+      gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, cmapTex); gl.uniform1i(U(hudProg, 'u_colormap'), 4);
       gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, palTex); gl.uniform1i(U(hudProg, 'u_palette'), 5);
+      bindHd(hudProg, hudHdTex, hudHdInfoTex);
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, n);
-      for (let i = 0; i < 3; i++) gl.vertexAttribDivisor(i, 0);
+      for (let i = 0; i < 2; i++) gl.vertexAttribDivisor(i, 0);
       gl.bindVertexArray(null);
+      gl.disable(gl.BLEND);
     },
     present: (dtMs) => {
       // Resolve the G-buffer through the filter into the melt's scene target, then

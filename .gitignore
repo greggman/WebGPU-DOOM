@@ -1,5 +1,7 @@
 node_modules/
 dist/
+# Build-time Render Pack texture archives (tools/gen-texture-bundles.js); the tiles are the source of truth.
+texture/**/bundles/
 .DS_Store
 ._*
 .timedemo.mjs

@@ -58,6 +58,11 @@ export function weaponSpriteLumps(): string[] {
   for (const w of weaponInfo) {
     walk(w.upState); walk(w.downState); walk(w.readyState);
     walk(w.atkState); walk(w.flashState);
+    // Chaingun (S_CHAINFLASH1/2) and Plasma (S_PLASMAFLASH1/2) index flashState + 1
+    // directly while FLASH1 jumps straight to S_LIGHTDONE.
+    if (w.flashState && states[w.flashState + 1]?.sprite === states[w.flashState].sprite) {
+      walk(w.flashState + 1);
+    }
   }
   return [...out];
 }

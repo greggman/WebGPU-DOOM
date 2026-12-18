@@ -26,6 +26,8 @@ export const TEXTURE_BUNDLE_DIR = 'bundles';
 /** Manifests whose tiles get bundled (relative to the repo root). */
 export const DEFAULT_TEXTURE_MANIFESTS = [
   'texture/upscaled/manifest.json',
+  'texture/pbr/original/manifest.json',
+  'texture/pbr/upscaled/manifest.json',
 ];
 
 /** Same allow-list as the runtime manifest parsers: category dir + safe name + (sub)extension. */

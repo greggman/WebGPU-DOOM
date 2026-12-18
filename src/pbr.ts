@@ -12,14 +12,21 @@
 //       emissive (.emi.webp)  — optional RGB emissive glow (PBR_FLAG_EMISSIVE)
 //   - Normal, ORM, and Emissive atlases share one deterministic PackedAtlasLayout
 //     per level/sprite set so one HdEntry storage buffer indexes all 3 maps.
+//   - Like the upscaled pack, each category's maps ship as one build-time
+//     bundle (./texture/pbr/<set>/bundles/<category>.bin, see texture-bundle.ts):
+//     a PBR pack switch is ~4 requests instead of ~1,700, with gated per-tile
+//     fetches as the fallback.
 
 import {
   ATLAS_PAGE_SIZE,
   HD_ENTRY_FLOATS,
+  fetchTileBlob,
   packAtlasSlots,
   type PackItem,
   type PackedAtlasLayout,
 } from './upscaled.js';
+import { AssetFetchGate, defaultAssetFetchGate, fetchAsset } from './asset-fetch.js';
+import { TextureBundle, TextureBundleCache } from './texture-bundle.js';
 
 export type PbrCategory = 'walls' | 'flats' | 'sprites' | 'hud';
 
@@ -153,27 +160,34 @@ export interface PbrPackedAssets {
 /**
  * Asynchronous loader + ImageBitmap cache for a PBR map pack (normal + ORM +
  * optional emissive). Safe against concurrent loads, missing manifests, or 404s.
+ * Maps come from one bundle per category when available; otherwise each file
+ * is fetched individually through the shared asset-fetch gate.
  */
 export class PbrPackLoader {
   private manifestPromise: Promise<PbrManifest | null> | null = null;
   private manifestData: PbrManifest | null = null;
   private readonly bitmapCache = new Map<string, Promise<ImageBitmap | null>>();
+  private readonly bundles: TextureBundleCache;
 
   constructor(
     public readonly manifestUrl = DEFAULT_PBR_ORIGINAL_MANIFEST_URL,
     private readonly fetchImpl: typeof fetch = (...a) => globalThis.fetch(...a),
-  ) {}
+    private readonly gate: AssetFetchGate = defaultAssetFetchGate,
+  ) {
+    this.bundles = new TextureBundleCache((file) => this.resolveAssetUrl(file), fetchImpl, gate, 'pbr');
+  }
 
   get manifest(): PbrManifest | null {
     return this.manifestData;
   }
 
   async loadManifest(): Promise<PbrManifest | null> {
-    if (!this.manifestPromise) {
-      this.manifestPromise = (async () => {
+    let p = this.manifestPromise;
+    if (!p) {
+      p = (async () => {
         try {
-          const res = await this.fetchImpl(this.manifestUrl);
-          if (!res.ok) return null;
+          const res = await fetchAsset(this.fetchImpl, this.manifestUrl, this.gate);
+          if (!res || !res.ok) return null;
           const raw = await res.json();
           const parsed = parsePbrManifest(raw);
           this.manifestData = parsed;
@@ -182,8 +196,13 @@ export class PbrPackLoader {
           return null;
         }
       })();
+      this.manifestPromise = p;
     }
-    return this.manifestPromise;
+    const manifest = await p;
+    // A failed manifest fetch (transient 503 / rate limit) must not pin the pack to
+    // "unavailable" for the rest of the session: let the next attempt retry.
+    if (!manifest && this.manifestPromise === p) this.manifestPromise = null;
+    return manifest;
   }
 
   resolveAssetUrl(file: string): string {
@@ -192,17 +211,36 @@ export class PbrPackLoader {
     return dir + file;
   }
 
-  private loadFileBitmap(file: string): Promise<ImageBitmap | null> {
+  /** Fetch (once per load attempt) the bundle holding every map of `category`; null when unavailable. */
+  loadBundle(category: PbrCategory): Promise<TextureBundle | null> {
+    return this.bundles.load(category);
+  }
+
+  /**
+   * Decode one map file, cached by path. `bundle` is the category bundle already
+   * resolved by the caller (null = fetch the file individually); when omitted it
+   * is looked up here.
+   */
+  private loadFileBitmap(file: string, category: PbrCategory, bundle?: TextureBundle | null): Promise<ImageBitmap | null> {
     let p = this.bitmapCache.get(file);
     if (!p) {
-      const url = this.resolveAssetUrl(file);
       p = (async () => {
         try {
-          const res = await this.fetchImpl(url);
-          if (!res.ok) return null;
-          const blob = await res.blob();
+          const bun = bundle === undefined ? await this.loadBundle(category) : bundle;
+          let blob = bun?.blob(file) ?? null;
+          if (!blob) {
+            const tile = await fetchTileBlob(this.fetchImpl, this.resolveAssetUrl(file), this.gate);
+            if (tile.kind === 'unavailable') {
+              // Transient (429/5xx/network): forget it so the next pack switch retries.
+              this.bitmapCache.delete(file);
+              return null;
+            }
+            if (tile.kind === 'missing') return null;
+            blob = tile.blob;
+          }
           return await createImageBitmap(blob);
         } catch {
+          this.bitmapCache.delete(file);
           return null;
         }
       })();
@@ -211,6 +249,11 @@ export class PbrPackLoader {
     return p;
   }
 
+  /**
+   * Fetch all requested layers' maps and pack them into one shared atlas layout.
+   * Each needed category bundle is requested once up front; `concurrency`
+   * bounds parallel decodes (network concurrency is capped by the gate).
+   */
   async loadAndPack(
     layerCount: number,
     requests: PbrAssetRequest[],
@@ -218,6 +261,12 @@ export class PbrPackLoader {
   ): Promise<PbrPackedAssets | null> {
     const manifest = await this.loadManifest();
     if (!manifest) return null;
+
+    const categories = new Set<PbrCategory>();
+    for (const req of requests) {
+      if (manifest.categories[req.category]?.[req.name.toUpperCase()]) categories.add(req.category);
+    }
+    const bundles = await this.bundles.loadAll(categories);
 
     const normalBitmaps = new Map<number, ImageBitmap>();
     const ormBitmaps = new Map<number, ImageBitmap>();
@@ -235,10 +284,11 @@ export class PbrPackLoader {
         const entry = manifest.categories[req.category]?.[upper];
         if (!entry) continue;
 
+        const bundle = bundles.get(req.category) ?? null;
         const [nrmBmp, ormBmp, emiBmp] = await Promise.all([
-          this.loadFileBitmap(entry.normal),
-          this.loadFileBitmap(entry.orm),
-          entry.emissive ? this.loadFileBitmap(entry.emissive) : Promise.resolve(null),
+          this.loadFileBitmap(entry.normal, req.category, bundle),
+          this.loadFileBitmap(entry.orm, req.category, bundle),
+          entry.emissive ? this.loadFileBitmap(entry.emissive, req.category, bundle) : Promise.resolve(null),
         ]);
         if (!nrmBmp || !ormBmp) continue;
 

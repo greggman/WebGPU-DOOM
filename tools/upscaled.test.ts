@@ -1030,7 +1030,9 @@ test('gen-texture-bundles writes one deterministic archive per manifest category
 });
 
 test('shipped upscaled pack bundles cover every manifest tile byte-for-byte (build.js output)', () => {
-  assert.deepEqual(DEFAULT_TEXTURE_MANIFESTS, ['texture/upscaled/manifest.json']);
+  assert.equal(DEFAULT_TEXTURE_MANIFESTS[0], 'texture/upscaled/manifest.json');
+  assert.ok(DEFAULT_TEXTURE_MANIFESTS.includes('texture/pbr/original/manifest.json'));
+  assert.ok(DEFAULT_TEXTURE_MANIFESTS.includes('texture/pbr/upscaled/manifest.json'));
   // Generate into a scratch copy of the pack so the test never touches the working tree.
   const root = mkdtempSync(path.join(os.tmpdir(), 'doom-upscaled-pack-'));
   try {

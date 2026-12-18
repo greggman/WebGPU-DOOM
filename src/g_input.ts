@@ -1,7 +1,9 @@
-// Keyboard input helpers for gameplay weapon switching (g_game.c G_BuildTiccmd).
+// Player input state, weapon switching, and ticcmd construction. Ported from
+// linuxdoom-1.10/g_game.c (G_BuildTiccmd).
 // Kept DOM-minimal so it can be unit-tested in Node alongside the playsim.
 
-import { BT_CHANGE, BT_WEAPONSHIFT } from './p_user.js';
+import { BT_ATTACK, BT_CHANGE, BT_USE, BT_WEAPONSHIFT } from './p_user.js';
+import type { PPlayer } from './p_local.js';
 
 export type GameLoopMode = 'title' | 'play' | 'intermission' | 'finale' | 'attract';
 
@@ -92,4 +94,129 @@ export function weaponSlotForGameplay(e: KeyEventLike, state: GameplayInputState
 export function encodeWeaponChangeButton(slot: number): number {
   if (!Number.isInteger(slot) || slot < 0 || slot > 6) return 0;
   return BT_CHANGE | (slot << BT_WEAPONSHIFT);
+}
+
+// In original DOOM the player walks by default (speed index 0) and holds Shift
+// (key_speed) to run (speed index 1). An optional "Always Run" setting inverts
+// that: run by default, hold Shift to walk.
+
+/** g_game.c forwardmove[2] — walk (0x19 = 25), run (0x32 = 50). */
+export const FORWARD_MOVE = [25, 50] as const;
+/** g_game.c sidemove[2] — walk (0x18 = 24), run (0x28 = 40). */
+export const SIDE_MOVE = [24, 40] as const;
+/** g_game.c angleturn[3] — walk (640), run (1280), slow turn (320). */
+export const ANGLE_TURN = [640, 1280, 320] as const;
+/** g_game.c SLOWTURNTICS — tics of slow turn before full turn speed. */
+export const SLOW_TURN_TICS = 6;
+/** g_game.c MAXPLMOVE — maximum forward/side magnitude per tic. */
+export const MAX_PL_MOVE = FORWARD_MOVE[1];
+
+export type TicCmd = PPlayer['cmd'];
+
+/** Returns true if either physical Shift key is currently held. */
+export function isShiftHeld(keys: ReadonlySet<string>): boolean {
+  return keys.has('ShiftLeft') || keys.has('ShiftRight');
+}
+
+/**
+ * DOOM speed index: 0 = walk, 1 = run.
+ * Matches original DOOM when `alwaysRun` is false (default): walk unless Shift
+ * is held. When `alwaysRun` is true, run unless Shift is held (standard DOOM
+ * autorun inversion).
+ */
+export function speedIndex(keys: ReadonlySet<string>, alwaysRun = false): 0 | 1 {
+  return isShiftHeld(keys) !== alwaysRun ? 1 : 0;
+}
+
+const clamp = (v: number, lo: number, hi: number): number => (v < lo ? lo : v > hi ? hi : v);
+
+export class InputState {
+  readonly keys = new Set<string>();
+  mouseFire = false;
+  mouseUse = false;
+  mouseTurn = 0;
+  /** Consecutive tics with a keyboard turn key held (g_game.c turnheld). */
+  turnHeld = 0;
+  /** Optional autorun toggle; OFF by default to match original DOOM. */
+  alwaysRun = false;
+
+  keyDown(code: string): void {
+    this.keys.add(code);
+  }
+
+  keyUp(code: string): void {
+    this.keys.delete(code);
+  }
+
+  setMouseButton(button: number, down: boolean): void {
+    if (button === 0) this.mouseFire = down;
+    if (button === 2) this.mouseUse = down;
+  }
+
+  addMouseTurn(delta: number): void {
+    this.mouseTurn += delta;
+  }
+
+  setAlwaysRun(on: boolean): void {
+    this.alwaysRun = on;
+  }
+
+  /** Effective speed index (0 = walk, 1 = run) for the current held keys. */
+  speed(): 0 | 1 {
+    return speedIndex(this.keys, this.alwaysRun);
+  }
+
+  /**
+   * Release all held keys, mouse buttons, and accumulated turn state — called
+   * on window blur / visibility loss so Shift or movement keys never stick.
+   * Preserves user preferences like `alwaysRun`.
+   */
+  clearHeld(): void {
+    this.keys.clear();
+    this.mouseFire = false;
+    this.mouseUse = false;
+    this.mouseTurn = 0;
+    this.turnHeld = 0;
+  }
+
+  /** g_game.c G_BuildTiccmd. */
+  buildTicCmd(cmd: TicCmd, freeCamActive = false): void {
+    cmd.forwardMove = 0;
+    cmd.sideMove = 0;
+    cmd.angleTurn = 0;
+    cmd.buttons = 0;
+    if (freeCamActive) {
+      this.mouseTurn = 0;
+      this.turnHeld = 0;
+      return; // player idles while the free camera flies
+    }
+
+    const speed = this.speed();
+
+    // Two-stage accelerative keyboard turning (g_game.c SLOWTURNTICS).
+    const turnLeft = this.keys.has('ArrowLeft');
+    const turnRight = this.keys.has('ArrowRight');
+    if (turnLeft || turnRight) this.turnHeld++;
+    else this.turnHeld = 0;
+    const tspeed = this.turnHeld < SLOW_TURN_TICS ? 2 : speed;
+
+    let forward = 0;
+    let side = 0;
+    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) forward += FORWARD_MOVE[speed];
+    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) forward -= FORWARD_MOVE[speed];
+    if (this.keys.has('KeyD')) side += SIDE_MOVE[speed];
+    if (this.keys.has('KeyA')) side -= SIDE_MOVE[speed];
+    if (turnLeft) cmd.angleTurn += ANGLE_TURN[tspeed];
+    if (turnRight) cmd.angleTurn -= ANGLE_TURN[tspeed];
+    if (this.keys.has('Space') || this.keys.has('KeyE') || this.mouseUse) cmd.buttons |= BT_USE;
+    if (this.keys.has('ControlLeft') || this.mouseFire) cmd.buttons |= BT_ATTACK;
+
+    cmd.forwardMove = clamp(forward, -MAX_PL_MOVE, MAX_PL_MOVE);
+    cmd.sideMove = clamp(side, -MAX_PL_MOVE, MAX_PL_MOVE);
+
+    // Drain accumulated mouse motion. angleturn is a signed short in vanilla.
+    const t = clamp(Math.round(this.mouseTurn), -32768, 32767);
+    cmd.angleTurn = clamp(cmd.angleTurn + t, -32768, 32767);
+    this.mouseTurn = 0;
+  }
 }

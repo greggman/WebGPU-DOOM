@@ -5,7 +5,7 @@
 // COLORMAP row selection, just PLAYPAL. So this is a much simpler pass than the
 // world renderer: one instanced quad per patch, positions rebuilt each frame.
 
-import { decodePatch, type IndexedImage } from './patch.js';
+import { decodePatch, decodeFlat, type IndexedImage } from './patch.js';
 import type { Wad } from './wad.js';
 import { SID_HUD } from './spriteid.js';
 
@@ -90,11 +90,22 @@ export function createHud2D(
   wad: Wad,
   lumpNames: string[],
   gbufferFormat?: GPUTextureFormat,
+  flatNames: string[] = [],
 ): Hud2D {
-  // Decode every UI patch into one texture array, padded to the largest.
-  const patches = lumpNames
-    .filter((n) => wad.checkNumForName(n) >= 0)
-    .map((n) => ({ name: n, img: decodePatch(wad.lump(n)) }));
+  // Decode every UI patch (plus optional 64x64 flats like FLOOR4_8 / FLOOR7_2)
+  // into one texture array, padded to the largest.
+  const seen = new Set<string>();
+  const patches: { name: string; img: IndexedImage }[] = [];
+  for (const n of lumpNames) {
+    if (seen.has(n) || wad.checkNumForName(n) < 0) continue;
+    seen.add(n);
+    patches.push({ name: n, img: decodePatch(wad.lump(n)) });
+  }
+  for (const n of flatNames) {
+    if (seen.has(n) || wad.checkNumForName(n) < 0) continue;
+    seen.add(n);
+    patches.push({ name: n, img: decodeFlat(wad.lump(n)) });
+  }
 
   let maxW = 1, maxH = 1;
   for (const p of patches) { maxW = Math.max(maxW, p.img.width); maxH = Math.max(maxH, p.img.height); }
@@ -176,7 +187,7 @@ export function createHud2D(
   });
 
   const FLOATS = 6; // rect(4) + layer + palRow
-  const MAX_QUADS = 512;
+  const MAX_QUADS = 2048;
   const instanceData = new Float32Array(MAX_QUADS * FLOATS);
   const instanceBuf = device.createBuffer({
     size: MAX_QUADS * INSTANCE_STRIDE,

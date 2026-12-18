@@ -11,26 +11,53 @@ import { buildLevelGeometry, mapYToWorldZ } from './level.js';
 import { initSpriteDefs, spriteRotation } from './sprites.js';
 import { perspective, lookAt, multiply } from './mat4.js';
 import { type Quad } from './hud2d.js';
-import { createIntermission } from './wi_stuff.js';
-import { S_ChangeMusic } from './s_sound.js';
-import { createAudio } from './sound.js';
+import { createIntermission, parTimeForMap, nextMapName, intermissionPercent } from './wi_stuff.js';
+import { createFinale } from './f_finale.js';
+import { loadOptions, saveOptions } from './options.js';
+import { computeViewRect, buildViewBorder } from './viewborder.js';
+import { attractStep, isBrowserChord, isModifierOnlyKey } from './attract.js';
+import { showEndoomOverlay } from './endoom.js';
+import {
+  S_ChangeMusic, S_StopMusic, S_Start, S_UpdateSounds, S_PauseSound, S_ResumeSound,
+} from './s_sound.js';
+import {
+  createAudio, titleMusicFor, intermissionMusicFor, finaleMusicFor, levelMusicFor,
+} from './sound.js';
 import { buildStatusBar, pspriteLump, drawText } from './st_stuff.js';
 import { Menu } from './m_menu.js';
-import { G_LoadLevel } from './g_level.js';
-import { P_InitSwitchList, P_ConsumeGeoDirty } from './p_switch.js';
+import { wireControlsUI, type ControlsUIHandle } from './controls-ui.js';
+import { PauseController, TICRATE, MS_PER_TIC, type GameMode } from './pause.js';
+import { G_LoadLevel, type Level, type LevelOptions } from './g_level.js';
+import {
+  ADVANCE_KEYS,
+  InputState,
+  MOUSE_SPIKE_PX,
+  PREVENT_DEFAULT_KEYS,
+  RESTART_KEYS,
+  cheatCharFromKeyEvent,
+  encodeWeaponChangeButton,
+  isMetaKey,
+  isTextInputTarget,
+  shouldPreventGameKeyDefault,
+  weaponSlotForGameplay,
+} from './g_input.js';
+import { P_InitSwitchList, P_ConsumeGeoDirty, P_RestoreButtons, type SavedButton } from './p_switch.js';
+import {
+  defaultSaveStorage, listSaveSlots, loadFromSlot, saveToSlot,
+  P_DeserializeGame, P_SerializeGame,
+} from './p_saveg.js';
 import { M_CheatKey, type CheatEnv } from './m_cheat.js';
 import { AM_Reveal } from './automap.js';
 import { createFreeCamera } from './d_freecamera.js';
 import { readDemo } from './demo.js';
-import { ps_weapon, ps_flash } from './p_pspr.js';
-import { PST_DEAD } from './p_user.js';
+import { ps_weapon, ps_flash, isWeaponAvailableInWad } from './p_pspr.js';
+import { PST_DEAD, PST_LIVE } from './p_user.js';
 import { P_KillMobj } from './p_inter.js';
-import { MF } from './info.js';
+import { MF, WP } from './info.js';
 import type { PPlayer } from './p_local.js';
 import { P_Ticker, P_LevelTime } from './p_ticker.js';
 import { updateAnimTranslation } from './p_anim.js';
 import { FRACBITS, FRACUNIT } from './m_fixed.js';
-import { BT_ATTACK, BT_USE } from './p_user.js';
 import { sprNames, states, mobjInfo } from './info.js';
 import { SPRITE_FLOATS, type Renderer } from './renderer.js';
 import { SID_ENEMY, SID_POWERUP, SID_EFFECT, SID_WEAPON } from './spriteid.js';
@@ -42,20 +69,8 @@ document.body.appendChild( stats.dom );
 
 const MAP = 'E1M1';
 
-/** DOOM's tic rate. Every speed constant in the game assumes it. */
-const TICRATE = 35;
-const MS_PER_TIC = 1000 / TICRATE;
-
-/** Episode-1 par times in seconds (E1M1..E1M9), from g_game.c's pars table. */
-const PAR_E1 = [30, 75, 120, 90, 90, 165, 105, 30, 135];
-
 /** Vanilla's field of view is 90 degrees horizontal. */
 const FOV_X = Math.PI / 2;
-/** g_game.c forwardmove[1] / sidemove[1] — the run speeds. */
-const FORWARD_RUN = 50;
-const SIDE_RUN = 40;
-/** g_game.c angleturn[] — BAM per tic, as the high byte the ticcmd stores. */
-const TURN_SPEED = 640;
 
 /**
  * PLAYPAL row for the screen tint. v_video.c: pain flashes red (rows 1-8),
@@ -90,10 +105,15 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   const wallTex = loadTextures(wad);
   const spriteDefs = initSpriteDefs(wad);
   const intermission = createIntermission();
+  const finale = createFinale();
+  const hasHelp2 = wad.checkNumForName('HELP2') >= 0;
+  const isDoom2 = wad.checkNumForName('MAP01') >= 0;
+  const isShareware = wad.checkNumForName('E2M1') < 0 && !isDoom2;
 
   // Web Audio backend for sound effects and music (registers itself as the
   // s_sound.ts backend; the sim just calls S_StartSound).
   const audio = createAudio(wad);
+  const hasLump = (name: string): boolean => wad.checkNumForName(name) >= 0;
 
   const MAX_SPRITES = 1024;
   const instances = new Float32Array(MAX_SPRITES * SPRITE_FLOATS);
@@ -105,11 +125,29 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
 
   // --- per-level resources, rebuilt on every level change ------------------
   interface LevelState {
-    level: ReturnType<typeof G_LoadLevel>;
+    level: Level;
     geo: ReturnType<typeof buildLevelGeometry>;
     /** Snapshots for the "rebuild geometry only when a sector moved" check. */
     lastFloor: number[];
     lastCeil: number[];
+    lastFloorPic: string[];
+    lastCeilPic: string[];
+  }
+
+  function installLevel(level: Level, savedButtons?: SavedButton[]): LevelState {
+    const geo = buildLevelGeometry(wad, level.map, wallTex, surfaceMeta);
+    // Switch textures use the WAD's SW1/SW2 pairs; they mutate these sidedefs.
+    P_InitSwitchList(new Set(wallTex.keys()), level.map.sideDefs);
+    if (savedButtons) P_RestoreButtons(savedButtons);
+    renderer.setLevel(geo, level.sim.sectors.length);
+
+    return {
+      level, geo,
+      lastFloor: level.sim.sectors.map((s) => s.floorHeight),
+      lastCeil: level.sim.sectors.map((s) => s.ceilingHeight),
+      lastFloorPic: level.sim.sectors.map((s) => s.floorPic),
+      lastCeilPic: level.sim.sectors.map((s) => s.ceilingPic),
+    };
   }
 
   /**
@@ -117,69 +155,40 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
    * player's inventory from the previous level — DOOM keeps weapons, ammo,
    * health and armour between levels; only keys and position reset.
    */
-  function loadLevel(mapName: string, skill: number, carry?: PPlayer): LevelState {
-    const level = G_LoadLevel(wad, mapName, skill);
-    if (carry) {
-      const p = level.player;
-      p.health = carry.health;
-      p.armorPoints = carry.armorPoints;
-      p.armorType = carry.armorType;
-      p.ammo = [...carry.ammo];
-      p.maxAmmo = [...carry.maxAmmo];
-      p.weaponOwned = [...carry.weaponOwned];
-      p.readyWeapon = carry.readyWeapon;
-      p.backpack = carry.backpack;
-      if (p.mo) p.mo.health = carry.health;
-    }
+  function loadLevel(mapName: string, skill: number, carry?: PPlayer, opts: LevelOptions = {}): LevelState {
+    const level = G_LoadLevel(wad, mapName, skill, carry, opts);
 
-    const geo = buildLevelGeometry(wad, level.map, wallTex, surfaceMeta);
-    // Switch textures use the WAD's SW1/SW2 pairs; they mutate these sidedefs.
-    P_InitSwitchList(new Set(wallTex.keys()), level.map.sideDefs);
-    renderer.setLevel(geo, level.sim.sectors.length);
-
-    return {
-      level, geo,
-      lastFloor: level.sim.sectors.map((s) => s.floorHeight),
-      lastCeil: level.sim.sectors.map((s) => s.ceilingHeight),
-    };
+    return installLevel(level);
   }
 
   let skill = 2;
+  let levelGen = 0; // bumped on every swap() so same-map restarts still trigger a wipe
+  let didSecret = false;
   let cur = loadLevel(MAP, skill); // a level must exist before the first frame;
   // the title screen freezes it and the attract loop swaps it for the demo maps.
 
   /** Switch levels. The renderer already released the old level's GPU resources
    *  when the new one's setLevel ran; here we just point at it and cue music. */
   function swap(next: LevelState): void {
+    levelGen++;
     cur = next;
+    pendingWeaponSlot = null;
+    interAdvance = false;
+    deadAdvance = false;
+    // Reset active SFX channels & update E1M8 boss-map attenuation rule.
+    S_Start(next.level.map.name);
+    if (next.level.player.mo) S_UpdateSounds(next.level.player.mo);
     // Every level (in play OR a demo) plays its own track, e.g. E1M5 -> D_E1M5.
-    S_ChangeMusic('D_' + next.level.map.name, true);
+    S_ChangeMusic(levelMusicFor(next.level.map.name), true);
   }
 
   // Game mode. 'play' runs the sim; 'intermission' shows the between-level
   // stats and waits for a key; the player keeps ticking while dead so the world
   // stays live behind the "press fire" prompt.
-  // d_englsh.h E1TEXT — the shareware episode-end screen.
-  const E1TEXT = [
-    "Once you beat the big badasses and",
-    "clean out the moon base you're supposed",
-    "to win, aren't you? Aren't you? Where's",
-    "your fat reward and ticket home? What",
-    "the hell is this? It's not supposed to",
-    "end this way!",
-    "",
-    "It stinks like rotten meat, but looks",
-    "like the lost Deimos base.  Looks like",
-    "you're stuck on The Shores of Hell.",
-    "The only way out is through.",
-    "",
-    "To continue the DOOM experience, play",
-    "The Shores of Hell and its amazing",
-    "sequel, Inferno!",
-  ];
-
-  type Mode = 'title' | 'play' | 'intermission' | 'finale' | 'attract';
-  let mode: Mode = 'title';
+  let mode: GameMode = 'title';
+  const pause = new PauseController(performance.now());
+  // Identifies "which screen" we're showing; when it changes, melt to the new one.
+  let lastScreenKey = '';
 
   // Dev-only affordances for headless render checks, all no-ops unless ?dev is
   // in the URL. `?magenta` clears to magenta so geometry seams (uncovered
@@ -204,60 +213,67 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     pageName = name;
     pageTic = tics;
     mode = 'title';
-    // The title greets you with "At Doom's Gate" (E1M1); the credits keep the
-    // quieter D_INTRO. Both loop under the page until the attract advances.
-    S_ChangeMusic(name === 'TITLEPIC' ? 'D_E1M1' : 'D_INTRO', true);
+    S_Start(); // stop lingering SFX from any finished demo
+    // Vanilla d_main.c: TITLEPIC plays D_INTROA (OPL preferred, fallback D_INTRO)
+    // non-looping; CREDIT does not restart music so New Game starts D_E1M1 cleanly.
+    if (name === 'TITLEPIC') {
+      S_ChangeMusic(titleMusicFor(hasLump), false);
+    }
   }
   function playDemo(n: number): void {
     demo = readDemo(wad, `DEMO${n}`);
     demoTic = 0;
-    swap(loadLevel(`E${demo.episode}M${demo.map}`, demo.skill));
+    swap(loadLevel(`E${demo.episode}M${demo.map}`, demo.skill, undefined, {
+      fastMonsters: demo.fastParm,
+      respawnMonsters: demo.respawnParm,
+      noMonsters: demo.noMonsters,
+    }));
     mode = 'attract';
   }
   function advanceDemo(): void {
     demoSeq = (demoSeq + 1) % 6;
-    switch (demoSeq) {
-      case 0: showPage('TITLEPIC', 170); break;
-      case 1: playDemo(1); break;
-      case 2: showPage('CREDIT', 200); break;
-      case 3: playDemo(2); break;
-      case 4: showPage('TITLEPIC', 170); break;
-      case 5: playDemo(3); break;
-    }
+    const step = attractStep(demoSeq, hasHelp2);
+    if (step.kind === 'page') showPage(step.name, step.tics);
+    else playDemo(step.num);
   }
   let pendingMap = '';                 // where the intermission leads
   let pendingFinale = false;           // after the E1M8 tally, roll the finale
-  // Edge-triggered "continue" presses, set by keydown/mousedown, consumed by
-  // the frame loop so a held key doesn't skip through screens.
   let interAdvance = false;
   let deadAdvance = false;
-
-  const pct = (n: number, total: number): number => total > 0 ? Math.floor((100 * n) / total) : 100;
 
   /** Parse "E1M3" -> 0-based level index 2. */
   const levelIndex = (name: string): number => (parseInt(name.slice(3), 10) || 1) - 1;
 
   function enterIntermission(secret: boolean): void {
     const p = cur.level.player;
-    pendingMap = nextMapName(cur.level.map.name, secret);
+    const finished = cur.level.map.name;
+    if (/^E\dM9$/i.test(finished)) didSecret = true;
+    pendingMap = nextMapName(finished, secret);
     intermission.start({
-      last: levelIndex(cur.level.map.name),
+      last: levelIndex(finished),
       next: levelIndex(pendingMap),
-      kills: pct(p.killCount, cur.level.totalKills),
-      items: pct(p.itemCount, cur.level.totalItems),
-      secret: pct(p.secretCount, cur.level.totalSecret),
+      kills: intermissionPercent(p.killCount, cur.level.totalKills),
+      items: intermissionPercent(p.itemCount, cur.level.totalItems),
+      secret: intermissionPercent(p.secretCount, cur.level.totalSecret),
       time: Math.floor(P_LevelTime() / TICRATE),
-      par: PAR_E1[levelIndex(cur.level.map.name)] ?? 0,
-      episodeEnd: /M8$/.test(cur.level.map.name) && !secret,
+      par: parTimeForMap(finished),
+      episodeEnd: /M8$/i.test(finished) && !secret,
+      didsecret: didSecret,
     });
+    pause.setUserPaused(false, performance.now());
     mode = 'intermission';
-    if (document.pointerLockElement === canvas) document.exitPointerLock();
+    releasePointerLock();
+    S_Start(); // stop lingering world SFX on level exit
+    S_ChangeMusic(intermissionMusicFor(hasLump), true);
   }
 
   /** The player is dead. Fire/use restarts the CURRENT level pistol-start. */
   function respawn(): void {
+    pause.setUserPaused(false, performance.now());
+    clearInput();
     swap(loadLevel(cur.level.map.name, skill)); // no carry — you lose it all
     mode = 'play';
+    pause.clock.freeze(performance.now());
   }
 
   // --- console -------------------------------------------------------------
@@ -288,14 +304,18 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       case 'map': {
         const name = (arg ?? '').toUpperCase();
         if (/^E\dM\d$/.test(name) && wad.checkNumForName(name) >= 0) {
+          pause.setUserPaused(false, performance.now());
           swap(loadLevel(name, skill, p));
           mode = 'play';
+          pause.clock.freeze(performance.now());
           consoleLog.push(`warped to ${name}`);
         } else consoleLog.push(`no such map: ${arg}`);
         break;
       }
       case 'give':
-        for (let i = 0; i < 9; i++) p.weaponOwned[i] = true;
+        for (let i = 0; i < WP.wp_nochange; i++) {
+          if (isWeaponAvailableInWad(wad, i)) p.weaponOwned[i] = true;
+        }
         p.ammo = p.maxAmmo.map((m) => m);
         for (let i = 0; i < 6; i++) p.cards[i] = true;
         p.armorPoints = 200; p.armorType = 2;
@@ -305,16 +325,18 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
         let n = 0;
         for (const sec of cur.level.sim.sectors) {
           for (let m = sec.thingList; m; m = m.snext) {
-            if ((m.flags & MF.MF_COUNTKILL) && m.health > 0) { P_KillMobj(null, m); n++; }
+            if ((m.flags & MF.MF_COUNTKILL) && m.health > 0) { m.health = 0; P_KillMobj(null, m); n++; }
           }
         }
         consoleLog.push(`killed ${n} monsters`);
         break;
       }
-      case 'skill':
-        skill = Math.max(0, Math.min(4, parseInt(arg ?? '2', 10)));
+      case 'skill': {
+        const parsed = parseInt(arg ?? '2', 10);
+        skill = Number.isNaN(parsed) ? 2 : Math.max(0, Math.min(4, parsed));
         consoleLog.push(`skill = ${skill} (applies on next level load)`);
         break;
+      }
       case 'freecam': {
         const mo = p.mo;
         if (mo) {
@@ -332,68 +354,215 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     while (consoleLog.length > 6) consoleLog.shift();
   }
 
-  /**
-   * ExMy progression for episode 1. A normal exit advances the map number
-   * (M8 loops back to M1); a secret exit jumps to M9, which returns to M4.
-   */
-  function nextMapName(current: string, secret: boolean): string {
-    const m = /^E(\d)M(\d)$/.exec(current)!;
-    const ep = m[1];
-    const map = parseInt(m[2], 10);
-    if (secret) return `E${ep}M9`;
-    if (map === 9) return `E${ep}M4`;   // return from the secret level
-    if (map === 8) return `E${ep}M1`;   // episode end — loop for now
-    return `E${ep}M${map + 1}`;
+  // Transient pickup/HUD message shown at the top of the screen (HU_MSGTIMEOUT).
+  let hudMsg = '';
+  let lastHudMsg = '';
+  let hudMsgTimer = 0;
+  const HUD_MSG_MS = 4000;
+  function showHudMessage(msg: string, force = false): void {
+    if (!force && !messagesEnabled) return;
+    hudMsg = msg;
+    lastHudMsg = msg;
+    hudMsgTimer = HUD_MSG_MS;
   }
 
-  // Options state the menu drives.
+  let dismissEndoom: (() => void) | null = null;
+
+  // Options state the in-game menu and top web UI drive (persisted in localStorage),
+  // plus persistent browser save slots.
+  const saveStorage = defaultSaveStorage();
+  let loadSerial = 0;
   let messagesEnabled = true;
+  let screenSize = 7;
   let statusBarVisible = true;
   let mouseFactor = 8; // mouse-look pixels->turn; the sensitivity slider scales it
-  const menu = new Menu({
-    newGame: (chosen) => {
-      skill = chosen;
-      demo = null;                    // leave the attract demo
-      swap(loadLevel('E1M1', skill)); // fresh player, no carry
+  const input = new InputState();
+
+  function saveCurrentGame(slot: number, description: string): boolean {
+    if (mode !== 'play' || cur.level.player.state !== PST_LIVE || cur.level.player.health <= 0) {
+      return false;
+    }
+    const data = P_SerializeGame(cur.level, skill, description);
+    if (!saveToSlot(saveStorage, slot, data)) return false;
+    cur.level.player.message = 'GAME SAVED.';
+    return true;
+  }
+
+  function loadSavedGame(slot: number): boolean {
+    const data = loadFromSlot(saveStorage, slot, wad);
+    if (!data) return false;
+    try {
+      const restored = P_DeserializeGame(wad, data);
+      skill = restored.skill;
+      demo = null;
+      devFrozen = false;
+      deadAdvance = false;
+      interAdvance = false;
+      pause.setUserPaused(false, performance.now());
+      clearInput();
+      if (renderer.automap.active) renderer.automap.toggle();
+      swap(installLevel(restored.level, restored.buttons));
       mode = 'play';
+      pause.clock.freeze(performance.now());
+      hudMsg = '';
+      hudMsgTimer = 0;
+      loadSerial++;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  const menu = new Menu({
+    newGame: (chosen, ep = 1) => {
+      skill = chosen;
+      didSecret = false;
+      demo = null;                    // leave the attract demo
+      pause.setUserPaused(false, performance.now());
+      clearInput();
+      swap(loadLevel(`E${ep}M1`, skill)); // fresh player, no carry
+      mode = 'play';
+      pause.clock.freeze(performance.now());
       menu.close();
     },
+    onActiveChange: (active) => {
+      const { shouldExitPointerLock, shouldClearInput } = pause.onMenuActiveChange(active, performance.now());
+      if (shouldClearInput) clearInput();
+      if (shouldExitPointerLock) releasePointerLock();
+      if (!active) input.clearMouse();
+    },
+    endGame: () => {
+      didSecret = false;
+      pause.setUserPaused(false, performance.now());
+      clearInput();
+      demo = null;
+      releasePointerLock();
+      demoSeq = -1;
+      advanceDemo();
+    },
+    quitGame: () => {
+      didSecret = false;
+      pause.setUserPaused(false, performance.now());
+      clearInput();
+      demo = null;
+      releasePointerLock();
+      S_StopMusic();
+      demoSeq = -1;
+      advanceDemo();
+      if (wad.checkNumForName('ENDOOM') >= 0) {
+        dismissEndoom?.();
+        dismissEndoom = showEndoomOverlay(wad.lump('ENDOOM'), () => {
+          dismissEndoom = null;
+          demoSeq = -1;
+          advanceDemo();
+        });
+      }
+    },
+    isInGame: () => mode === 'play' || mode === 'intermission' || mode === 'finale',
+    hasEpisode: (ep) => wad.checkNumForName(`E${ep}M1`) >= 0,
+    hasLump: (name) => wad.checkNumForName(name) >= 0,
     setSfxVolume: (v) => audio.setSfxVolume(v),
     setMusicVolume: (v) => audio.setMusicVolume(v),
+    setScreenSize: (sz) => { screenSize = sz; statusBarVisible = sz < 8; },
     setStatusBar: (visible) => { statusBarVisible = visible; },
     setMessages: (on) => { messagesEnabled = on; },
+    setGamma: (level) => renderer.setGamma(level),
     setMouseSens: (v) => { mouseFactor = (8 * (v + 1)) / 6; }, // slider 5 -> the old fixed 8
+    showMessage: (msg, force) => showHudMessage(msg, force),
+    onOptionsChange: (opts) => saveOptions(opts),
+    canSave: () => mode === 'play' && cur.level.player.state === PST_LIVE && cur.level.player.health > 0,
+    getSaveSlots: () => listSaveSlots(saveStorage).map((m) => m?.description ?? null),
+    saveGame: (slot, description) => saveCurrentGame(slot, description),
+    loadGame: (slot) => loadSavedGame(slot),
+    onOpen: () => {
+      clearInput();
+      releasePointerLock();
+    },
+  }, loadOptions());
+
+  let controlsUi: ControlsUIHandle | null = null;
+  controlsUi = wireControlsUI(canvas, {
+    getState: () => ({ alwaysRun: input.alwaysRun }),
+    setAlwaysRun: (on) => {
+      input.setAlwaysRun(on);
+      controlsUi?.sync();
+    },
+    resetDefaults: () => {
+      input.setAlwaysRun(false);
+      controlsUi?.sync();
+    },
   });
 
   // --- input ---------------------------------------------------------------
-  const keys = new Set<string>();
-  const ADVANCE = new Set(['Space', 'Enter', 'ControlLeft']);
-  // Death respawns on USE (p_user.c P_DeathThink), never on fire — so dying with
-  // the trigger held doesn't instantly restart before you see what happened.
-  const RESTART = new Set(['Space', 'Enter', 'KeyE']);
-  // Level warp (idclev) and music change (idmus) for the cheat matcher.
+  // Latched weapon-slot request (0..6 from Digit1..Digit7), drained on the next
+  // 35Hz buildTicCmd() so quick taps shorter than one tic are never dropped and
+  // holding 1 or 3 does not oscillate between fist/chainsaw or shotgun/SSG.
+  let pendingWeaponSlot: number | null = null;
+  function clearInput(): void {
+    input.clearHeld();
+    pendingWeaponSlot = null;
+    freeCam.clearKeys();
+  }
+
+  function releasePointerLock(): void {
+    if (document.pointerLockElement === canvas) {
+      pause.markProgrammaticUnlock();
+      document.exitPointerLock();
+    }
+  }
+  // Level warp (idclev), music change (idmus), automap reveal (iddt), and WAD
+  // weapon availability for the cheat matcher.
   const cheatEnv: CheatEnv = {
     warp: (ep, map) => {
-      try { swap(loadLevel(`E${ep}M${map}`, skill)); mode = 'play'; }
-      catch { /* no such map in this WAD */ }
+      const name = `E${ep}M${map}`;
+      if (wad.checkNumForName(name) < 0) return false;
+      if (renderer.automap.active) renderer.automap.toggle();
+      pause.setUserPaused(false, performance.now());
+      swap(loadLevel(name, skill));
+      mode = 'play';
+      pause.clock.freeze(performance.now());
+      // Melt even when warping to the current map (e.g. idclev11 from E1M1),
+      // and update lastScreenKey so frameBody preserves "Changing Level...".
+      if (lastScreenKey !== '' && !devFrozen) renderer.requestWipe();
+      lastScreenKey = `${mode}:${cur.level.map.name}:${pageName}`;
+      cur.level.player.message = 'Changing Level...';
+      return true;
     },
-    music: (name) => S_ChangeMusic(name, true),
+    music: (name) => {
+      if (wad.checkNumForName(name) < 0) return false;
+      S_ChangeMusic(name, true);
+      return true;
+    },
     revealMap: () => renderer.automap.cheatCycle(),
-  };
-
-  // Keys typed into a text field — the post-process shader editor's CodeMirror
-  // (a contenteditable) or its textarea fallback — must not drive the game.
-  const fromTextField = (e: KeyboardEvent): boolean => {
-    const t = e.target as HTMLElement | null;
-    return !!t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
+    skill: () => skill,
+    weaponAvailable: (wp) => isWeaponAvailableInWad(wad, wp),
   };
 
   addEventListener('keydown', (e) => {
-    if (fromTextField(e)) return;
+    if (isTextInputTarget(e.target)) return;
+    // Allow OS/browser shortcuts (e.g. Cmd+R, Cmd+Tab, Ctrl+R, F12) through unmodified;
+    // drop held keys on Meta so Cmd+Tab / Cmd+R can never stick movement.
+    if (e.metaKey || isMetaKey(e.code)) {
+      clearInput();
+      return;
+    }
+    if (e.ctrlKey && e.code !== 'ControlLeft' && e.code !== 'ControlRight') return;
+    if (isBrowserChord(e)) return;
     audio.unlock(); // browsers only allow audio to start from a user gesture
-    // Backtick toggles the console; while open it captures all typing.
-    if (e.code === 'Backquote') { consoleOpen = !consoleOpen; consoleText = ''; e.preventDefault(); return; }
+    // Holding a toggle key shouldn't rapidly flicker the menu, pause or console.
+    if (e.repeat && (e.code === 'Escape' || e.code === 'Pause' || e.code === 'Backquote')) {
+      e.preventDefault();
+      return;
+    }
+    // Backtick toggles the console — never while typing a save name or reading a menu prompt.
+    if (e.code === 'Backquote' && !menu.isTyping() && !menu.hasMessage()) {
+      consoleOpen = !consoleOpen;
+      consoleText = '';
+      if (consoleOpen) { clearInput(); releasePointerLock(); }
+      e.preventDefault();
+      return;
+    }
     if (consoleOpen) {
+      if (e.code === 'Enter' && e.repeat) { e.preventDefault(); return; }
       if (e.code === 'Enter') { runConsole(consoleText); consoleText = ''; }
       else if (e.code === 'Backspace') consoleText = consoleText.slice(0, -1);
       else if (e.code === 'Escape') { consoleOpen = false; }
@@ -402,84 +571,189 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       return;
     }
 
-    // The menu eats keys while open (and Esc opens it). Gameplay never sees them.
-    if (menu.key(e.code)) { e.preventDefault(); return; }
-    // Any key during the title/attract loop brings up the menu (DOOM's behaviour).
-    if ((mode === 'attract' || mode === 'title') && !menu.active) { menu.open(); e.preventDefault(); return; }
+    // If exiting pointer lock just opened the menu on this Escape keypress, absorb
+    // any trailing duplicate Escape keydown so the menu doesn't immediately close.
+    if (e.code === 'Escape' && menu.active && pause.shouldSuppressDuplicateEscape(performance.now())) {
+      e.preventDefault();
+      return;
+    }
 
-    // Intermission, finale and death all wait for a "continue" press.
-    if ((mode === 'intermission' || mode === 'finale') && ADVANCE.has(e.code)) { interAdvance = true; e.preventDefault(); return; }
-    if (cur.level.player.state === PST_DEAD && RESTART.has(e.code)) { deadAdvance = true; e.preventDefault(); return; }
-    // Automap: Tab toggles it; +/- zoom while it's open.
-    if (mode === 'play' && e.code === 'Tab') { renderer.automap.toggle(); e.preventDefault(); return; }
-    if (renderer.automap.key(e.code)) { e.preventDefault(); return; }
-    // Cheat codes are watched only in live play, so an attract demo (which the
-    // player never types into) can't be perturbed. Non-consuming — movement keys
-    // still register below.
-    if (mode === 'play' && e.key.length === 1) M_CheatKey(e.key.toLowerCase(), cur.level.player, cheatEnv);
+    // Ignore held-key auto-repeat while a modal menu confirmation prompt is open
+    // (e.g. holding Space to pick Nightmare! shouldn't immediately dismiss Y/N).
+    if (menu.messageText !== null && e.repeat) { e.preventDefault(); return; }
+    // The menu eats keys while open (and Esc / F1-F11 open/trigger it). Gameplay never sees them.
+    if (menu.key(e.code, e.key, renderer.patchOf)) {
+      if (menu.active) pendingWeaponSlot = null;
+      e.preventDefault();
+      return;
+    }
+    if (menu.active) return;
+    // Any non-modifier key during the title/attract loop brings up the menu (DOOM's behaviour).
+    if (mode === 'attract' || mode === 'title') {
+      if (isModifierOnlyKey(e.code)) return;
+      if (!e.repeat) menu.open();
+      e.preventDefault();
+      return;
+    }
+
+    // DOOM Pause key: toggles gameplay pause and shows M_PAUSE.
+    if (e.code === 'Pause' && pause.toggleUserPause(mode, menu.active, performance.now())) {
+      clearInput();
+      e.preventDefault();
+      return;
+    }
+
+    // Intermission, finale and death all wait for a single non-repeat "continue" press.
+    if ((mode === 'intermission' || mode === 'finale') && (ADVANCE_KEYS.has(e.code) || (mode === 'finale' && e.code === 'KeyE'))) {
+      if (!e.repeat) interAdvance = true;
+      e.preventDefault();
+      return;
+    }
     if (freeCam.key(e.code, true)) { e.preventDefault(); return; } // free-cam eats WASD/Q/E/Shift
-    keys.add(e.code);
-    if (e.code === 'Space') e.preventDefault();
+    if (pause.isPaused(mode, menu.active)) return;
+    if (mode === 'play' && cur.level.player.state === PST_DEAD && RESTART_KEYS.has(e.code)) {
+      if (!e.repeat) deadAdvance = true;
+      e.preventDefault();
+      return;
+    }
+    // Automap: Tab toggles it (ignore auto-repeat); +/- zoom while it's open.
+    if (mode === 'play' && e.code === 'Tab') {
+      if (!e.repeat) renderer.automap.toggle();
+      e.preventDefault();
+      return;
+    }
+    if (renderer.automap.key(e.code)) { e.preventDefault(); return; }
+    // Screen size hotkeys (- / =) during gameplay (when automap is closed).
+    if (mode === 'play' && (e.code === 'Minus' || e.code === 'NumpadSubtract')) {
+      menu.adjustScreenSize(-1); e.preventDefault(); return;
+    }
+    if (mode === 'play' && (e.code === 'Equal' || e.code === 'NumpadAdd')) {
+      menu.adjustScreenSize(1); e.preventDefault(); return;
+    }
+    // Enter in gameplay repeats the last HUD message (hu_stuff.c).
+    if (mode === 'play' && (e.code === 'Enter' || e.code === 'NumpadEnter') && !e.repeat) {
+      if (lastHudMsg) { hudMsg = lastHudMsg; hudMsgTimer = HUD_MSG_MS; }
+      e.preventDefault();
+      return;
+    }
+    // Cheat codes are watched only in live play (ignore auto-repeat and Alt/Ctrl chords).
+    if (mode === 'play' && !e.repeat && !freeCam.active && !e.altKey && !e.ctrlKey && !e.metaKey) {
+      const ch = cheatCharFromKeyEvent(e.key, e.code);
+      if (ch) M_CheatKey(ch, cur.level.player, cheatEnv);
+    }
+    const weaponSlot = weaponSlotForGameplay(e, {
+      mode,
+      menuActive: menu.active,
+      consoleOpen,
+      freeCamActive: freeCam.active,
+      playerDead: cur.level.player.state === PST_DEAD,
+    });
+    if (weaponSlot !== null) {
+      pendingWeaponSlot = weaponSlot;
+      e.preventDefault();
+    }
+    input.keyDown(e.code);
+    if (PREVENT_DEFAULT_KEYS.has(e.code) || shouldPreventGameKeyDefault(e, 'keydown')) {
+      e.preventDefault();
+    }
   });
-  addEventListener('keyup', (e) => { freeCam.key(e.code, false); keys.delete(e.code); });
+  addEventListener('keyup', (e) => {
+    if (isMetaKey(e.code)) {
+      clearInput();
+      return;
+    }
+    freeCam.key(e.code, false);
+    input.keyUp(e.code);
+    if (!isTextInputTarget(e.target) && shouldPreventGameKeyDefault(e, 'keyup')) e.preventDefault();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) clearInput();
+  });
   // Left mouse fires; it ALSO grabs the pointer on first click. Right mouse
-  // uses (matching DOOM's mouse2 = use). Track the button state and drain it in
-  // buildTicCmd, same as the keyboard.
-  let mouseFire = false;
-  let mouseUse = false;
+  // uses (matching DOOM's mouse2 = use) and respawns when dead.
+  const canvasToVirtual = (e: MouseEvent): [number, number] => {
+    const rect = canvas.getBoundingClientRect();
+    const vx = rect.width > 0 ? ((e.clientX - rect.left) / rect.width) * 320 : 0;
+    const vy = rect.height > 0 ? ((e.clientY - rect.top) / rect.height) * 200 : 0;
+    return [vx, vy];
+  };
+  canvas.addEventListener('mousemove', (e) => {
+    if (!menu.active) return;
+    const [vx, vy] = canvasToVirtual(e);
+    menu.pointerMove(vx, vy, renderer.patchOf);
+  });
   canvas.addEventListener('mousedown', async (e) => {
+    if (isTextInputTarget(document.activeElement)) (document.activeElement as HTMLElement).blur();
     audio.unlock();
-    // On the intermission a click just advances; don't grab the pointer.
-    if (mode === 'intermission') { interAdvance = true; return; }
+    // Never grab pointer lock or fire behind an open menu; route clicks to menu items/sliders.
+    if (menu.active) {
+      const [vx, vy] = canvasToVirtual(e);
+      menu.pointerDown(vx, vy, e.button, renderer.patchOf);
+      return;
+    }
+    if (consoleOpen) return;
+    // On intermission or finale, a click advances/skips; don't grab the pointer.
+    if (mode === 'intermission' || mode === 'finale') { interAdvance = true; return; }
+    // On title/credits/attract screens, clicking opens the menu instead of grabbing pointer lock.
+    if (mode === 'title' || mode === 'attract') { menu.open(); return; }
+    // Right mouse button = DOOM mouse2 (BT_USE) triggers death respawn (P_DeathThink).
+    if (e.button === 2 && mode === 'play' && cur.level.player.state === PST_DEAD) {
+      deadAdvance = true;
+      if (document.pointerLockElement === canvas) input.setMouseButton(2, true);
+      return;
+    }
+    if (pause.isPaused(mode, menu.active) && !freeCam.active) return;
     if (document.pointerLockElement !== canvas) {
       try { await canvas.requestPointerLock({ unadjustedMovement: true }); }
       catch { canvas.requestPointerLock(); }
       return; // the grabbing click doesn't also fire
     }
-    if (e.button === 0) mouseFire = true;
-    if (e.button === 2) mouseUse = true;
+    if (pause.isPaused(mode, menu.active)) return;
+    input.setMouseButton(e.button, true);
   });
   addEventListener('mouseup', (e) => {
-    if (e.button === 0) mouseFire = false;
-    if (e.button === 2) mouseUse = false;
+    input.setMouseButton(e.button, false);
   });
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
-  // Mouse turn accumulates between tics, then drains into the ticcmd — the sim
-  // only sees input 35 times a second regardless of mouse polling rate.
-  let mouseTurn = 0;
-  const SPIKE_PX = 200;
+  // Browsers consume the first Escape press to exit pointer lock without firing
+  // a keydown event. Catch the unlock here so the menu opens and pauses gameplay
+  // immediately instead of leaving the player exposed with no mouse look.
+  document.addEventListener('pointerlockchange', () => {
+    const nowLocked = document.pointerLockElement === canvas;
+    const reaction = pause.handlePointerLockChange(nowLocked, {
+      mode,
+      menuActive: menu.active,
+      consoleOpen,
+    }, performance.now());
+    if (reaction.shouldClearInput || !nowLocked) clearInput();
+    if (reaction.shouldExitPointerLock) document.exitPointerLock();
+    if (reaction.shouldOpenMenu) menu.open();
+  });
+  addEventListener('blur', () => clearInput());
+
+  // Mouse motion accumulates between tics, then drains into the ticcmd (turning
+  // normally, or strafing while Alt/Option is held) — the sim only sees input
+  // 35 times a second regardless of mouse polling rate.
   addEventListener('mousemove', (e) => {
+    if (menu.active) return;
     if (document.pointerLockElement !== canvas) return;
-    if (Math.abs(e.movementX) > SPIKE_PX) return; // cursor warp, not a hand
+    if (menu.active || consoleOpen) return;
+    if (Math.abs(e.movementX) > MOUSE_SPIKE_PX) return; // cursor warp, not a hand
     if (freeCam.active) { freeCam.mouse(e.movementX, e.movementY); return; }
-    mouseTurn -= e.movementX * mouseFactor;
+    if (mode !== 'play' || pause.isPaused(mode, menu.active)) return;
+    input.addMouseMove(e.movementX);
   });
 
   /** g_game.c G_BuildTiccmd. */
   function buildTicCmd(): void {
-    const cmd = cur.level.player.cmd;
-    cmd.forwardMove = 0;
-    cmd.sideMove = 0;
-    cmd.angleTurn = 0;
-    cmd.buttons = 0;
-    if (freeCam.active) { mouseTurn = 0; return; } // player idles while the free camera flies
-
-    if (keys.has('KeyW') || keys.has('ArrowUp')) cmd.forwardMove += FORWARD_RUN;
-    if (keys.has('KeyS') || keys.has('ArrowDown')) cmd.forwardMove -= FORWARD_RUN;
-    if (keys.has('KeyD')) cmd.sideMove += SIDE_RUN;
-    if (keys.has('KeyA')) cmd.sideMove -= SIDE_RUN;
-    if (keys.has('ArrowLeft')) cmd.angleTurn += TURN_SPEED;
-    if (keys.has('ArrowRight')) cmd.angleTurn -= TURN_SPEED;
-    if (keys.has('Space') || keys.has('KeyE') || mouseUse) cmd.buttons |= BT_USE;
-    if (keys.has('ControlLeft') || mouseFire) cmd.buttons |= BT_ATTACK;
-
-    // Drain accumulated mouse motion. angleturn is a signed short in vanilla.
-    const t = Math.max(-32768, Math.min(32767, Math.round(mouseTurn)));
-    cmd.angleTurn += t;
-    mouseTurn = 0;
+    if (freeCam.active) { pendingWeaponSlot = null; }
+    input.buildTicCmd(cur.level.player.cmd, freeCam.active, mouseFactor);
+    if (!freeCam.active && pendingWeaponSlot !== null) {
+      cur.level.player.cmd.buttons |= encodeWeaponChangeButton(pendingWeaponSlot);
+      pendingWeaponSlot = null;
+    }
   }
-
   // --- moving sectors ------------------------------------------------------
   // The playsim moves sector heights in fixed_t; the renderer bakes them into
   // vertex Y at build time. Mirror them back and rebuild only when something
@@ -489,11 +763,16 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     let moved = false;
     for (let i = 0; i < sim.sectors.length; i++) {
       const s = sim.sectors[i];
-      if (s.floorHeight !== cur.lastFloor[i] || s.ceilingHeight !== cur.lastCeil[i]) {
+      if (s.floorHeight !== cur.lastFloor[i] || s.ceilingHeight !== cur.lastCeil[i] ||
+          s.floorPic !== cur.lastFloorPic[i] || s.ceilingPic !== cur.lastCeilPic[i]) {
         cur.lastFloor[i] = s.floorHeight;
         cur.lastCeil[i] = s.ceilingHeight;
+        cur.lastFloorPic[i] = s.floorPic;
+        cur.lastCeilPic[i] = s.ceilingPic;
         map.sectors[i].floorHeight = s.floorHeight >> FRACBITS;
         map.sectors[i].ceilingHeight = s.ceilingHeight >> FRACBITS;
+        map.sectors[i].floorPic = s.floorPic;
+        map.sectors[i].ceilingPic = s.ceilingPic;
         moved = true;
       }
     }
@@ -563,22 +842,12 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   // --- frame ---------------------------------------------------------------
   addEventListener('resize', () => renderer.resize());
 
-  let accumulator = 0;
-  let last = performance.now();
+  let menuTicAcc = 0; // dedicated 35Hz accumulator for M_Ticker (skull blink)
+  let finaleTicAcc = 0; // dedicated 35Hz accumulator for F_Ticker (finale crawl)
   // Per-frame scratch the renderer uploads: live sector light and the animated-
   // flat/texture redirect. Reallocated when the level's sector/layer count changes.
   let sectorLight = new Float32Array(0);
   let texTrans = new Uint32Array(0);
-  // Identifies "which screen" we're showing; when it changes, melt to the new one.
-  let lastScreenKey = '';
-  // Pause freezes the sim (no tics advance) while still rendering each frame, so a
-  // frozen pose can be inspected — handy against the post-process shader editor.
-  // Toggled via the global below (the post-process toolbar's pause button).
-  let paused = false;
-  // Transient pickup/HUD message shown at the top of the screen (HU_MSGTIMEOUT).
-  let hudMsg = '';
-  let hudMsgTimer = 0;
-  const HUD_MSG_MS = 4000;
 
   const frame = (now: number): void => {
       stats.begin();
@@ -595,53 +864,89 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     }
   };
 
+  let lastSoundPaused = false;
   const frameBody = (now: number): void => {
-    // Fixed-step sim. Cap the catch-up so a background tab doesn't return and
-    // simulate 10,000 tics at once.
-    const wipeDt = Math.min(now - last, 250);
-    accumulator += wipeDt;
-    last = now;
+    const nowSoundPaused = pause.isPaused(mode, menu.active);
+    if (nowSoundPaused !== lastSoundPaused) {
+      lastSoundPaused = nowSoundPaused;
+      if (nowSoundPaused) S_PauseSound();
+      else S_ResumeSound();
+    }
+    // Fixed-step sim. Freeze while paused (menu in play, Pause key, toolbar pause),
+    // during a screen melt, on the finale screen, or during a dev warp; draining
+    // the accumulator ensures resuming never fast-forwards with a dt spike.
+    const simFrozen = pause.isSimFrozen({
+      mode,
+      menuActive: menu.active,
+      melting: renderer.isMelting(),
+      devFrozen,
+    });
+    const wipeDt = pause.clock.beginFrame(now, simFrozen);
     const player = cur.level.player;
 
     // Consume any new pickup message (the sim just sets a string); show it for a
-    // few seconds, then let it fade.
-    if (player.message) { if (messagesEnabled) { hudMsg = player.message; hudMsgTimer = HUD_MSG_MS; } player.message = ''; }
-    if (hudMsgTimer > 0) hudMsgTimer -= wipeDt;
+    // few seconds, then let it fade (paused or melting gameplay freezes the fade too).
+    if (player.message) { showHudMessage(player.message, false); player.message = ''; }
+    if (!pause.isPaused(mode, menu.active) && !renderer.isMelting() && hudMsgTimer > 0) {
+      hudMsgTimer -= wipeDt;
+    }
 
-    // Freeze the world while a screen melt is playing (DOOM suspends the game
-    // during the wipe), so the new screen holds on its first frame as it's
-    // revealed. Drain the accumulator so it doesn't fast-forward on resume.
-    if (paused) {
-      accumulator = 0; // frozen by the pause button: render but don't advance the sim
-    } else if (renderer.isMelting()) {
-      accumulator = 0;
-    } else if (mode === 'finale') {
-      accumulator = 0; // frozen; wait for a key
-      if (interAdvance) {
-        interAdvance = false;
-        mode = 'play';
-        swap(loadLevel('E1M1', skill)); // after the episode, restart
-        menu.open();
-        return;
+    // Advance menu skull animation at vanilla 35Hz regardless of monitor refresh rate.
+    if (!renderer.isMelting()) {
+      menuTicAcc += wipeDt;
+      while (menuTicAcc >= MS_PER_TIC) {
+        menuTicAcc -= MS_PER_TIC;
+        menu.tick();
+      }
+    }
+
+    if (simFrozen) {
+      // Finale: authentic FLOOR4_8 typewriter ticks at 35Hz when not blocked by menu/melt/toolbar pause.
+      if (mode === 'finale' && !menu.active && !pause.isToolbarPaused() && !renderer.isMelting()) {
+        if (interAdvance) { interAdvance = false; finale.advance(); }
+        finaleTicAcc += wipeDt;
+        while (finaleTicAcc >= MS_PER_TIC) {
+          finaleTicAcc -= MS_PER_TIC;
+          finale.tick();
+        }
+        if (finale.consumeWipe()) renderer.requestWipe();
+        if (finale.done) {
+          finaleTicAcc = 0;
+          demoSeq = -1;
+          advanceDemo();
+          return;
+        }
+      } else {
+        finaleTicAcc = 0;
       }
     } else if (mode === 'intermission') {
       // Drive the wi_stuff state machine at 35Hz: animated map, the count-up
       // with its sounds, then the "you are here" flash. A press accelerates.
       if (interAdvance) { interAdvance = false; intermission.advance(); }
-      while (accumulator >= MS_PER_TIC) {
-        accumulator -= MS_PER_TIC;
+      while (pause.clock.hasTic()) {
+        pause.clock.consumeTic();
         intermission.tick();
       }
       if (intermission.done) {
-        if (pendingFinale) { pendingFinale = false; mode = 'finale'; }
-        else { swap(loadLevel(pendingMap, skill, player)); mode = 'play'; }
+        if (pendingFinale) {
+          const epMatch = /^E(\d)M/i.exec(cur.level.map.name);
+          const ep = epMatch ? parseInt(epMatch[1], 10) : 1;
+          pendingFinale = false;
+          finale.start({ episode: ep, shareware: isShareware });
+          mode = 'finale';
+          S_Start();
+          S_ChangeMusic(finaleMusicFor(hasLump), true);
+        } else {
+          swap(loadLevel(pendingMap, skill, player));
+          mode = 'play';
+        }
         return;
       }
     } else {
-      while (accumulator >= MS_PER_TIC) {
+      while (pause.clock.hasTic()) {
         if (mode === 'title') {
           // A static page (D_PageTicker): just count down, then advance the loop.
-          accumulator -= MS_PER_TIC;
+          pause.clock.consumeTic();
           if (--pageTic <= 0) { advanceDemo(); return; }
           continue;
         }
@@ -657,23 +962,27 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
           player.cmd.sideMove = c.sideMove;
           player.cmd.angleTurn = c.angleTurn;
           player.cmd.buttons = c.buttons;
+          if (player.mo) S_UpdateSounds(player.mo);
           P_Ticker([player]);
-          accumulator -= MS_PER_TIC;
+          if (player.mo) S_UpdateSounds(player.mo);
+          pause.clock.consumeTic();
           continue;
         }
 
-        if (devFrozen) { accumulator = 0; break; } // dev screenshot: hold the pose
+        if (devFrozen) { pause.clock.drain(); break; } // dev screenshot: hold the pose
+        if (player.mo) S_UpdateSounds(player.mo);
         buildTicCmd();
         P_Ticker([player]);
+        if (player.mo) S_UpdateSounds(player.mo);
         // Reveal is a side effect of drawing the 3D view (as in DOOM, where the
         // renderer flags each wall it draws). With the automap up the world isn't
         // rendered, so nothing fills in while you walk it — matching vanilla.
         if (player.mo && !renderer.automap.active) AM_Reveal(player.mo);
-        accumulator -= MS_PER_TIC;
+        pause.clock.consumeTic();
 
-        // Death: USE (space) restarts the level pistol-start. Not fire — so a
+        // Death: USE (space / E / RMB) restarts the level pistol-start. Not fire — so a
         // held trigger from the killing shot can't instantly respawn.
-        if (player.state === PST_DEAD && (deadAdvance)) {
+        if (player.state === PST_DEAD && deadAdvance) {
           deadAdvance = false;
           respawn();
           return;
@@ -687,7 +996,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
           // (E1M8, normal exit) then rolls the finale instead of the next level.
           enterIntermission(exit === 'secret');
           pendingFinale = /M8$/.test(cur.level.map.name) && exit === 'normal';
-          accumulator = 0;
+          pause.clock.drain();
           break;
         }
       }
@@ -696,7 +1005,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     if ((mode === 'play' || mode === 'attract') && (syncSectorHeights() || switchFlipped)) rebuildGeometry();
 
     const mo = player.mo!;
-    audio.setListener(mo.x, mo.y, mo.angle); // positional sfx follow the view
+    S_UpdateSounds(mo); // positional sfx track live player position & facing
     const px = mo.x / FRACUNIT;
     const pz = player.viewZ / FRACUNIT;
     const yaw = (mo.angle / 4294967296) * Math.PI * 2;
@@ -709,7 +1018,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     let target = [eye[0] + fwd[0], eye[1] + fwd[1], eye[2] + fwd[2]];
     // The free camera detaches the view from the player (sim keeps running).
     if (freeCam.active) {
-      freeCam.update(wipeDt / 1000);
+      if (!menu.active && !consoleOpen) freeCam.update(wipeDt / 1000);
       const v = freeCam.view();
       eye = v.eye; target = v.target;
       fwd = [target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]];
@@ -753,26 +1062,40 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       })(), aspect, player.powers[4 /* pw_allmap */] > 0);
     }
 
-    // A melt on every screen change: entering/leaving a level, the intermission,
-    // the finale, or a new title/attract page — DOOM wipes on all of these.
-    const screenKey = `${mode}:${cur.level.map.name}:${pageName}`;
+    // A melt on every screen change: entering/leaving a level (including same-map
+    // restarts via levelGen), the intermission, finale stages, saves, or attract pages.
+    const screenKey = `${mode}:${levelGen}:${cur.level.map.name}:${pageName}:${finale.stage}:${loadSerial}`;
     if (screenKey !== lastScreenKey) {
       if (lastScreenKey !== '' && !devFrozen) renderer.requestWipe(); // no melt on dev warps
       lastScreenKey = screenKey;
       hudMsgTimer = 0; // a stale pickup message shouldn't carry across screens
+      if (mode === 'play') lastHudMsg = '';
     }
 
     renderer.beginFrame(devMagenta);
     renderer.hudBeginFrame();
 
     // The world renders while playing AND during the attract demo. Intermission
-    // and the finale are separate screens on black.
+    // and the finale are separate screens.
     if (mode === 'play' || mode === 'attract') {
+      const viewRect = computeViewRect(screenSize);
       if (renderer.automap.active) {
         renderer.drawAutomap(); // the overhead map replaces the 3D view
       } else {
-        if (!devMagenta) renderer.drawSky(right, up, fwd, tanHalfY, aspect, cur.geo.skyLayer);
-        renderer.drawWorld(mvp, paletteRow(player), fixedMap, player.extraLight, sectorLight, texTrans);
+        if (viewRect.bordered) {
+          renderer.drawHud(buildViewBorder(viewRect, renderer.patchOf, isDoom2), paletteRow(player));
+          renderer.setViewRect(viewRect.x, viewRect.y, viewRect.w, viewRect.h);
+        }
+        const drawAspect = viewRect.bordered
+          ? (renderer.width * (viewRect.w / 320)) / Math.max(1, renderer.height * (viewRect.h / 200))
+          : aspect;
+        const drawTanHalfY = Math.tan(FOV_X / 2) / drawAspect;
+        const drawMvp = viewRect.bordered
+          ? multiply(perspective(2 * Math.atan(drawTanHalfY), drawAspect, 8, 20000), lookAt(eye, target, [0, 1, 0]))
+          : mvp;
+
+        if (!devMagenta) renderer.drawSky(right, up, fwd, drawTanHalfY, drawAspect, cur.geo.skyLayer);
+        renderer.drawWorld(drawMvp, paletteRow(player), fixedMap, player.extraLight, sectorLight, texTrans);
         if (spriteCount > 0) renderer.drawSprites(instances, spriteCount, right);
 
         // The player's weapon: both overlays (gun, then flash) at their psprite
@@ -785,6 +1108,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
           if (lump) overlay.push({ name: lump, x: psp.sx / FRACUNIT, y: psp.sy / FRACUNIT, sid: SID_WEAPON });
         }
         renderer.drawHud(overlay, paletteRow(player));
+        if (viewRect.bordered) renderer.resetViewRect();
       }
 
       // Status bar over the world (and under the automap), with the damage tint.
@@ -797,27 +1121,29 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
         renderer.drawHud(drawText(renderer.patchOf, `X ${m.x >> 16} Y ${m.y >> 16} A ${a}`, 4, 4), 0);
       }
 
-      // Pickup notification along the top edge.
-      if (hudMsgTimer > 0) renderer.drawHud(drawText(renderer.patchOf, hudMsg, 0, 0), 0);
+      // Keyboard Pause banner (d_main.c: M_PAUSE centered at top of view window).
+      if (pause.showPauseBanner(mode, menu.active)) {
+        const pauseW = renderer.patchOf.get('M_PAUSE')?.width ?? 68;
+        const px = viewRect.bordered ? viewRect.x + ((viewRect.w - pauseW) >> 1) : ((320 - pauseW) >> 1);
+        const py = renderer.automap.active ? 4 : (viewRect.bordered ? viewRect.y + 4 : 4);
+        renderer.drawHud([{ name: 'M_PAUSE', x: px, y: py }], 0);
+      }
     }
 
     // Intermission: the animated map with the tally / next-level screens.
     if (mode === 'intermission') renderer.drawHud(intermission.draw(renderer.patchOf), 0);
 
-    // Title / credits: a single full-screen page over black.
+    // Title / credits / help2: a single full-screen page over black.
     if (mode === 'title') renderer.drawHud([{ name: pageName, x: 0, y: 0 }], 0);
 
-    // Finale: the episode-end text over black.
-    if (mode === 'finale') {
-      const fin: Quad[] = [];
-      E1TEXT.forEach((s, i) => fin.push(...drawText(renderer.patchOf, s, 12, 16 + i * 11)));
-      fin.push(...drawText(renderer.patchOf, 'PRESS SPACE', 120, 190));
-      renderer.drawHud(fin, 0);
-    }
+    // Finale: authentic FLOOR4_8 flat + 3-tic/char typewriter crawl -> HELP2/CREDIT splash.
+    if (mode === 'finale') renderer.drawHud(finale.draw(renderer.patchOf), 0);
 
-    // Menu over everything.
-    menu.tick();
-    renderer.drawHud(menu.build(), 0);
+    // Pickup / system notification along the top edge (F5/F8/F11 work on title & menu too).
+    if (hudMsgTimer > 0) renderer.drawHud(drawText(renderer.patchOf, hudMsg, 0, 0), 0);
+
+    // Menu over everything (skull blinked at 35Hz above).
+    renderer.drawHud(menu.build(renderer.patchOf), 0);
 
     // Console on top of the menu.
     if (consoleOpen) {
@@ -836,9 +1162,9 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   // Pause control for the post-process toolbar. Always exposed (not ?dev-gated),
   // since pausing to inspect the render is a normal user action.
   (globalThis as Record<string, unknown>).__game = {
-    togglePause(): boolean { paused = !paused; return paused; },
-    setPaused(v: boolean): void { paused = v; },
-    isPaused(): boolean { return paused; },
+    togglePause(): boolean { return pause.toggleToolbarPause(performance.now()); },
+    setPaused(v: boolean): void { pause.setToolbarPause(v, performance.now()); },
+    isPaused(): boolean { return pause.isPaused(mode, menu.active); },
   };
 
   if (devParams.has('dev')) {
@@ -858,6 +1184,37 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
         const sec = cur.level.sectorAt(mo.x, mo.y);
         mo.z = mo.floorZ = sec.floorHeight;
         p.viewZ = (mo.z + p.viewHeight) | 0;
+      },
+      state() {
+        const p = cur.level.player;
+        const mo = p.mo;
+        return {
+          mode,
+          map: cur.level.map.name,
+          skill,
+          levelTime: P_LevelTime(),
+          x: mo?.x ?? 0,
+          y: mo?.y ?? 0,
+          z: mo?.z ?? 0,
+          angle: mo ? (mo.angle >>> 0) : 0,
+          health: p.health,
+          playerState: p.state,
+          armorPoints: p.armorPoints,
+          armorType: p.armorType,
+          ammo: [...p.ammo],
+          weaponOwned: [...p.weaponOwned],
+          readyWeapon: p.readyWeapon,
+          cards: [...p.cards],
+          killCount: p.killCount,
+          itemCount: p.itemCount,
+          secretCount: p.secretCount,
+          hudMsg: hudMsgTimer > 0 ? hudMsg : '',
+          menuActive: menu.active,
+          menuId: menu.currentMenuId,
+          menuTyping: menu.isTyping(),
+          menuMessage: menu.currentMessage(),
+          menuSlots: [...menu.slotLabels()],
+        };
       },
     };
   }

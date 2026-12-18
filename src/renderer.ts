@@ -123,7 +123,8 @@ export interface Renderer {
   readonly automap: AutomapControl;
   /** Post-process filter control, when the backend was built with it enabled. */
   readonly postProcess?: PostProcessControl;
-  /** Optional AI-upscaled HD texture toggle & override hook. */
+  /** Optional low-level upscaled texture atlas hook consumed by Render Packs
+   *  (src/render-packs.ts, e.g. "Retro Upscale" and future PBR/mesh packs). */
   readonly upscaled?: UpscaledControl;
 
   /** Atlas layer for a sprite lump name, or undefined if absent. */

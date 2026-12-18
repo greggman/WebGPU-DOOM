@@ -65,7 +65,8 @@ import { updateAnimTranslation } from './p_anim.js';
 import { FRACUNIT } from './m_fixed.js';
 import { SPRITE_FLOATS, type Renderer } from './renderer.js';
 import { SID_WEAPON } from './spriteid.js';
-import { wireUpscaledToggle } from './upscaled-ui.js';
+import { createRenderPackController, renderPackRegistry, type RenderPack } from './render-packs.js';
+import { wireRenderPackSelector } from './render-pack-ui.js';
 
 declare let Stats: any;
 const stats = new Stats();
@@ -88,6 +89,7 @@ const norm = (v: number[]): number[] => {
  */
 export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Renderer): Promise<void> {
   const freeCam = createFreeCamera();
+  const renderPacks = createRenderPackController(renderer, renderPackRegistry);
   const wallTex = loadTextures(wad);
   const spriteDefs = initSpriteDefs(wad);
   const intermission = createIntermission();
@@ -339,15 +341,33 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
         consoleOpen = false; // close the console so WASD reaches the camera immediately
         break;
       }
-      case 'hd':
-      case 'upscaled': {
-        if (!renderer.upscaled) { consoleLog.push('hd textures unavailable on this backend'); break; }
-        const target = arg === 'on' || arg === '1' ? true : arg === 'off' || arg === '0' ? false : !renderer.upscaled.enabled;
-        void renderer.upscaled.setEnabled(target).then((on) => {
-          consoleLog.push(`hd textures ${on ? 'ON' : 'off'}`);
+      case 'pack':
+      case 'renderpack': {
+        const requested = cmd.slice(verb.length).trim();
+        if (!requested) {
+          const ids = renderPacks.list().map((pk) => pk.id).join(', ');
+          consoleLog.push(`render pack: ${renderPacks.activeId} [${ids}]`);
+          break;
+        }
+        if (requested === 'next' || requested === 'cycle') {
+          void renderPacks.cycle().then((ok) => {
+            consoleLog.push(ok ? `render pack: ${renderPacks.activePack.label}` : (renderPacks.error ?? 'render pack failed'));
+            while (consoleLog.length > 6) consoleLog.shift();
+          });
+          consoleLog.push('switching render pack...');
+          break;
+        }
+        const match = renderPacks.registry.find(requested);
+        if (!match) {
+          const ids = renderPacks.list().map((pk) => pk.id).join(', ');
+          consoleLog.push(`unknown pack: ${requested} [${ids}]`);
+          break;
+        }
+        void renderPacks.select(match.id).then((ok) => {
+          consoleLog.push(ok ? `render pack: ${renderPacks.activePack.label}` : (renderPacks.error ?? 'render pack failed'));
           while (consoleLog.length > 6) consoleLog.shift();
         });
-        consoleLog.push(target ? 'loading hd textures...' : 'hd textures off');
+        consoleLog.push(`loading render pack ${match.label}...`);
         break;
       }
       default:
@@ -1265,22 +1285,23 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   advanceDemo(); // start on the title screen, then cycle demos (DOOM's attract loop)
   requestAnimationFrame(frame);
 
-  // Pause & texture toggle controls. Always exposed (not ?dev-gated),
-  // since pausing or toggling HD textures is a normal user action.
-  if (renderer.upscaled) {
-    wireUpscaledToggle(canvas, renderer.upscaled, (msg) => {
-      if (messagesEnabled && mode === 'play') { hudMsg = msg; hudMsgTimer = HUD_MSG_MS; }
-    });
-  }
+  // Pause & Render Pack controls. Always exposed (not ?dev-gated), since
+  // pausing or switching visual Render Packs is a normal user action.
+  wireRenderPackSelector(canvas, renderPacks, (msg) => {
+    if (messagesEnabled && mode === 'play') { hudMsg = msg; hudMsgTimer = HUD_MSG_MS; }
+  });
 
   (globalThis as Record<string, unknown>).__game = {
     togglePause(): boolean { return pause.toggleToolbarPause(performance.now()); },
     setPaused(v: boolean): void { pause.setToolbarPause(v, performance.now()); },
     isPaused(): boolean { return pause.isPaused(mode, menu.active); },
-    setUpscaled(v: boolean): Promise<boolean> { return renderer.upscaled ? renderer.upscaled.setEnabled(v) : Promise.resolve(false); },
-    toggleUpscaled(): Promise<boolean> { return renderer.upscaled ? renderer.upscaled.toggle() : Promise.resolve(false); },
-    isUpscaled(): boolean { return renderer.upscaled ? renderer.upscaled.enabled : false; },
-    upscaledStatus(): string { return renderer.upscaled ? renderer.upscaled.status : 'off'; },
+    getRenderPack(): string { return renderPacks.activeId; },
+    setRenderPack(id: string): Promise<boolean> { return renderPacks.select(id); },
+    listRenderPacks(): Array<{ id: string; label: string; description: string }> {
+      return renderPacks.list().map(({ id, label, description }) => ({ id, label, description }));
+    },
+    renderPackStatus(): string { return renderPacks.status; },
+    registerRenderPack(pack: RenderPack): void { renderPackRegistry.register(pack); },
   };
 
   if (devParams.has('dev')) {

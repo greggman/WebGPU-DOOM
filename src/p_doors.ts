@@ -91,6 +91,7 @@ export function T_VerticalDoor(door: VLDoor): void {
         if (door.type === DoorType.RaiseIn5Mins) {
           door.direction = 1;
           door.type = DoorType.Normal;
+          doorSound(door, true);
         }
       }
       break;
@@ -166,6 +167,24 @@ function newDoor(sector: PSector, type: DoorType): VLDoor {
     topCountdown: 0,
   };
   door.thinker.tick = () => T_VerticalDoor(door);
+  door.thinker.save = { kind: 'door', data: door };
+  sector.specialData = door;
+  P_AddThinker(door.thinker);
+  return door;
+}
+
+/** Restore a saved vertical door thinker into its sector and the thinker list. */
+export function P_RestoreDoor(
+  sector: PSector,
+  fields: Omit<VLDoor, 'thinker' | 'sector'>,
+): VLDoor {
+  const door: VLDoor = {
+    thinker: { removed: false, tick: null },
+    sector,
+    ...fields,
+  };
+  door.thinker.tick = () => T_VerticalDoor(door);
+  door.thinker.save = { kind: 'door', data: door };
   sector.specialData = door;
   P_AddThinker(door.thinker);
   return door;
@@ -300,4 +319,61 @@ export function EV_DoDoor(line: PLine, type: DoorType): boolean {
   }
 
   return didSomething;
+}
+
+/** EV_DoLockedDoor: a tagged locked blazing door (specials 99, 133-137). */
+export function EV_DoLockedDoor(line: PLine, type: DoorType, thing: PMobj): boolean {
+  const p = thing.player;
+  if (!p) return false;
+
+  switch (line.special) {
+    case 99: // Blue Lock
+    case 133:
+      if (!p.cards[0] && !p.cards[3]) {
+        p.message = 'YOU NEED A BLUE KEY TO ACTIVATE THIS OBJECT';
+        S_StartSound(thing, 'sfx_oof');
+        return false;
+      }
+      break;
+
+    case 134: // Red Lock
+    case 135:
+      if (!p.cards[2] && !p.cards[5]) {
+        p.message = 'YOU NEED A RED KEY TO ACTIVATE THIS OBJECT';
+        S_StartSound(thing, 'sfx_oof');
+        return false;
+      }
+      break;
+
+    case 136: // Yellow Lock
+    case 137:
+      if (!p.cards[1] && !p.cards[4]) {
+        p.message = 'YOU NEED A YELLOW KEY TO ACTIVATE THIS OBJECT';
+        S_StartSound(thing, 'sfx_oof');
+        return false;
+      }
+      break;
+  }
+
+  return EV_DoDoor(line, type);
+}
+
+/** P_SpawnDoorCloseIn30: sector special 10 — closes 30 seconds after level start. */
+export function P_SpawnDoorCloseIn30(sec: PSector): void {
+  sec.special = 0;
+  const door = newDoor(sec, DoorType.Normal);
+  door.direction = 0;
+  door.speed = VDOORSPEED;
+  door.topCountdown = 30 * 35;
+}
+
+/** P_SpawnDoorRaiseIn5Mins: sector special 14 — opens 5 minutes after level start. */
+export function P_SpawnDoorRaiseIn5Mins(sec: PSector): void {
+  sec.special = 0;
+  const door = newDoor(sec, DoorType.RaiseIn5Mins);
+  door.direction = 2;
+  door.speed = VDOORSPEED;
+  door.topHeight = (findLowestCeilingSurrounding(sec) - 4 * FRACUNIT) | 0;
+  door.topWait = VDOORWAIT;
+  door.topCountdown = 5 * 60 * 35;
 }

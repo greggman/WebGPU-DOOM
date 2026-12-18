@@ -176,7 +176,7 @@ export function createHud2D(
   });
 
   const FLOATS = 6; // rect(4) + layer + palRow
-  const MAX_QUADS = 512;
+  const MAX_QUADS = 1024;
   const instanceData = new Float32Array(MAX_QUADS * FLOATS);
   const instanceBuf = device.createBuffer({
     size: MAX_QUADS * INSTANCE_STRIDE,

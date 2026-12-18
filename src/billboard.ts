@@ -1,5 +1,6 @@
 // Sprite billboards. Replaces linuxdoom-1.10/r_things.c (R_ProjectSprite /
-// R_DrawVisSprite) and r_draw.c (R_DrawFuzzColumn).
+// R_DrawVisSprite) and r_draw.c (R_DrawFuzzColumn), with optional realtime PBR
+// shading + normal/ORM/emissive maps when a PBR Render Pack is active.
 //
 // The quad is expanded in the vertex shader from a per-instance point, so the
 // only per-frame data is 24 bytes per thing: position, layer, flip, light.
@@ -18,15 +19,21 @@
 
 import { FUZZ_DY, FUZZ_DARKEN } from './sprites.js';
 import { WGSL_DOOM_SHADE_HELPERS } from './upscaled.js';
+import { WGSL_PBR_SHADE_HELPERS } from './pbr.js';
 
 const commonHeader = (gb: boolean): string => /* wgsl */ `
 ${WGSL_DOOM_SHADE_HELPERS}
+${WGSL_PBR_SHADE_HELPERS}
 struct Globals {
   mvp         : mat4x4f,
   paletteRow  : u32,
   fixedMap    : i32,
   extralight  : f32,
   useUpscaled : u32,
+  usePbr      : u32,   // 0 = classic DOOM shading, 1 = realtime PBR + normal/ORM/emissive maps
+  _p0         : u32,
+  _p1         : u32,
+  _p2         : u32,
 };
 
 struct Camera {
@@ -43,6 +50,11 @@ struct Camera {
 @group(0) @binding(6) var hdAtlas   : texture_2d_array<f32>;
 @group(0) @binding(7) var hdSampler : sampler;
 @group(0) @binding(8) var<storage, read> hdInfo : array<HdEntry>;
+@group(0) @binding(9) var pbrNormalAtlas : texture_2d_array<f32>;
+@group(0) @binding(10) var pbrOrmAtlas    : texture_2d_array<f32>;
+@group(0) @binding(11) var pbrEmiAtlas    : texture_2d_array<f32>;
+@group(0) @binding(12) var<storage, read> pbrInfo : array<HdEntry>;
+@group(0) @binding(13) var<uniform> pbr : PbrUniforms;
 
 struct VsIn {
   @builtin(vertex_index)   vi   : u32,
@@ -58,7 +70,10 @@ struct VsOut {
   @location(1) @interpolate(flat) lightIdx : f32,
   @location(2) viewDepth  : f32,
   @location(3) @interpolate(flat) layer    : u32,
-  ${gb ? '@location(4) @interpolate(flat) normal : vec3f, @location(5) @interpolate(flat) flags : u32,' : ''}
+  @location(4) worldPos   : vec3f,
+  @location(5) @interpolate(flat) mirror   : u32,
+  @location(6) @interpolate(flat) fullbright : u32,
+  ${gb ? '@location(7) @interpolate(flat) normal : vec3f, @location(8) @interpolate(flat) flags : u32,' : ''}
 };
 
 // meta target (rgba16uint): .rg = uv * 65535, .b = mobj type, .a = category |
@@ -102,6 +117,9 @@ fn vs(in : VsIn) -> VsOut {
   out.lightIdx = in.light;
   out.viewDepth = clip.w;
   out.layer = u32(in.layer);
+  out.worldPos = world;
+  out.mirror = flags & 1u;
+  out.fullbright = select(0u, 1u, in.light < 0.0);
   ${gb ? 'out.flags = flags;' : ''}
   // Billboard normal: horizontal, perpendicular to the sprite's world X axis
   // (cam.right), unit length. A consistent facing so show-normals / outline treat
@@ -153,8 +171,39 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
 
   ${gb ? 'let _meta = vec4u(u32(clamp(in.uv.x, 0.0, 1.0) * 65535.0), u32(clamp(in.uv.y, 0.0, 1.0) * 65535.0), (in.flags >> 8u) & 255u, ((in.flags >> 2u) & 7u) | ((in.flags & 1u) << 3u) | (((in.flags >> 5u) & 7u) << 4u));' : ''}
 
+  // Realtime PBR Render Packs: palette/HD albedo + per-sprite normal, ORM and
+  // emissive maps, lit by the dynamic point lights (billboard-space normal).
+  let pbrActive = g.usePbr != 0u;
+  var pbrN = vec3f(0.0, 0.0, 1.0);
+  var pbrOrm = vec3f(1.0, 0.72, 0.0);
+  var pbrEmi = vec3f(0.0);
+  var baseAlbedo = vec3f(0.0);
+  if (pbrActive) {
+    baseAlbedo = select(textureLoad(palette, vec2i(i32(idx.r), 0), 0).rgb, hdAlbedo, useHd);
+    let pe = pbrInfo[in.layer];
+    var nSample = vec3f(0.5, 0.5, 1.0);
+    if (pe.info.x >= 0.0) {
+      let page = i32(pe.info.x);
+      let halfTexel = vec2f(0.5) / max(pe.info.zw, vec2f(1.0));
+      let clampedPbrUV = clamp(in.uv, halfTexel, vec2f(1.0) - halfTexel);
+      let pUv = pe.rect.xy + clampedPbrUV * pe.rect.zw;
+      let pDx = duvdx * pe.rect.zw;
+      let pDy = duvdy * pe.rect.zw;
+      nSample = textureSampleGrad(pbrNormalAtlas, hdSampler, pUv, page, pDx, pDy).rgb;
+      pbrOrm = textureSampleGrad(pbrOrmAtlas, hdSampler, pUv, page, pDx, pDy).rgb;
+      if ((u32(pe.info.y) & PBR_FLAG_EMISSIVE) != 0u) {
+        pbrEmi = textureSampleGrad(pbrEmiAtlas, hdSampler, pUv, page, pDx, pDy).rgb;
+      }
+    }
+    let V = normalize(pbr.camPos.xyz - in.worldPos);
+    pbrN = perturbNormalSprite(cam.right, V, in.mirror, nSample);
+  }
+  let isFb = in.fullbright != 0u || g.fixedMap == 1;
+
   var rgb : vec3f;
-  if (useHd) {
+  if (pbrActive) {
+    rgb = shadeDoomPbr(baseAlbedo, pbrN, in.worldPos, pbrOrm, pbrEmi, row, g.paletteRow, isFb, pbr);
+  } else if (useHd) {
     rgb = applyDoomShade(hdAlbedo, row, g.paletteRow);
   } else {
     let remap = textureLoad(colormap, vec2i(i32(idx.r), row), 0).r;
@@ -229,6 +278,11 @@ export function createBillboardPass(device: GPUDevice, format: GPUTextureFormat,
       { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
       { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
       { binding: 8, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+      { binding: 9, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+      { binding: 10, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+      { binding: 11, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+      { binding: 12, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+      { binding: 13, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
     ],
   });
 

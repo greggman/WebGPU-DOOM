@@ -20,6 +20,7 @@ import {
   type RenderPackControl,
   type RenderPackState,
 } from './render-packs.js';
+import { parseWaterPbrFromSearch } from './water-pbr.js';
 import { AssetFetchGate, defaultAssetFetchGate } from './asset-fetch.js';
 
 /** Optional DOM injection for tests (defaults to the page's `document`). */
@@ -213,7 +214,8 @@ export function wireRenderPackSelector(
 
   const initialId = packs.registry.resolveInitialPackId(location.search);
   if (initialId !== packs.activeId) {
-    void packs.select(initialId);
+    const waterOverride = parseWaterPbrFromSearch(location.search);
+    void packs.select(initialId, waterOverride === false ? { waterPbrOverride: false } : undefined);
   }
 
   return sel;

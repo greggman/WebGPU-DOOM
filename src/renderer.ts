@@ -14,6 +14,7 @@ import type { PLine, PMobj } from './p_local.js';
 import type { EffectScope } from './effects/effect.js';
 import type { FilterConfig, ObjectCategoryId } from './filter-config.js';
 import type { UpscaledControl } from './upscaled.js';
+import type { PbrControl } from './pbr.js';
 
 /** Sprite instance = 6 floats: worldX, worldY(up), worldZ, atlasLayer, flip bits
  *  (bit0 mirror, bit1 MF_SHADOW), light row (-1 = fullbright). Shared by both
@@ -72,6 +73,8 @@ export interface PostProcessControl {
   isWaterPbrEnabled(): boolean;
   /** Toggle realtime PBR rendering on water/liquid surfaces live at runtime. */
   setWaterPbrEnabled(enabled: boolean): void;
+  /** Subscribe to programmatic/UI changes to Water/Liquid Realtime PBR state. */
+  onWaterPbrChange?(listener: (enabled: boolean) => void): () => void;
   /** Cursor for iMouse (device px, button state). */
   setMouse(x: number, y: number, down: boolean): void;
   /** Per-frame camera, for world-position reconstruction (iWorldPos). Basis
@@ -124,8 +127,23 @@ export interface Renderer {
   /** Post-process filter control, when the backend was built with it enabled. */
   readonly postProcess?: PostProcessControl;
   /** Optional low-level upscaled texture atlas hook consumed by Render Packs
-   *  (src/render-packs.ts, e.g. "Retro Upscale" and future PBR/mesh packs). */
+   *  (src/render-packs.ts, e.g. "Retro Upscale" and "Retro Upscaled PBR"). */
   readonly upscaled?: UpscaledControl;
+  /** Optional realtime PBR material & lighting hook consumed by Render Packs
+   *  (src/render-packs.ts, e.g. "Retro PBR" and "Retro Upscaled PBR"). */
+  readonly pbr?: PbrControl;
+
+  /** Upload per-frame camera + dynamic point lights for realtime PBR shading. */
+  setPbrLighting?(
+    camPos: readonly number[],
+    lightPosRad: Float32Array,
+    lightColInt: Float32Array,
+    lightCount: number,
+    timeSec: number,
+    yawRad?: number,
+    playerLight?: number,
+    extraLight?: number,
+  ): void;
 
   /** Atlas layer for a sprite lump name, or undefined if absent. */
   spriteLayerOf(name: string): number | undefined;

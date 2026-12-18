@@ -11,6 +11,7 @@ import { ML_DONTPEGTOP, ML_DONTPEGBOTTOM } from './map.js';
 import { FRACUNIT } from './m_fixed.js';
 import { resolveAnims, type LayerAnim } from './p_anim.js';
 import { LIGHT_MOD_FLAT, wallFakeContrast } from './lighting.js';
+import { extractStaticSectorLights, type StaticSectorLight } from './pbr-lights.js';
 import {
   classifySurfaces, switchTextures, packSurface, isLiquidFlat, SPC_MOVING, SPC_SWITCH, SPC_FLOOR_ONLY,
   SURF_FLOOR, SURF_CEILING, SURF_WALL_UPPER, SURF_WALL_MIDDLE, SURF_WALL_LOWER, SURF_WALL_SOLID,
@@ -52,6 +53,8 @@ export interface LevelGeometry {
   skyLayer: number;
   /** Animated flats/textures, as layer sequences the renderer cycles per tic. */
   anims: LayerAnim[];
+  /** Static ceiling light fixtures & nukage pool centers for realtime PBR. */
+  staticLights: StaticSectorLight[];
 }
 
 /** g_game.c: sky is SKY1..SKY4 by episode (Doom 1) or SKY1/2/3 by map (Doom II). */
@@ -112,6 +115,7 @@ interface GeoCache {
   surfaces: SurfaceClass | null;
   /** Wall texture names that are one half of an SW1/SW2 switch pair. */
   switches: Set<string>;
+  staticLights: StaticSectorLight[];
 }
 
 // Per-map cache of everything that does NOT change when a sector's height moves:
@@ -192,12 +196,14 @@ function buildGeoCache(wad: Wad, map: DoomMap, wallTex: Map<string, Texture>, su
     if (layers.every((l) => l >= 0)) anims.push({ layers, speed: anim.speed });
   }
 
+  const cells = buildSubsectorPolys(map);
   const cache: GeoCache = {
-    textures, flatLayerOf, wallLayerOf, cells: buildSubsectorPolys(map), skyLayer, anims,
+    textures, flatLayerOf, wallLayerOf, cells, skyLayer, anims,
     scratch: new Float32Array(1 << 17),
     skyScratch: new Float32Array(1 << 14),
     surfaces: surfaceMeta ? classifySurfaces(map) : null,
     switches: surfaceMeta ? switchTextures(wallTex.keys()) : new Set(),
+    staticLights: extractStaticSectorLights(map, cells),
   };
   geoCache.set(map, cache);
   return cache;
@@ -215,7 +221,7 @@ export function buildLevelGeometry(
   surfaceMeta = false,
 ): LevelGeometry {
   const cache = geoCache.get(map) ?? buildGeoCache(wad, map, wallTex, surfaceMeta);
-  const { textures, flatLayerOf, wallLayerOf, cells, skyLayer, anims, surfaces, switches } = cache;
+  const { textures, flatLayerOf, wallLayerOf, cells, skyLayer, anims, surfaces, switches, staticLights } = cache;
 
   // 8 floats, or 9 with the packed surface meta the G-buffer builds consume.
   const F = vertexStride(surfaceMeta) / 4;
@@ -442,7 +448,7 @@ export function buildLevelGeometry(
     count: n / F,
     skyVertices: skyScratch.subarray(0, sn) as Float32Array<ArrayBuffer>,
     skyCount: sn / 3,
-    textures, skyLayer, anims,
+    textures, skyLayer, anims, staticLights,
   };
 }
 

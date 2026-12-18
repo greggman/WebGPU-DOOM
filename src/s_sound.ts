@@ -14,10 +14,26 @@ export interface SoundOrigin {
   player?: unknown;
 }
 
+/** Listener position (fixed_t) and facing (BAM), e.g. the local player's mobj. */
+export interface SoundListener {
+  x: number;
+  y: number;
+  angle: number;
+}
+
 export interface SoundBackend {
   /** origin gives the sound a world position for distance attenuation; null is
    *  full volume (UI, or the local player's own weapon). */
   startSound(origin: SoundOrigin | null, sfx: string): void;
+  /** Stop any active sound originating from `origin` (e.g. P_RemoveMobj). */
+  stopSound?(origin: SoundOrigin): void;
+  /** Update live spatial gain/pan for active channels and cull out-of-range ones. */
+  updateSounds?(listener: SoundListener): void;
+  /** Reset all active SFX channels on level load / respawn / intermission / title. */
+  start?(mapName?: string): void;
+  /** Pause / resume music playback (s_sound.c S_PauseSound / S_ResumeSound). */
+  pauseSound?(): void;
+  resumeSound?(): void;
   changeMusic(name: string, loop: boolean): void;
   stopMusic(): void;
 }
@@ -28,9 +44,24 @@ export function setSoundBackend(b: SoundBackend | null): void { backend = b; }
 export function S_StartSound(origin: SoundOrigin | null, sfx: string): void {
   backend?.startSound(origin, sfx);
 }
-/** Play at a fixed world point — the sector-centre origin for doors/lifts. */
+/** Play at a fixed world point — fallback when no persistent SoundOrigin exists. */
 export function S_StartSoundAt(x: number, y: number, sfx: string): void {
   backend?.startSound({ x, y }, sfx);
+}
+export function S_StopSound(origin: SoundOrigin): void {
+  backend?.stopSound?.(origin);
+}
+export function S_UpdateSounds(listener: SoundListener): void {
+  backend?.updateSounds?.(listener);
+}
+export function S_Start(mapName?: string): void {
+  backend?.start?.(mapName);
+}
+export function S_PauseSound(): void {
+  backend?.pauseSound?.();
+}
+export function S_ResumeSound(): void {
+  backend?.resumeSound?.();
 }
 export function S_ChangeMusic(name: string, loop: boolean): void {
   backend?.changeMusic(name, loop);

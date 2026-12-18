@@ -7,7 +7,7 @@
 
 import { MAPBLOCKSHIFT, type DoomMap } from './map.js';
 import { FRACBITS } from './m_fixed.js';
-import { slopeTypeOf, BOXTOP, BOXBOTTOM, BOXLEFT, BOXRIGHT } from './p_maputl.js';
+import { slopeTypeOf, P_ResetValidCount, BOXTOP, BOXBOTTOM, BOXLEFT, BOXRIGHT } from './p_maputl.js';
 import { MAXRADIUS, type PLine, type PSector } from './p_local.js';
 
 /** r_defs.h node_t. p_setup.c shifts these into fixed_t on load. */
@@ -29,6 +29,8 @@ export interface PlaysimMap {
 }
 
 export function P_SetupLevel(map: DoomMap): PlaysimMap {
+  P_ResetValidCount();
+
   // P_LoadSectors: heights shift into fixed_t; lightlevel/special/tag don't.
   const sectors: PSector[] = map.sectors.map((s, i) => ({
     floorHeight: s.floorHeight << FRACBITS,
@@ -43,6 +45,7 @@ export function P_SetupLevel(map: DoomMap): PlaysimMap {
     specialData: null,
     soundX: 0,
     soundY: 0,
+    soundOrg: { x: 0, y: 0 },
     soundTarget: null,
     soundTraversed: 0,
     validCount: 0,
@@ -82,6 +85,7 @@ export function P_SetupLevel(map: DoomMap): PlaysimMap {
       frontSector: frontSide ? sectors[frontSide.sector] ?? null : null,
       backSector: backSide ? sectors[backSide.sector] ?? null : null,
       validCount: 0,
+      amValidCount: 0,
       seen: false,
     };
   });
@@ -114,6 +118,8 @@ export function P_SetupLevel(map: DoomMap): PlaysimMap {
     // Sector sound origin: the centre of its bounding box (p_setup.c).
     sec.soundX = ((left + right) / 2) | 0;
     sec.soundY = ((top + bottom) / 2) | 0;
+    sec.soundOrg.x = sec.soundX;
+    sec.soundOrg.y = sec.soundY;
 
     const clamp = (v: number, hi: number): number => (v < 0 ? 0 : v >= hi ? hi - 1 : v);
     sec.blockBox[BOXTOP] = clamp((top - orgY + MAXRADIUS) >> MAPBLOCKSHIFT, bm.height);

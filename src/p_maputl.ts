@@ -178,6 +178,9 @@ export function P_BoxOnLineSide(box: readonly number[], line: PLine): number {
 export const PT_ADDLINES = 1;
 export const PT_ADDTHINGS = 2;
 export const PT_EARLYOUT = 4;
+/** Display-only traversal flag (used by AM_Reveal): uses an isolated counter
+ *  (`PLine.amValidCount`) and scratch buffers so it never mutates playsim state. */
+export const PT_AUTOMAP = 8;
 
 export interface Intercept {
   frac: number;
@@ -189,23 +192,69 @@ export interface Intercept {
 /** p_maputl.c MAXINTERCEPTS. */
 const MAXINTERCEPTS = 128;
 
-const intercepts: Intercept[] = Array.from({ length: MAXINTERCEPTS }, () => ({
-  frac: 0, isALine: false, line: null, thing: null,
-}));
-let interceptCount = 0;
+/**
+ * Shared playsim traversal marker (linuxdoom-1.10/r_main.c `validcount`).
+ * Every playsim blockmap/BSP/sound traversal (`P_CheckPosition`, `P_TeleportMove`,
+ * `P_PathTraverse`, `P_CheckSight`, `P_NoiseAlert`) must bump this single
+ * monotonic counter before stamping `PLine.validCount` or `PSector.validCount`.
+ */
+let validCount = 0;
 
-/** The ray currently being traced. Vanilla shares it as a global. */
+/** Separate display-only traversal counter for `PT_AUTOMAP` (`AM_Reveal`). */
+let amValidCount = 0;
+
+/** Advance and return the shared playsim validCount. */
+export function nextValidCount(): number {
+  return ++validCount;
+}
+
+/** Read the current playsim validCount (exposed for tests and diagnostics). */
+export function P_GetValidCount(): number {
+  return validCount;
+}
+
+/** Reset playsim and automap traversal counters on fresh level load. */
+export function P_ResetValidCount(): void {
+  validCount = 0;
+  amValidCount = 0;
+}
+
+/** The ray currently being traced by the playsim. Vanilla shares it as a global. */
 export const trace: DivLine = { x: 0, y: 0, dx: 0, dy: 0 };
-let earlyOut = false;
+
+interface TraverseBuf {
+  trace: DivLine;
+  intercepts: Intercept[];
+  count: number;
+  earlyOut: boolean;
+}
+
+function makeInterceptPool(): Intercept[] {
+  return Array.from({ length: MAXINTERCEPTS }, () => ({
+    frac: 0, isALine: false, line: null, thing: null,
+  }));
+}
+
+const playsimBuf: TraverseBuf = {
+  trace,
+  intercepts: makeInterceptPool(),
+  count: 0,
+  earlyOut: false,
+};
+
+const automapBuf: TraverseBuf = {
+  trace: { x: 0, y: 0, dx: 0, dy: 0 },
+  intercepts: makeInterceptPool(),
+  count: 0,
+  earlyOut: false,
+};
 
 let traceLevel: PlaysimMap;
 let traceMap: DoomMap;
-let traceValidCount = 0;
 
 export function P_SetTraceLevel(l: PlaysimMap): void {
   traceLevel = l;
   traceMap = l.source;
-  traceValidCount = 0;
 }
 
 /**
@@ -222,33 +271,34 @@ export function P_InterceptVector(v2: DivLine, v1: DivLine): number {
 }
 
 /** PIT_AddLineIntercepts. */
-function PIT_AddLineIntercepts(ld: PLine): boolean {
+function addLineIntercepts(buf: TraverseBuf, ld: PLine): boolean {
+  const tr = buf.trace;
   let s1: number;
   let s2: number;
 
   // Two different side tests by ray length — vanilla switches to avoid
   // precision problems on short traces. Both are kept: they disagree near a
   // line, and which one runs depends on the ray, so this branch is behaviour.
-  if (trace.dx > FRACUNIT * 16 || trace.dy > FRACUNIT * 16 ||
-      trace.dx < -FRACUNIT * 16 || trace.dy < -FRACUNIT * 16) {
-    s1 = P_PointOnDivlineSide(ld.v1x, ld.v1y, trace);
-    s2 = P_PointOnDivlineSide(ld.v2x, ld.v2y, trace);
+  if (tr.dx > FRACUNIT * 16 || tr.dy > FRACUNIT * 16 ||
+      tr.dx < -FRACUNIT * 16 || tr.dy < -FRACUNIT * 16) {
+    s1 = P_PointOnDivlineSide(ld.v1x, ld.v1y, tr);
+    s2 = P_PointOnDivlineSide(ld.v2x, ld.v2y, tr);
   } else {
-    s1 = P_PointOnLineSide(trace.x, trace.y, ld);
-    s2 = P_PointOnLineSide((trace.x + trace.dx) | 0, (trace.y + trace.dy) | 0, ld);
+    s1 = P_PointOnLineSide(tr.x, tr.y, ld);
+    s2 = P_PointOnLineSide((tr.x + tr.dx) | 0, (tr.y + tr.dy) | 0, ld);
   }
 
   if (s1 === s2) return true; // not crossed
 
   const dl = P_MakeDivline(ld);
-  const frac = P_InterceptVector(trace, dl);
+  const frac = P_InterceptVector(tr, dl);
 
   if (frac < 0) return true; // behind the source
 
-  if (earlyOut && frac < FRACUNIT && !ld.backSector) return false;
+  if (buf.earlyOut && frac < FRACUNIT && !ld.backSector) return false;
 
-  if (interceptCount < MAXINTERCEPTS) {
-    const ic = intercepts[interceptCount++];
+  if (buf.count < MAXINTERCEPTS) {
+    const ic = buf.intercepts[buf.count++];
     ic.frac = frac;
     ic.isALine = true;
     ic.line = ld;
@@ -264,8 +314,9 @@ function PIT_AddLineIntercepts(ld: PLine): boolean {
  * So DOOM hitscans hit a diagonal line, not a box: shots can miss at the
  * corners of a thing's bounds.
  */
-function PIT_AddThingIntercepts(thing: PMobj): boolean {
-  const tracePositive = ((trace.dx ^ trace.dy) > 0);
+function addThingIntercepts(buf: TraverseBuf, thing: PMobj): boolean {
+  const tr = buf.trace;
+  const tracePositive = ((tr.dx ^ tr.dy) > 0);
 
   let x1: number, y1: number, x2: number, y2: number;
   if (tracePositive) {
@@ -280,16 +331,16 @@ function PIT_AddThingIntercepts(thing: PMobj): boolean {
     y2 = (thing.y + thing.radius) | 0;
   }
 
-  const s1 = P_PointOnDivlineSide(x1, y1, trace);
-  const s2 = P_PointOnDivlineSide(x2, y2, trace);
+  const s1 = P_PointOnDivlineSide(x1, y1, tr);
+  const s2 = P_PointOnDivlineSide(x2, y2, tr);
   if (s1 === s2) return true; // not crossed
 
   const dl: DivLine = { x: x1, y: y1, dx: (x2 - x1) | 0, dy: (y2 - y1) | 0 };
-  const frac = P_InterceptVector(trace, dl);
+  const frac = P_InterceptVector(tr, dl);
   if (frac < 0) return true; // behind the source
 
-  if (interceptCount < MAXINTERCEPTS) {
-    const ic = intercepts[interceptCount++];
+  if (buf.count < MAXINTERCEPTS) {
+    const ic = buf.intercepts[buf.count++];
     ic.frac = frac;
     ic.isALine = false;
     ic.line = null;
@@ -298,36 +349,61 @@ function PIT_AddThingIntercepts(thing: PMobj): boolean {
   return true;
 }
 
+const PIT_AddLineIntercepts = (ld: PLine): boolean => addLineIntercepts(playsimBuf, ld);
+const PIT_AddThingIntercepts = (th: PMobj): boolean => addThingIntercepts(playsimBuf, th);
+const AM_AddLineIntercepts = (ld: PLine): boolean => addLineIntercepts(automapBuf, ld);
+const AM_AddThingIntercepts = (th: PMobj): boolean => addThingIntercepts(automapBuf, th);
+
 /** P_TraverseIntercepts: visit collected intercepts in nearest-first order. */
-function P_TraverseIntercepts(func: (i: Intercept) => boolean, maxFrac: number): boolean {
-  let count = interceptCount;
+function P_TraverseIntercepts(buf: TraverseBuf, func: (i: Intercept) => boolean, maxFrac: number): boolean {
+  const total = buf.count;
+  const list = buf.intercepts;
+  let count = total;
 
   // Vanilla selection-sorts by repeatedly scanning for the minimum and then
   // marking it MAXINT. O(n^2), but it's the order callers depend on.
   while (count-- > 0) {
     let dist = MAXINT;
     let inIdx = -1;
-    for (let i = 0; i < interceptCount; i++) {
-      if (intercepts[i].frac < dist) {
-        dist = intercepts[i].frac;
+    for (let i = 0; i < total; i++) {
+      if (list[i].frac < dist) {
+        dist = list[i].frac;
         inIdx = i;
       }
     }
     if (dist > maxFrac) return true; // everything in range checked
     if (inIdx < 0) return true;
-    if (!func(intercepts[inIdx])) return false;
-    intercepts[inIdx].frac = MAXINT; // consumed
+    if (!func(list[inIdx])) return false;
+    list[inIdx].frac = MAXINT; // consumed
   }
   return true;
 }
 
-/** p_maputl.c P_BlockLinesIterator, for the trace's own validcount. */
-function traceBlockLines(bx: number, by: number, fn: (l: PLine) => boolean): boolean {
+/** p_maputl.c P_BlockLinesIterator, deduped against the shared playsim validCount. */
+export function P_BlockLinesIterator(
+  bx: number,
+  by: number,
+  fn: (l: PLine) => boolean,
+  vc: number = validCount,
+): boolean {
   for (const li of blockLines(traceMap, bx, by)) {
     const ld = traceLevel.lines[li];
     if (!ld) continue;
-    if (ld.validCount === traceValidCount) continue;
-    ld.validCount = traceValidCount;
+    // A line spans several cells; validcount stops it being tested twice.
+    if (ld.validCount === vc) continue;
+    ld.validCount = vc;
+    if (!fn(ld)) return false;
+  }
+  return true;
+}
+
+/** Display-only block-lines iterator for PT_AUTOMAP using PLine.amValidCount. */
+function automapBlockLinesIterator(bx: number, by: number, fn: (l: PLine) => boolean, vc: number): boolean {
+  for (const li of blockLines(traceMap, bx, by)) {
+    const ld = traceLevel.lines[li];
+    if (!ld) continue;
+    if (ld.amValidCount === vc) continue;
+    ld.amValidCount = vc;
     if (!fn(ld)) return false;
   }
   return true;
@@ -346,9 +422,11 @@ export function P_PathTraverse(
   flags: number,
   trav: (i: Intercept) => boolean,
 ): boolean {
-  earlyOut = (flags & PT_EARLYOUT) !== 0;
-  traceValidCount++;
-  interceptCount = 0;
+  const isAutomap = (flags & PT_AUTOMAP) !== 0;
+  const buf = isAutomap ? automapBuf : playsimBuf;
+  const vc = isAutomap ? ++amValidCount : nextValidCount();
+  buf.earlyOut = (flags & PT_EARLYOUT) !== 0;
+  buf.count = 0;
 
   const bm = traceMap.blockMap;
   const orgX = bm.originX << 16;
@@ -358,10 +436,10 @@ export function P_PathTraverse(
   if (((x1 - orgX) & (MAPBLOCKSIZE - 1)) === 0) x1 = (x1 + FRACUNIT) | 0;
   if (((y1 - orgY) & (MAPBLOCKSIZE - 1)) === 0) y1 = (y1 + FRACUNIT) | 0;
 
-  trace.x = x1;
-  trace.y = y1;
-  trace.dx = (x2 - x1) | 0;
-  trace.dy = (y2 - y1) | 0;
+  buf.trace.x = x1;
+  buf.trace.y = y1;
+  buf.trace.dx = (x2 - x1) | 0;
+  buf.trace.dy = (y2 - y1) | 0;
 
   x1 = (x1 - orgX) | 0;
   y1 = (y1 - orgY) | 0;
@@ -414,10 +492,14 @@ export function P_PathTraverse(
 
   for (let count = 0; count < 64; count++) {
     if (flags & PT_ADDLINES) {
-      if (!traceBlockLines(mapX, mapY, PIT_AddLineIntercepts)) return false;
+      if (isAutomap) {
+        if (!automapBlockLinesIterator(mapX, mapY, AM_AddLineIntercepts, vc)) return false;
+      } else {
+        if (!P_BlockLinesIterator(mapX, mapY, PIT_AddLineIntercepts, vc)) return false;
+      }
     }
     if (flags & PT_ADDTHINGS) {
-      if (!P_BlockThingsIterator(mapX, mapY, PIT_AddThingIntercepts)) return false;
+      if (!P_BlockThingsIterator(mapX, mapY, isAutomap ? AM_AddThingIntercepts : PIT_AddThingIntercepts)) return false;
     }
 
     if (mapX === xt2 && mapY === yt2) break;
@@ -431,5 +513,5 @@ export function P_PathTraverse(
     }
   }
 
-  return P_TraverseIntercepts(trav, FRACUNIT);
+  return P_TraverseIntercepts(buf, trav, FRACUNIT);
 }

@@ -9,7 +9,7 @@ import { FixedMul, FRACUNIT } from './m_fixed.js';
 import { P_Random } from './m_random.js';
 import { states, mobjInfo, MF, MT } from './info.js';
 import { P_SetMobjState } from './p_mobj.js';
-import { P_AproxDistance, P_LineOpening } from './p_maputl.js';
+import { P_AproxDistance, P_LineOpening, nextValidCount } from './p_maputl.js';
 import { S_StartSound } from './s_sound.js';
 import { P_CheckSight } from './p_sight.js';
 import { R_PointToAngle2, ANG90, ANG180, ANG270 } from './r_point.js';
@@ -71,8 +71,10 @@ export interface EnemyEnv {
   unsetThingPosition: (mo: PMobj) => void;
   /** The global tic counter — A_Tracer only steers every 4th. */
   gameTic: () => number;
-  /** p_spec.c: end-of-episode trigger. Doom 2's Keen/Brain use it too. */
+  /** p_enemy.c A_BossDeath: end-of-episode / MAP07 boss trigger. */
   bossDeath?: (mo: PMobj) => void;
+  /** p_enemy.c A_KeenDie: Doom 2 Commander Keen tag-666 door open. */
+  keenDie?: (mo: PMobj) => void;
   /** p_enemy.c A_PainShootSkull. Doom 2 only. */
   painShootSkull?: (actor: PMobj, angle: number) => void;
   /** The level's linedefs, for P_RecursiveSound to flood through. */
@@ -118,18 +120,16 @@ export function P_LookForPlayers(actor: PMobj, allAround: boolean): boolean {
 
 // --- sound propagation (p_enemy.c) ---------------------------------------
 // Gunfire floods outward through sectors, stamping each with the noise-maker as
-// its soundTarget; A_Look reads that. Vanilla shares the global `validcount`,
-// but only this flood touches these sector fields, so a private counter is
-// equivalent and can't collide with sight/map traversals.
-let soundValidCount = 0;
+// its soundTarget; A_Look reads that. Uses the shared playsim `validCount`
+// (p_maputl.ts), matching vanilla linuxdoom-1.10/p_enemy.c.
 let soundTargetRef: PMobj | null = null;
 
-function P_RecursiveSound(sec: PSector, soundblocks: number): void {
-  if (sec.validCount === soundValidCount && sec.soundTraversed <= soundblocks + 1) {
+function P_RecursiveSound(sec: PSector, soundblocks: number, vc: number): void {
+  if (sec.validCount === vc && sec.soundTraversed <= soundblocks + 1) {
     return; // already flooded here at least this loudly
   }
 
-  sec.validCount = soundValidCount;
+  sec.validCount = vc;
   sec.soundTraversed = soundblocks + 1;
   sec.soundTarget = soundTargetRef;
 
@@ -142,9 +142,9 @@ function P_RecursiveSound(sec: PSector, soundblocks: number): void {
     if (!other) continue;
 
     if (check.flags & ML_SOUNDBLOCK) {
-      if (!soundblocks) P_RecursiveSound(other, 1);
+      if (!soundblocks) P_RecursiveSound(other, 1, vc);
     } else {
-      P_RecursiveSound(other, soundblocks);
+      P_RecursiveSound(other, soundblocks, vc);
     }
   }
 }
@@ -155,8 +155,8 @@ function P_RecursiveSound(sec: PSector, soundblocks: number): void {
  */
 export function P_NoiseAlert(target: PMobj, emitter: PMobj): void {
   soundTargetRef = target;
-  soundValidCount++;
-  if (emitter.sector) P_RecursiveSound(emitter.sector, 0);
+  const vc = nextValidCount();
+  if (emitter.sector) P_RecursiveSound(emitter.sector, 0, vc);
 }
 
 /** A_Look: the idle state. Wakes the monster when it notices a player. */
@@ -687,7 +687,7 @@ export function A_BossDeath(mo: PMobj): void {
 /** A_KeenDie: Commander Keen. Doom 2 only. */
 export function A_KeenDie(mo: PMobj): void {
   A_Fall(mo);
-  env.bossDeath?.(mo);
+  env.keenDie?.(mo);
 }
 
 // --- Arch-vile. Doom 2 only, but the states exist in the shared table. ---

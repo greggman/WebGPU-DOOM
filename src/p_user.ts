@@ -6,6 +6,7 @@ import { VIEWHEIGHT, type PPlayer } from './p_local.js';
 import { P_SetMobjState } from './p_mobj.js';
 import { S, MF } from './info.js';
 import { P_UseLines } from './p_map.js';
+import { P_PlayerInSpecialSector } from './p_spec.js';
 import { P_MovePsprites } from './p_pspr.js';
 import { R_PointToAngle2 } from './r_point.js';
 
@@ -161,6 +162,12 @@ export function P_PlayerThink(player: PPlayer, levelTime: number): void {
   else P_MovePlayer(player);
 
   P_CalcHeight(player, levelTime);
+
+  // Damage floors, secrets, and E1M8's finale run right after P_CalcHeight
+  // (matching linuxdoom-1.10/p_user.c), before use/weapons/powerup decay.
+  if (player.mo!.sector?.special) {
+    P_PlayerInSpecialSector(player, levelTime);
+  }
 
   // Use is EDGE-triggered: holding the key does nothing after the first tic.
   // That's what `usedown` is for — without it, a held key would re-open a door

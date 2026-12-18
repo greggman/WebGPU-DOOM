@@ -4,13 +4,23 @@ import fs from 'node:fs';
 import {
   computePaletteRow,
   computeViewportLayout,
+  computeStatusBarSidePanels,
   computePspriteRenderParams,
   clipHudQuad,
   computeSkyTexelY,
   CRT_PIXEL_ASPECT,
   STBAR_Y,
+  VIRT_W,
   VIRT_H,
 } from '../src/view.js';
+import { buildStatusBar } from '../src/st_stuff.js';
+import {
+  STBAR_SIDE_NAME,
+  STBAR_SIDE_WIDTH,
+  STBAR_SIDE_HEIGHT,
+  decodeStbarSideIndices,
+  createStbarSidePatch,
+} from '../src/stbar_side.js';
 import { perspective, perspectiveGL, perspectiveTan, perspectiveTanGL } from '../src/mat4.js';
 import { skyTextureName, buildLevelGeometry } from '../src/level.js';
 import { Wad } from '../src/wad.js';
@@ -262,4 +272,151 @@ test('sky vertical row mapping, texel.y clamping, Doom II sky names & E1M1 sky o
     }
   }
   assert.ok(ceilTris > 50, `expected horizontal F_SKY1 ceiling triangles in E1M1, got ${ceilTris}`);
+});
+
+test('computeStatusBarSidePanels covers [0, stbarLeft] and [stbarRight, width] with zero gaps across widescreen aspect ratios', () => {
+  // 4:3 and narrow/portrait viewports emit zero side panels
+  for (const [w, h] of [[800, 600], [1024, 768], [600, 800]] as const) {
+    const lay = computeViewportLayout(w, h, true);
+    assert.deepEqual(
+      computeStatusBarSidePanels(lay.hudScaleX, true, STBAR_SIDE_WIDTH, STBAR_SIDE_HEIGHT),
+      [],
+      `${w}x${h} should emit 0 side panels`,
+    );
+  }
+
+  // Hidden status bar suppresses all side panels even on widescreen
+  const layWide = computeViewportLayout(1920, 1080, false);
+  assert.deepEqual(
+    computeStatusBarSidePanels(layWide.hudScaleX, false, STBAR_SIDE_WIDTH, STBAR_SIDE_HEIGHT),
+    [],
+  );
+
+  // Widescreen & ultrawide & odd widths: 16:10, 16:9, 21:9, 32:9, odd/fractional
+  for (const [w, h] of [
+    [1440, 900],
+    [1280, 720],
+    [1920, 1080],
+    [1680, 720],
+    [2560, 1080],
+    [3840, 1080],
+    [801, 600],
+    [1281, 721],
+    [1366, 768],
+  ] as const) {
+    const lay = computeViewportLayout(w, h, true);
+    const panels = computeStatusBarSidePanels(lay.hudScaleX, true, STBAR_SIDE_WIDTH, STBAR_SIDE_HEIGHT);
+    const left = panels.filter((p) => p.side === 'left').sort((a, b) => a.x - b.x);
+    const right = panels.filter((p) => p.side === 'right').sort((a, b) => a.x - b.x);
+    assert.ok(left.length > 0 && right.length > 0, `${w}x${h} must emit left and right panels`);
+    assert.equal(left.length, right.length);
+
+    // Every panel sits flush on STBAR row (y = 168, h = 32)
+    for (const p of panels) {
+      assert.equal(p.y, STBAR_Y);
+      assert.equal(p.w, STBAR_SIDE_WIDTH);
+      assert.equal(p.h, STBAR_SIDE_HEIGHT);
+    }
+
+    // Left tiles connect contiguously and anchor flush at x = 0 (STBAR left edge)
+    assert.equal(left[left.length - 1].x + left[left.length - 1].w, 0);
+    for (let i = 1; i < left.length; i++) {
+      assert.equal(left[i - 1].x + left[i - 1].w, left[i].x);
+    }
+
+    // Right tiles connect contiguously and anchor flush at x = 320 (STBAR right edge)
+    assert.equal(right[0].x, VIRT_W);
+    for (let i = 1; i < right.length; i++) {
+      assert.equal(right[i - 1].x + right[i - 1].w, right[i].x);
+    }
+
+    // Outermost edges reach at or beyond NDC x = -1 and x = +1
+    const toNdcX = (px: number) => (px / VIRT_W * 2 - 1) * lay.hudScaleX;
+    assert.ok(toNdcX(left[0].x) <= -1.0, `${w}x${h}: left outer ndcX=${toNdcX(left[0].x)}`);
+    assert.ok(toNdcX(right[right.length - 1].x + right[right.length - 1].w) >= 1.0,
+      `${w}x${h}: right outer ndcX=${toNdcX(right[right.length - 1].x + right[right.length - 1].w)}`);
+  }
+});
+
+test('buildStatusBar emits STBAR_SIDE quads inheriting paletteRow and SID_HUD only when wider than 4:3', () => {
+  const mockPlayer = {
+    readyWeapon: 1,
+    ammo: [50, 0, 0, 0],
+    maxAmmo: [200, 50, 50, 300],
+    health: 100,
+    armorPoints: 0,
+    weaponOwned: [true, true, false, false, false, false, false, false, false],
+    cards: [false, false, false, false, false, false],
+    powers: [0, 0, 0, 0, 0, 0],
+  } as Parameters<typeof buildStatusBar>[0];
+
+  const quads43 = buildStatusBar(mockPlayer, 1);
+  assert.equal(quads43.filter((q) => q.name === STBAR_SIDE_NAME).length, 0);
+  assert.equal(quads43[0].name, 'STBAR');
+
+  const lay169 = computeViewportLayout(1280, 720, true);
+  const quads169 = buildStatusBar(mockPlayer, lay169.hudScaleX);
+  const sideQuads = quads169.filter((q) => q.name === STBAR_SIDE_NAME);
+  assert.equal(sideQuads.length, 2);
+  const stbarIdx = quads169.findIndex((q) => q.name === 'STBAR');
+  assert.ok(stbarIdx >= 2, 'side panels are emitted before STBAR');
+  for (const sq of sideQuads) {
+    assert.equal(sq.y, STBAR_Y);
+    assert.equal(sq.cmapRow, undefined); // uses direct PLAYPAL paletteRow just like STBAR
+    assert.equal(sq.fuzz, undefined);
+    assert.equal(sq.sid, undefined);     // defaults to SID_HUD just like STBAR
+  }
+});
+
+test('STBAR_SIDE 128x32 asset has valid PLAYPAL pure-grey indices, bevels, and seamless horizontal wrap', () => {
+  assert.equal(STBAR_SIDE_WIDTH, 128);
+  assert.equal(STBAR_SIDE_HEIGHT, 32);
+  const indices = decodeStbarSideIndices();
+  assert.equal(indices.length, STBAR_SIDE_WIDTH * STBAR_SIDE_HEIGHT);
+
+  const patch = createStbarSidePatch();
+  assert.equal(patch.width, 128);
+  assert.equal(patch.height, 32);
+  assert.equal(patch.leftOffset, 0);
+  assert.equal(patch.topOffset, 0);
+  assert.equal(patch.data.length, 128 * 32 * 2);
+  for (let i = 0; i < indices.length; i++) {
+    assert.equal(patch.data[i * 2], indices[i]);
+    assert.equal(patch.data[i * 2 + 1], 255); // 100% opaque
+  }
+
+  // Verify against real doom1.wad PLAYPAL: pure greyscale ramp, bright top bevel, dark bottom bevel, seamless wrap
+  const wadBytes = fs.readFileSync('doom1.wad');
+  const wad = new Wad(wadBytes.buffer.slice(wadBytes.byteOffset, wadBytes.byteOffset + wadBytes.byteLength));
+  const playpal = wad.lump('PLAYPAL');
+  const lum = (p: number) => 0.299 * playpal[p * 3] + 0.587 * playpal[p * 3 + 1] + 0.114 * playpal[p * 3 + 2];
+
+  const unique = new Set<number>();
+  for (let i = 0; i < indices.length; i++) {
+    const p = indices[i];
+    unique.add(p);
+    assert.equal(playpal[p * 3], playpal[p * 3 + 1], `palette index ${p} must be pure grey`);
+    assert.equal(playpal[p * 3 + 1], playpal[p * 3 + 2], `palette index ${p} must be pure grey`);
+  }
+  assert.ok(unique.size >= 10, `expected rich stone palette variation, got ${unique.size} indices`);
+
+  const rowMean = (y: number) => {
+    let s = 0;
+    for (let x = 0; x < STBAR_SIDE_WIDTH; x++) s += lum(indices[y * STBAR_SIDE_WIDTH + x]);
+    return s / STBAR_SIDE_WIDTH;
+  };
+  const topMean = rowMean(0);
+  const midMean = rowMean(15);
+  const botMean = rowMean(31);
+  assert.ok(topMean > midMean + 15, `expected bright top bevel (top=${topMean}, mid=${midMean})`);
+  assert.ok(botMean < midMean - 20, `expected dark bottom bevel (bot=${botMean}, mid=${midMean})`);
+
+  let wrapDeltaSum = 0;
+  for (let y = 0; y < STBAR_SIDE_HEIGHT; y++) {
+    const lLeft = lum(indices[y * STBAR_SIDE_WIDTH]);
+    const lRight = lum(indices[y * STBAR_SIDE_WIDTH + STBAR_SIDE_WIDTH - 1]);
+    wrapDeltaSum += Math.abs(lRight - lLeft);
+  }
+  const meanWrapDelta = wrapDeltaSum / STBAR_SIDE_HEIGHT;
+  assert.ok(meanWrapDelta <= 14, `expected seamless wrap delta <= 14, got ${meanWrapDelta.toFixed(2)}`);
 });

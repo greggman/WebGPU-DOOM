@@ -1094,7 +1094,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       }
 
       // Status bar over the world (and under the automap), with the palette tint.
-      if (statusBarVisible) renderer.drawHud(statusBar.build(player), pal);
+      if (statusBarVisible) renderer.drawHud(statusBar.build(player, layout.hudScaleX), pal);
 
       // Automap HUD overlays: numbered marks (AMMNUM0..9) + level title above STBAR.
       if (renderer.automap.active) {

@@ -12,6 +12,8 @@ import { SID_HUDNUM } from './spriteid.js';
 import type { IndexedImage } from './patch.js';
 import { R_PointToAngle2, ANG45, ANG180 } from './r_point.js';
 import { M_Random } from './m_random.js';
+import { computeStatusBarSidePanels } from './view.js';
+import { STBAR_SIDE_NAME, STBAR_SIDE_WIDTH, STBAR_SIDE_HEIGHT } from './stbar_side.js';
 
 /** hu_stuff.c: the HUD font is STCFN033 ('!') .. STCFN095 ('_'). */
 export function fontLumps(): string[] {
@@ -197,7 +199,7 @@ export interface StatusBar {
   /** Current Doomguy mugshot lump name. */
   faceLump(): string;
   /** Build the status bar quad list using the live mugshot state. */
-  build(player: PPlayer): Quad[];
+  build(player: PPlayer, hudScaleX?: number): Quad[];
 }
 
 /**
@@ -359,16 +361,23 @@ export function createStatusBar(opts: StatusBarOptions = {}): StatusBar {
     return FACE_LUMPS[faceIndex] ?? 'STFST01';
   }
 
-  function build(player: PPlayer): Quad[] {
-    return buildStatusBar(player, faceLump());
+  function build(player: PPlayer, hudScaleX = 1): Quad[] {
+    return buildStatusBar(player, faceLump(), hudScaleX);
   }
 
   return { reset, tick, faceLump, build };
 }
 
-/** Build the status bar as a quad list, given the player and optional face lump. */
-export function buildStatusBar(player: PPlayer, face?: string): Quad[] {
+/** Build the status bar as a quad list, given the player and optional face lump / hudScaleX. */
+export function buildStatusBar(player: PPlayer, faceOrScale?: string | number, hudScaleXArg = 1): Quad[] {
+  const face = typeof faceOrScale === 'string' ? faceOrScale : undefined;
+  const hudScaleX = typeof faceOrScale === 'number' ? faceOrScale : hudScaleXArg;
   const quads: Quad[] = [];
+
+  // Repeatable widescreen side panels flanking STBAR on >4:3 displays.
+  for (const p of computeStatusBarSidePanels(hudScaleX, true, STBAR_SIDE_WIDTH, STBAR_SIDE_HEIGHT)) {
+    quads.push({ name: STBAR_SIDE_NAME, x: p.x, y: p.y });
+  }
 
   // Background bar.
   quads.push({ name: 'STBAR', x: 0, y: ST_Y });

@@ -5,6 +5,8 @@
 //   4. RenderPackRegistry defaults, ordering, validation, dynamic PBR/mesh registration & URL parsing
 //   5. RenderPackController switching, cycling, activate/deactivate hooks, failure rollback & race safety
 //   6. Full manifest + WebP binary integrity audit across 100% of doom1.wad assets
+//   7. Render Pack selector UI placement: joins #toolbar next to Controls ▾ (never a
+//      floating box over it); floating HUD fallback only on toolbar-less pages
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -42,6 +44,7 @@ import {
   type RenderPackState,
 } from '../src/render-packs.js';
 import type { Renderer } from '../src/renderer.js';
+import { wireRenderPackSelector } from '../src/render-pack-ui.js';
 
 /** Parse WebP container header (VP8 / VP8L / VP8X) in pure JS to verify dimensions and alpha bit. */
 function parseWebpHeader(buf: Uint8Array): { width: number; height: number; hasAlpha: boolean; chunk: string } {
@@ -485,4 +488,332 @@ test('Upscaled asset pack covers 100% of doom1.wad assets with valid WebP dimens
   assert.equal(checked, 901);
   // Sanity: keep total web bundle reasonable (< 80 MB)
   assert.ok(totalBytes < 80 * 1024 * 1024, `Total upscaled assets too large: ${(totalBytes / 1024 / 1024).toFixed(1)} MB`);
+});
+
+// ---------------------------------------------------------------------------
+// 7. Render Pack selector UI placement (src/render-pack-ui.ts)
+//
+// node:test has no DOM, so a minimal stand-in covers exactly what the wiring
+// touches: querySelector/closest with `tag#id.class` selectors, child lists,
+// dataset/style/attributes, <select> options/value and event listeners.
+// ---------------------------------------------------------------------------
+
+class FakeNode {
+  id = '';
+  className = '';
+  title = '';
+  htmlFor = '';
+  value = '';
+  dataset: Record<string, string> = {};
+  style: Record<string, string> = {};
+  attributes = new Map<string, string>();
+  children: FakeNode[] = [];
+  parentNode: FakeNode | null = null;
+  listeners = new Map<string, Array<(e: FakeEvent) => void>>();
+  rect = { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+  private text = '';
+
+  constructor(public tagName: string, private readonly doc: FakeDoc) {
+    this.tagName = tagName.toUpperCase();
+  }
+  get textContent(): string { return this.text + this.children.map((c) => c.textContent).join(''); }
+  set textContent(v: string) { this.children = []; this.text = v; }
+  get options(): FakeNode[] { return this.children.filter((c) => c.tagName === 'OPTION'); }
+  setAttribute(k: string, v: string): void { this.attributes.set(k, v); if (k === 'id') this.id = v; }
+  getAttribute(k: string): string | null { return this.attributes.get(k) ?? null; }
+  remove(): void {
+    const p = this.parentNode;
+    if (!p) return;
+    const i = p.children.indexOf(this);
+    if (i >= 0) p.children.splice(i, 1);
+    this.parentNode = null;
+  }
+  appendChild(child: FakeNode): FakeNode { return this.insertBefore(child, null); }
+  insertBefore(child: FakeNode, ref: FakeNode | null): FakeNode {
+    child.remove();
+    child.parentNode = this;
+    const idx = ref ? this.children.indexOf(ref) : -1;
+    if (idx >= 0) this.children.splice(idx, 0, child);
+    else this.children.push(child);
+    return child;
+  }
+  replaceChildren(): void { for (const c of this.children) c.parentNode = null; this.children = []; }
+  matches(selector: string): boolean {
+    const m = /^([a-z]+)?(#[\w-]+)?((?:\.[\w-]+)*)$/i.exec(selector);
+    if (!m) throw new Error(`FakeNode: unsupported selector ${selector}`);
+    if (m[1] && m[1].toUpperCase() !== this.tagName) return false;
+    if (m[2] && this.id !== m[2].slice(1)) return false;
+    const classes = this.className.split(/\s+/).filter(Boolean);
+    return m[3].split('.').filter(Boolean).every((c) => classes.includes(c));
+  }
+  querySelector(selector: string): FakeNode | null {
+    for (const c of this.children) {
+      if (c.matches(selector)) return c;
+      const found = c.querySelector(selector);
+      if (found) return found;
+    }
+    return null;
+  }
+  closest(selector: string): FakeNode | null {
+    for (let n: FakeNode | null = this; n; n = n.parentNode) if (n.matches(selector)) return n;
+    return null;
+  }
+  contains(other: FakeNode | null): boolean { return other === this || this.children.some((c) => c.contains(other)); }
+  getBoundingClientRect() { return this.rect; }
+  addEventListener(type: string, fn: (e: FakeEvent) => void): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(fn);
+    this.listeners.set(type, list);
+  }
+  dispatch(type: string, init: Record<string, unknown> = {}): FakeEvent {
+    const ev: FakeEvent = { type, stopped: false, stopPropagation() { this.stopped = true; }, ...init };
+    for (const fn of this.listeners.get(type) ?? []) fn(ev);
+    return ev;
+  }
+  focus(): void { this.doc.activeElement = this; }
+  blur(): void { if (this.doc.activeElement === this) this.doc.activeElement = null; }
+}
+interface FakeEvent { type: string; stopped: boolean; stopPropagation(): void; [k: string]: unknown }
+
+class FakeDoc {
+  body: FakeNode;
+  activeElement: FakeNode | null = null;
+  constructor() { this.body = new FakeNode('body', this); }
+  createElement(tag: string): FakeNode { return new FakeNode(tag, this); }
+  createTextNode(text: string): FakeNode { const t = new FakeNode('#text', this); t.textContent = text; return t; }
+  querySelector(selector: string): FakeNode | null { return this.body.querySelector(selector); }
+}
+
+/** Minimal RenderPackControl over the real default registry, with a manual state emitter. */
+function fakePackControl() {
+  const registry = createDefaultRenderPackRegistry();
+  const listeners = new Set<(s: RenderPackState) => void>();
+  const ctl = {
+    registry,
+    activeId: RETRO_PACK_ID,
+    activePack: registry.get(RETRO_PACK_ID)!,
+    pendingId: null as string | null,
+    status: 'ready' as RenderPackState['status'],
+    error: null as string | null,
+    list: (o?: { includeHidden?: boolean }) => registry.list(o),
+    async select(id: string) {
+      const pack = registry.find(id);
+      if (!pack) return false;
+      ctl.activeId = pack.id;
+      ctl.activePack = pack;
+      ctl.emit({});
+      return true;
+    },
+    async cycle() { return true; },
+    onChange(l: (s: RenderPackState) => void) { listeners.add(l); return () => { listeners.delete(l); }; },
+    emit(patch: Partial<RenderPackState>) {
+      const s: RenderPackState = { activeId: ctl.activeId, activePack: ctl.activePack, pendingId: ctl.pendingId, status: ctl.status, error: ctl.error, ...patch };
+      for (const l of listeners) l(s);
+    },
+  };
+  return ctl;
+}
+
+/** render-pack-ui reads the page URL at wire time; node has no `location` / `history`. */
+async function withPageGlobals<T>(fn: () => T | Promise<T>): Promise<T> {
+  const g = globalThis as Record<string, unknown>;
+  const saved = { location: g.location, history: g.history };
+  g.location = { search: '', pathname: '/index.html' };
+  g.history = { replaceState() {} };
+  try { return await fn(); }
+  finally { g.location = saved.location; g.history = saved.history; }
+}
+
+function plainToolbarPage(withControlsButton = true) {
+  // index.html / index-webgl2.html: <div id=toolbar> title, spacer, Controls ▾ </div> + canvas
+  const doc = new FakeDoc();
+  const toolbar = doc.createElement('div');
+  toolbar.id = 'toolbar';
+  const title = doc.createElement('span');
+  title.className = 'c-title';
+  title.textContent = 'WebGPU Doom';
+  const spacer = doc.createElement('span');
+  spacer.className = 'spacer';
+  toolbar.appendChild(title);
+  toolbar.appendChild(spacer);
+  let controls: FakeNode | null = null;
+  if (withControlsButton) {
+    controls = doc.createElement('button');
+    controls.id = 'controls-btn';
+    controls.className = 'c-controls';
+    controls.rect = { left: 1180, top: 6, right: 1272, bottom: 34, width: 92, height: 28 };
+    toolbar.appendChild(controls);
+  }
+  doc.body.appendChild(toolbar);
+  const canvas = doc.createElement('canvas');
+  canvas.id = 'screen';
+  doc.body.appendChild(canvas);
+  return { doc, toolbar, spacer, controls, canvas };
+}
+
+test('wireRenderPackSelector joins #toolbar right before the Controls button instead of floating over it (index.html / index-webgl2.html)', async () => {
+  await withPageGlobals(() => {
+    const { doc, toolbar, spacer, controls, canvas } = plainToolbarPage();
+    const packs = fakePackControl();
+    const messages: string[] = [];
+
+    const sel = wireRenderPackSelector(canvas as unknown as HTMLCanvasElement, packs, (m) => messages.push(m), { document: doc as unknown as Document });
+    const node = sel as unknown as FakeNode;
+
+    // Regression: no fixed-position HUD box may be appended to <body> on a page with a toolbar.
+    assert.equal(doc.querySelector('#render-pack-ui'), null, 'floating #render-pack-ui box must not exist');
+    assert.equal(doc.body.children.filter((c) => c.style.position === 'fixed' || /position:\s*fixed/.test(c.style.cssText ?? '')).length, 0);
+    assert.equal(node.style.cssText, undefined, 'toolbar select is styled by style.css, not inline');
+
+    // Same structure as the static post-process markup: #toolbar > span.c-pack > [text, select#render-pack, span#render-pack-status]
+    assert.equal(node.id, 'render-pack');
+    assert.equal(node.getAttribute('aria-label'), 'Render Pack');
+    const wrap = node.closest('.c-pack');
+    assert.ok(wrap, 'select is wrapped in span.c-pack');
+    assert.equal(wrap.tagName, 'SPAN');
+    assert.equal(wrap.parentNode, toolbar, '.c-pack is a direct flex item of #toolbar');
+    assert.ok(toolbar.contains(node), '#render-pack lives inside #toolbar');
+    assert.equal(wrap.children[0].textContent, 'render pack: ');
+    assert.equal(wrap.children[1], node);
+    assert.equal(wrap.children[2].id, 'render-pack-status');
+    assert.equal(wrap.children[2].getAttribute('aria-live'), 'polite');
+    assert.equal(doc.querySelector('#render-pack-status'), wrap.children[2]);
+
+    // Placed immediately before Controls ▾ (after the spacer), so both are laid out side by side and
+    // Controls keeps receiving pointer events.
+    const order = toolbar.children;
+    assert.deepEqual(order.map((c) => c.id || c.className), ['c-title', 'spacer', 'c-pack', 'controls-btn']);
+    assert.equal(order.indexOf(wrap), order.indexOf(controls!) - 1);
+    assert.equal(order.indexOf(wrap), order.indexOf(spacer) + 1);
+
+    // Options come from the registry (Retro first) and the current pack is selected.
+    const ids = packs.registry.list().map((p) => p.id);
+    assert.deepEqual(node.options.map((o) => o.value), ids);
+    assert.equal(node.options[0].textContent, 'Retro');
+    assert.ok(ids.includes(RETRO_UPSCALE_PACK_ID));
+    assert.equal(node.value, RETRO_PACK_ID);
+    assert.equal(node.dataset.state, 'ready');
+    assert.equal(node.dataset.pack, RETRO_PACK_ID);
+
+    // Status text is driven by controller state; toolbar containers get no inline box colours
+    // (style.css `#toolbar #render-pack[data-state]` handles that).
+    packs.emit({ status: 'loading', pendingId: RETRO_UPSCALE_PACK_ID });
+    assert.equal(wrap.children[2].textContent, 'Loading...');
+    assert.equal(node.dataset.state, 'loading');
+    assert.equal(wrap.style.background, undefined);
+    assert.equal(wrap.style.borderColor, undefined);
+    packs.emit({ status: 'error', error: 'boom' });
+    assert.equal(wrap.children[2].textContent, 'Unavailable');
+    assert.equal(node.title, 'boom');
+    packs.emit({ status: 'ready' });
+    assert.equal(wrap.children[2].textContent, '');
+
+    // Pointer events on the selector never reach the canvas / pointer-lock handlers.
+    for (const type of ['mousedown', 'pointerdown', 'click']) {
+      assert.equal(wrap.dispatch(type).stopped, true, `${type} is stopped at .c-pack`);
+    }
+    assert.equal(node.dispatch('keydown', { key: 'Escape' }).stopped, true);
+    assert.equal(doc.activeElement, canvas, 'Escape hands focus back to the canvas');
+
+    // Newly registered packs show up live (dynamic registry → options), selection preserved.
+    packs.registry.register({ id: 'test-mesh', label: 'Test Mesh', description: 'test', order: 500 });
+    assert.deepEqual(node.options.map((o) => o.value), [...ids, 'test-mesh']);
+    assert.equal(node.value, RETRO_PACK_ID);
+    packs.registry.unregister('test-mesh');
+  });
+});
+
+test('wireRenderPackSelector appends .c-pack to a #toolbar without a Controls button', async () => {
+  await withPageGlobals(() => {
+    const { doc, toolbar, canvas } = plainToolbarPage(false);
+    const sel = wireRenderPackSelector(canvas as unknown as HTMLCanvasElement, fakePackControl(), undefined, { document: doc as unknown as Document });
+    const wrap = (sel as unknown as FakeNode).closest('.c-pack')!;
+    assert.equal(wrap.parentNode, toolbar);
+    assert.equal(toolbar.children[toolbar.children.length - 1], wrap);
+    assert.equal(doc.querySelector('#render-pack-ui'), null);
+  });
+});
+
+test('wireRenderPackSelector binds to existing static toolbar markup without adding elements (post-process pages)', async () => {
+  await withPageGlobals(() => {
+    const doc = new FakeDoc();
+    const toolbar = doc.createElement('div');
+    toolbar.id = 'toolbar';
+    const pack = doc.createElement('span');
+    pack.className = 'c-pack';
+    pack.appendChild(doc.createTextNode('render pack: '));
+    const staticSel = doc.createElement('select');
+    staticSel.id = 'render-pack';
+    const staticStatus = doc.createElement('span');
+    staticStatus.id = 'render-pack-status';
+    pack.appendChild(staticSel);
+    pack.appendChild(staticStatus);
+    const controls = doc.createElement('button');
+    controls.id = 'controls-btn';
+    toolbar.appendChild(pack);
+    toolbar.appendChild(controls);
+    doc.body.appendChild(toolbar);
+    const canvas = doc.createElement('canvas');
+    doc.body.appendChild(canvas);
+
+    const packs = fakePackControl();
+    const sel = wireRenderPackSelector(canvas as unknown as HTMLCanvasElement, packs, undefined, { document: doc as unknown as Document });
+    assert.equal(sel as unknown as FakeNode, staticSel, 'reuses the page-provided <select>');
+    assert.deepEqual(toolbar.children, [pack, controls], 'toolbar structure untouched');
+    assert.equal(doc.body.children.length, 2, 'nothing appended to <body>');
+    assert.equal(doc.querySelector('#render-pack-ui'), null);
+    assert.ok(staticSel.options.length >= 2);
+    packs.emit({ status: 'loading' });
+    assert.equal(staticStatus.textContent, 'Loading...');
+    assert.equal(pack.style.background, undefined, 'static container keeps CSS-driven colours');
+  });
+});
+
+test('wireRenderPackSelector only falls back to a floating HUD box when the page has no #toolbar, stacked under a floating Controls button', async () => {
+  await withPageGlobals(() => {
+    const doc = new FakeDoc();
+    const canvas = doc.createElement('canvas');
+    doc.body.appendChild(canvas);
+    // controls-ui.ts' toolbar-less fallback: a position:fixed top-right button.
+    const floatingControls = doc.createElement('button');
+    floatingControls.id = 'controls-btn';
+    floatingControls.className = 'c-controls ctrl-floating';
+    floatingControls.rect = { left: 1180, top: 8, right: 1272, bottom: 34, width: 92, height: 26 };
+    doc.body.appendChild(floatingControls);
+
+    const packs = fakePackControl();
+    const sel = wireRenderPackSelector(canvas as unknown as HTMLCanvasElement, packs, undefined, { document: doc as unknown as Document });
+    const node = sel as unknown as FakeNode;
+    const box = doc.querySelector('#render-pack-ui');
+    assert.ok(box, 'floating fallback box exists');
+    assert.equal(box.parentNode, doc.body);
+    assert.match(box.style.cssText, /position:fixed/);
+    assert.match(box.style.cssText, /right:8px/);
+    assert.equal(box.style.top, '40px', 'sits below the floating Controls button (34px bottom + 6px gap)');
+    assert.ok(box.contains(node));
+    assert.equal(box.querySelector('label')!.htmlFor, 'render-pack');
+    assert.equal(box.querySelector('#render-pack-status')!.id, 'render-pack-status');
+    assert.equal(node.closest('.c-pack'), null);
+
+    // The floating box paints its own state colours.
+    packs.emit({ status: 'loading' });
+    assert.equal(box.style.borderColor, '#58a6ff');
+    packs.emit({ status: 'error', error: 'x' });
+    assert.equal(box.style.borderColor, '#f85149');
+    packs.emit({ status: 'ready' });
+    assert.equal(box.style.borderColor, '#444');
+    for (const type of ['mousedown', 'pointerdown', 'click']) assert.equal(box.dispatch(type).stopped, true);
+  });
+});
+
+test('wireRenderPackSelector floating fallback keeps the default top offset when no floating Controls button exists', async () => {
+  await withPageGlobals(() => {
+    const doc = new FakeDoc();
+    const canvas = doc.createElement('canvas');
+    doc.body.appendChild(canvas);
+    wireRenderPackSelector(canvas as unknown as HTMLCanvasElement, fakePackControl(), undefined, { document: doc as unknown as Document });
+    const box = doc.querySelector('#render-pack-ui')!;
+    assert.equal(box.style.top, undefined);
+    assert.match(box.style.cssText, /top:8px/);
+  });
 });

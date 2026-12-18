@@ -4,8 +4,12 @@
 //
 // - If a #render-pack <select> already exists in the page toolbar (post-process
 //   pages), binds to it directly.
-// - Otherwise injects a compact, unobtrusive top-right HUD selector matching
-//   WebGPU-DOOM's dark monospace style.
+// - Otherwise, if the page has a #toolbar (index.html, index-webgl2.html),
+//   inserts the same `.c-pack` toolbar markup the post-process pages ship, to
+//   the left of the Controls ▾ button, so it takes part in the toolbar's flex
+//   layout and never covers other toolbar controls.
+// - Only when there is no #toolbar at all does it fall back to a compact,
+//   self-styled floating HUD box (like controls-ui.ts' `.ctrl-floating`).
 // - Dynamically updates options whenever new Render Packs are registered in
 //   `packs.registry` (e.g. Retro PBR, Retro Upscaled PBR, Detailed Mesh Pack).
 // - Never steals pointer lock or keyboard focus from gameplay.
@@ -17,56 +21,88 @@ import {
   type RenderPackState,
 } from './render-packs.js';
 
+/** Optional DOM injection for tests (defaults to the page's `document`). */
+export interface RenderPackUIEnv {
+  document?: Document;
+}
+
 export function wireRenderPackSelector(
   canvas: HTMLCanvasElement,
   packs: RenderPackControl,
   onStatusMessage?: (msg: string) => void,
+  env?: RenderPackUIEnv,
 ): HTMLSelectElement {
-  let sel = document.querySelector<HTMLSelectElement>('#render-pack');
-  let statusEl = document.querySelector<HTMLElement>('#render-pack-status');
+  const doc = env?.document ?? document;
+  let sel = doc.querySelector<HTMLSelectElement>('#render-pack');
+  let statusEl = doc.querySelector<HTMLElement>('#render-pack-status');
   let container: HTMLElement | null = sel?.closest('.c-pack') ?? null;
-  const inToolbar = !!sel;
+  // Set only for the toolbar-less floating fallback, which paints its own box
+  // colours; inside #toolbar the `#render-pack[data-state]` rules in style.css do.
+  let floatingBox: HTMLElement | null = null;
 
   if (!sel) {
-    const box = document.createElement('div');
-    box.id = 'render-pack-ui';
-    box.style.cssText =
-      'position:fixed;top:8px;right:8px;z-index:20;' +
-      'display:inline-flex;align-items:center;gap:6px;' +
-      'font:12px/1.3 monospace;color:#d8dce0;background:rgba(14,14,18,0.88);' +
-      'border:1px solid #444;border-radius:5px;padding:4px 8px;' +
-      'user-select:none;letter-spacing:0.01em;' +
-      'transition:background 120ms,border-color 120ms;';
-
-    const label = document.createElement('label');
-    label.htmlFor = 'render-pack';
-    label.textContent = 'Render Pack:';
-    label.style.cssText = 'color:#aeb5bd;white-space:nowrap;';
-
-    sel = document.createElement('select');
+    sel = doc.createElement('select');
     sel.id = 'render-pack';
     sel.setAttribute('aria-label', 'Render Pack');
-    sel.style.cssText =
-      'font:inherit;color:#fff;background:#24262b;border:1px solid #555;' +
-      'border-radius:3px;padding:2px 6px;cursor:pointer;outline:none;';
 
-    statusEl = document.createElement('span');
+    statusEl = doc.createElement('span');
     statusEl.id = 'render-pack-status';
     statusEl.setAttribute('aria-live', 'polite');
-    statusEl.style.cssText = 'font-size:11px;color:#9ecbff;white-space:nowrap;display:none;';
 
-    box.appendChild(label);
-    box.appendChild(sel);
-    box.appendChild(statusEl);
-    document.body.appendChild(box);
-    container = box;
+    const toolbar = doc.querySelector<HTMLElement>('#toolbar');
+    if (toolbar) {
+      // Same markup as the static post-process toolbars, inserted just before
+      // the Controls ▾ button (or at the end if the page has none). A fixed-
+      // position box here used to sit exactly on top of Controls, making it
+      // unclickable on index.html / index-webgl2.html.
+      const wrap = doc.createElement('span');
+      wrap.className = 'c-pack';
+      wrap.appendChild(doc.createTextNode('render pack: '));
+      wrap.appendChild(sel);
+      wrap.appendChild(statusEl);
+      toolbar.insertBefore(wrap, toolbar.querySelector('#controls-btn'));
+      container = wrap;
+    } else {
+      const box = doc.createElement('div');
+      box.id = 'render-pack-ui';
+      box.style.cssText =
+        'position:fixed;top:8px;right:8px;z-index:20;' +
+        'display:inline-flex;align-items:center;gap:6px;' +
+        'font:12px/1.3 monospace;color:#d8dce0;background:rgba(14,14,18,0.88);' +
+        'border:1px solid #444;border-radius:5px;padding:4px 8px;' +
+        'user-select:none;letter-spacing:0.01em;' +
+        'transition:background 120ms,border-color 120ms;';
+      // controls-ui.ts floats its own button at the same top-right corner when
+      // there is no toolbar; stack below it instead of covering it.
+      const floatingControls = doc.querySelector<HTMLElement>('#controls-btn.ctrl-floating');
+      if (floatingControls) {
+        box.style.top = `${Math.round(floatingControls.getBoundingClientRect().bottom) + 6}px`;
+      }
+
+      const label = doc.createElement('label');
+      label.htmlFor = 'render-pack';
+      label.textContent = 'Render Pack:';
+      label.style.cssText = 'color:#aeb5bd;white-space:nowrap;';
+
+      sel.style.cssText =
+        'font:inherit;color:#fff;background:#24262b;border:1px solid #555;' +
+        'border-radius:3px;padding:2px 6px;cursor:pointer;outline:none;';
+      statusEl.style.cssText = 'font-size:11px;color:#9ecbff;white-space:nowrap;display:none;';
+
+      box.appendChild(label);
+      box.appendChild(sel);
+      box.appendChild(statusEl);
+      doc.body.appendChild(box);
+      container = box;
+      floatingBox = box;
+    }
   }
 
   const populateOptions = (items: RenderPack[]): void => {
     const visible = items.filter((p) => !p.hidden);
     sel!.replaceChildren();
     for (const pack of visible) {
-      const opt = document.createElement('option');
+      const opt = doc.createElement('option');
       opt.value = pack.id;
       opt.textContent = pack.label;
       opt.title = pack.description;
@@ -102,19 +138,19 @@ export function wireRenderPackSelector(
       }
     }
 
-    if (!inToolbar && container) {
+    if (floatingBox) {
       if (state.status === 'loading') {
-        container.style.background = 'rgba(25,35,62,0.92)';
-        container.style.borderColor = '#58a6ff';
+        floatingBox.style.background = 'rgba(25,35,62,0.92)';
+        floatingBox.style.borderColor = '#58a6ff';
       } else if (state.status === 'error') {
-        container.style.background = 'rgba(85,24,24,0.92)';
-        container.style.borderColor = '#f85149';
+        floatingBox.style.background = 'rgba(85,24,24,0.92)';
+        floatingBox.style.borderColor = '#f85149';
       } else if (state.activeId !== RETRO_PACK_ID) {
-        container.style.background = 'rgba(18,62,36,0.92)';
-        container.style.borderColor = '#3fb950';
+        floatingBox.style.background = 'rgba(18,62,36,0.92)';
+        floatingBox.style.borderColor = '#3fb950';
       } else {
-        container.style.background = 'rgba(14,14,18,0.88)';
-        container.style.borderColor = '#444';
+        floatingBox.style.background = 'rgba(14,14,18,0.88)';
+        floatingBox.style.borderColor = '#444';
       }
     }
   };

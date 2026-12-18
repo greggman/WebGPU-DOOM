@@ -16,6 +16,7 @@ import { buildPaletteRGBA } from '../palette.js';
 import { spriteTextures } from '../things.js';
 import { initSpriteDefs, FUZZ_DY, FUZZ_DARKEN } from '../sprites.js';
 import { statusBarLumps, weaponSpriteLumps, fontLumps } from '../st_stuff.js';
+import { STBAR_SIDE_NAME, createStbarSidePatch } from '../stbar_side.js';
 import { menuLumps } from '../m_menu.js';
 import { wiLumps } from '../wi_stuff.js';
 import { finaleLumps, finaleFlats } from '../f_finale.js';
@@ -317,6 +318,11 @@ export function createWebGL2Backend(
       const img = decodeFlat(wad.lump(n));
       hw = Math.max(hw, img.width); hh = Math.max(hh, img.height);
       imgs.push({ n, img });
+    }
+    {
+      const img = createStbarSidePatch();
+      hw = Math.max(hw, img.width); hh = Math.max(hh, img.height);
+      imgs.push({ n: STBAR_SIDE_NAME, img });
     }
     const hudAtlas = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D_ARRAY, hudAtlas);
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);

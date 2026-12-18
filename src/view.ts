@@ -139,6 +139,53 @@ export function computeViewportLayout(
   };
 }
 
+export interface SidePanelRect {
+  side: 'left' | 'right';
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/**
+ * Compute repeatable side-panel tile rects flanking the centered 320x32 STBAR
+ * in 320x200 virtual coordinates when statusBarVisible is true and the canvas
+ * is wider than 4:3 (hudScaleX < 1). Tiles anchor flush at STBAR's outer edges
+ * (x = 0 and x = VIRT_W) so adjacent edges share bit-identical clip-space X.
+ */
+export function computeStatusBarSidePanels(
+  hudScaleX: number,
+  statusBarVisible: boolean,
+  tileWidth: number,
+  tileHeight = VIRT_H - STBAR_Y,
+): SidePanelRect[] {
+  if (!statusBarVisible || tileWidth <= 0 || tileHeight <= 0 || hudScaleX >= 1 - 1e-6) {
+    return [];
+  }
+  const wingVirtW = (VIRT_W * 0.5) * (1 / Math.max(1e-4, hudScaleX) - 1);
+  const tilesPerSide = Math.ceil((wingVirtW + 1e-3) / tileWidth);
+  const panels: SidePanelRect[] = [];
+  for (let i = 0; i < tilesPerSide; i++) {
+    panels.push({
+      side: 'left',
+      x: -(i + 1) * tileWidth,
+      y: STBAR_Y,
+      w: tileWidth,
+      h: tileHeight,
+    });
+  }
+  for (let i = 0; i < tilesPerSide; i++) {
+    panels.push({
+      side: 'right',
+      x: VIRT_W + i * tileWidth,
+      y: STBAR_Y,
+      w: tileWidth,
+      h: tileHeight,
+    });
+  }
+  return panels;
+}
+
 export interface PspriteRenderParams {
   x: number;
   y: number;

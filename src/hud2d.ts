@@ -137,6 +137,7 @@ export function createHud2D(
   lumpNames: string[],
   gbufferFormat?: GPUTextureFormat,
   flatNames: string[] = [],
+  extraPatches: ReadonlyArray<{ name: string; img: IndexedImage }> = [],
 ): Hud2D {
   // Decode every UI patch (plus optional 64x64 flats like FLOOR4_8 / FLOOR7_2)
   // into one texture array, padded to the largest.
@@ -151,6 +152,9 @@ export function createHud2D(
     if (seen.has(n) || wad.checkNumForName(n) < 0) continue;
     seen.add(n);
     patches.push({ name: n, img: decodeFlat(wad.lump(n)) });
+  }
+  for (const p of extraPatches) {
+    patches.push(p);
   }
 
   let maxW = 1, maxH = 1;

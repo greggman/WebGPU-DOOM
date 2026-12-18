@@ -7,14 +7,16 @@
 
 import { FixedMul, FRACUNIT } from './m_fixed.js';
 import { P_Random } from './m_random.js';
-import { states, mobjInfo, MF, MT } from './info.js';
+import { states, mobjInfo, MF, MT, S } from './info.js';
 import { P_SetMobjState } from './p_mobj.js';
-import { P_AproxDistance, P_LineOpening } from './p_maputl.js';
+import { P_AproxDistance, P_LineOpening, nextValidCount } from './p_maputl.js';
 import { S_StartSound } from './s_sound.js';
 import { P_CheckSight } from './p_sight.js';
 import { R_PointToAngle2, ANG90, ANG180, ANG270 } from './r_point.js';
 import { finesine, finecosine, FINEMASK, ANGLETOFINESHIFT } from './tables.js';
-import type { PMobj, PPlayer, PLine, PSector } from './p_local.js';
+import { MAPBLOCKSHIFT } from './map.js';
+import { P_BlockThingsIterator } from './p_blockmap.js';
+import { FLOATSPEED, MAXRADIUS, type PMobj, type PPlayer, type PLine, type PSector } from './p_local.js';
 
 /** doomdata.h line flags used by the sound flood. */
 const ML_TWOSIDED = 4;
@@ -71,12 +73,24 @@ export interface EnemyEnv {
   unsetThingPosition: (mo: PMobj) => void;
   /** The global tic counter — A_Tracer only steers every 4th. */
   gameTic: () => number;
-  /** p_spec.c: end-of-episode trigger. Doom 2's Keen/Brain use it too. */
+  /** p_enemy.c A_BossDeath: end-of-episode / MAP07 boss trigger. */
   bossDeath?: (mo: PMobj) => void;
+  /** p_enemy.c A_KeenDie: Doom 2 Commander Keen tag-666 door open. */
+  keenDie?: (mo: PMobj) => void;
   /** p_enemy.c A_PainShootSkull. Doom 2 only. */
   painShootSkull?: (actor: PMobj, angle: number) => void;
   /** The level's linedefs, for P_RecursiveSound to flood through. */
   lines: () => PLine[];
+  /** p_map.c floatok — whether a blocked MF_FLOAT monster fits vertically at target. */
+  floatOk?: () => boolean;
+  /** p_map.c tmfloorz — floor height at the blocked target from P_CheckPosition. */
+  tmFloorZ?: () => number;
+  /** p_map.c P_CheckPosition — used by A_VileChase to test if a corpse fits when raised. */
+  checkPosition?: (thing: PMobj, x: number, y: number) => boolean;
+  /** Blockmap origin in fixed_t, for A_VileChase corpse scan. */
+  blockMapOrigin?: () => { x: number; y: number };
+  /** Blockmap thing iterator (defaults to P_BlockThingsIterator). */
+  blockThingsIterator?: (bx: number, by: number, fn: (m: PMobj) => boolean) => boolean;
 }
 let env: EnemyEnv;
 export function P_SetEnemyEnv(e: EnemyEnv): void {
@@ -118,18 +132,16 @@ export function P_LookForPlayers(actor: PMobj, allAround: boolean): boolean {
 
 // --- sound propagation (p_enemy.c) ---------------------------------------
 // Gunfire floods outward through sectors, stamping each with the noise-maker as
-// its soundTarget; A_Look reads that. Vanilla shares the global `validcount`,
-// but only this flood touches these sector fields, so a private counter is
-// equivalent and can't collide with sight/map traversals.
-let soundValidCount = 0;
+// its soundTarget; A_Look reads that. Uses the shared playsim `validCount`
+// (p_maputl.ts), matching vanilla linuxdoom-1.10/p_enemy.c.
 let soundTargetRef: PMobj | null = null;
 
-function P_RecursiveSound(sec: PSector, soundblocks: number): void {
-  if (sec.validCount === soundValidCount && sec.soundTraversed <= soundblocks + 1) {
+function P_RecursiveSound(sec: PSector, soundblocks: number, vc: number): void {
+  if (sec.validCount === vc && sec.soundTraversed <= soundblocks + 1) {
     return; // already flooded here at least this loudly
   }
 
-  sec.validCount = soundValidCount;
+  sec.validCount = vc;
   sec.soundTraversed = soundblocks + 1;
   sec.soundTarget = soundTargetRef;
 
@@ -142,9 +154,9 @@ function P_RecursiveSound(sec: PSector, soundblocks: number): void {
     if (!other) continue;
 
     if (check.flags & ML_SOUNDBLOCK) {
-      if (!soundblocks) P_RecursiveSound(other, 1);
+      if (!soundblocks) P_RecursiveSound(other, 1, vc);
     } else {
-      P_RecursiveSound(other, soundblocks);
+      P_RecursiveSound(other, soundblocks, vc);
     }
   }
 }
@@ -155,8 +167,8 @@ function P_RecursiveSound(sec: PSector, soundblocks: number): void {
  */
 export function P_NoiseAlert(target: PMobj, emitter: PMobj): void {
   soundTargetRef = target;
-  soundValidCount++;
-  if (emitter.sector) P_RecursiveSound(emitter.sector, 0);
+  const vc = nextValidCount();
+  if (emitter.sector) P_RecursiveSound(emitter.sector, 0, vc);
 }
 
 /** A_Look: the idle state. Wakes the monster when it notices a player. */
@@ -238,8 +250,25 @@ export function P_CheckMissileRange(actor: PMobj): boolean {
 
   dist >>= 16;
 
-  // Per-monster tuning, straight from the C.
+  // Per-monster tuning, straight from the C (p_enemy.c P_CheckMissileRange).
+  if (actor.type === MT.MT_VILE) {
+    if (dist > 14 * 64) return false; // too far away
+  }
+
+  if (actor.type === MT.MT_UNDEAD) {
+    if (dist < 196) return false; // close for fist attack
+    dist >>= 1;
+  }
+
+  if (actor.type === MT.MT_CYBORG ||
+      actor.type === MT.MT_SPIDER ||
+      actor.type === MT.MT_SKULL) {
+    dist >>= 1;
+  }
+
   if (dist > 200) dist = 200;
+
+  if (actor.type === MT.MT_CYBORG && dist > 160) dist = 160;
 
   return P_Random() >= dist;
 }
@@ -257,7 +286,13 @@ export function P_Move(actor: PMobj): boolean {
   const tryY = (actor.y + speed * yspeed[actor.moveDir]) | 0;
 
   if (!env.tryMove(actor, tryX, tryY)) {
-    // MF_FLOAT bobbing over an obstacle needs floatok; skipped until then.
+    // Floating monsters climb or descend to clear ledges/overhangs (p_enemy.c P_Move).
+    if ((actor.flags & MF.MF_FLOAT) && env.floatOk?.()) {
+      if (actor.z < (env.tmFloorZ?.() ?? actor.z)) actor.z = (actor.z + FLOATSPEED) | 0;
+      else actor.z = (actor.z - FLOATSPEED) | 0;
+      actor.flags |= MF.MF_INFLOAT;
+      return true;
+    }
 
     // Blocked by a door? Monsters open doors by walking into them.
     const hits = env.takeSpecHits();
@@ -363,8 +398,10 @@ export function A_FaceTarget(actor: PMobj): void {
   if (!actor.target) return;
   actor.flags &= ~MF.MF_AMBUSH;
   actor.angle = R_PointToAngle2(actor.x, actor.y, actor.target.x, actor.target.y);
-  // MF_SHADOW (Spectres) get an aim wobble here — needs P_Random; added with
-  // the attack functions so the RNG order stays right.
+  // Partial invisibility / Spectres (MF_SHADOW) scatter monster aim (p_enemy.c).
+  if (actor.target.flags & MF.MF_SHADOW) {
+    actor.angle = (actor.angle + ((P_Random() - P_Random()) << 21)) >>> 0;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -687,7 +724,7 @@ export function A_BossDeath(mo: PMobj): void {
 /** A_KeenDie: Commander Keen. Doom 2 only. */
 export function A_KeenDie(mo: PMobj): void {
   A_Fall(mo);
-  env.bossDeath?.(mo);
+  env.keenDie?.(mo);
 }
 
 // --- Arch-vile. Doom 2 only, but the states exist in the shared table. ---
@@ -740,12 +777,99 @@ export function A_VileAttack(actor: PMobj): void {
 
 /** A_VileChase: raises corpses. The resurrect scan is why viles are hated. */
 export function A_VileChase(actor: PMobj): void {
-  // The corpse scan needs a blockmap walk over MF_CORPSE things with a
-  // raisestate. Doom 2 only; not reachable from doom1.wad.
+  if (actor.moveDir !== DI_NODIR && env.checkPosition && env.blockMapOrigin) {
+    const checkPos = env.checkPosition;
+    const iter = env.blockThingsIterator ?? P_BlockThingsIterator;
+    const { x: bmOrgX, y: bmOrgY } = env.blockMapOrigin();
+
+    const vileTryX = (actor.x + mobjInfo[actor.type].speed * xspeed[actor.moveDir]) | 0;
+    const vileTryY = (actor.y + mobjInfo[actor.type].speed * yspeed[actor.moveDir]) | 0;
+
+    const xl = (vileTryX - bmOrgX - MAXRADIUS * 2) >> MAPBLOCKSHIFT;
+    const xh = (vileTryX - bmOrgX + MAXRADIUS * 2) >> MAPBLOCKSHIFT;
+    const yl = (vileTryY - bmOrgY - MAXRADIUS * 2) >> MAPBLOCKSHIFT;
+    const yh = (vileTryY - bmOrgY + MAXRADIUS * 2) >> MAPBLOCKSHIFT;
+
+    let corpseHit: PMobj | null = null;
+    const pitVileCheck = (thing: PMobj): boolean => {
+      if (!(thing.flags & MF.MF_CORPSE)) return true; // not a corpse
+      if (thing.tics !== -1) return true;             // still dying
+      const info = mobjInfo[thing.type];
+      if (info.raiseState === S.S_NULL) return true;  // cannot be raised
+
+      const maxDist = (info.radius + mobjInfo[MT.MT_VILE].radius) | 0;
+      if (Math.abs(thing.x - vileTryX) > maxDist || Math.abs(thing.y - vileTryY) > maxDist) {
+        return true; // not touching
+      }
+
+      corpseHit = thing;
+      corpseHit.momx = corpseHit.momy = 0;
+      corpseHit.height <<= 2;
+      const check = checkPos(corpseHit, corpseHit.x, corpseHit.y);
+      corpseHit.height >>= 2;
+
+      if (!check) return true; // doesn't fit here
+      return false;            // got one, stop checking
+    };
+
+    for (let bx = xl; bx <= xh; bx++) {
+      for (let by = yl; by <= yh; by++) {
+        if (!iter(bx, by, pitVileCheck) && corpseHit) {
+          const hit: PMobj = corpseHit;
+          const temp = actor.target;
+          actor.target = hit;
+          A_FaceTarget(actor);
+          actor.target = temp;
+
+          P_SetMobjState(actor, S.S_VILE_HEAL1);
+          S_StartSound(hit, 'sfx_slop');
+          const info = mobjInfo[hit.type];
+
+          P_SetMobjState(hit, info.raiseState);
+          hit.height <<= 2;
+          hit.flags = info.flags;
+          hit.health = info.spawnHealth;
+          hit.target = null;
+          return;
+        }
+      }
+    }
+  }
+
+  // Return to normal chase/attack.
   A_Chase(actor);
 }
 
 // --- Pain elemental / Icon of Sin. Doom 2 only. ---
+
+/** A_PainShootSkull: spawn a Lost Soul in front of a Pain Elemental and charge. */
+export function A_PainShootSkull(
+  actor: PMobj,
+  angle: number,
+  countSkulls: () => number,
+): void {
+  // Vanilla limit: if there are already > 20 Lost Souls on the level, don't spit another.
+  if (countSkulls() > 20) return;
+
+  const fine = (angle >>> ANGLETOFINESHIFT) & FINEMASK;
+  const prestep =
+    (4 * FRACUNIT + (((3 * (mobjInfo[actor.type].radius + mobjInfo[MT.MT_SKULL].radius)) / 2) | 0)) | 0;
+
+  const x = (actor.x + FixedMul(prestep, finecosine[fine])) | 0;
+  const y = (actor.y + FixedMul(prestep, finesine[fine])) | 0;
+  const z = (actor.z + 8 * FRACUNIT) | 0;
+
+  const newMobj = env.spawnMobj(x, y, z, MT.MT_SKULL);
+
+  // If spawned inside a wall or thing, kill it immediately (p_enemy.c).
+  if (!env.tryMove(newMobj, newMobj.x, newMobj.y)) {
+    env.damageMobj(newMobj, actor, actor, 10000);
+    return;
+  }
+
+  newMobj.target = actor.target;
+  A_SkullAttack(newMobj);
+}
 
 export function A_PainAttack(actor: PMobj): void {
   if (!actor.target) return;

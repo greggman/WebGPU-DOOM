@@ -8,8 +8,9 @@
 
 import { P_Random } from './m_random.js';
 import { P_AddThinker, type Thinker } from './p_tick.js';
-import { P_FindMinSurroundingLight } from './p_sectors.js';
-import type { PSector } from './p_local.js';
+import { getNextSector, P_FindMinSurroundingLight } from './p_sectors.js';
+import { P_SpawnDoorCloseIn30, P_SpawnDoorRaiseIn5Mins } from './p_doors.js';
+import type { PLine, PSector } from './p_local.js';
 import type { PlaysimMap } from './p_setup.js';
 
 /** p_spec.h. */
@@ -166,10 +167,44 @@ function P_SpawnFireFlicker(sector: PSector): void {
   P_AddThinker(t);
 }
 
+/** EV_StartLightStrobing: linedef special 17 (W1 start slow strobe). */
+export function EV_StartLightStrobing(line: PLine): void {
+  for (const sector of level.sectors) {
+    if (sector.tag !== line.tag) continue;
+    if (sector.specialData) continue;
+    P_SpawnStrobeFlash(sector, SLOWDARK, false);
+  }
+}
+
+/** EV_TurnTagLightsOff: linedef special 104 (W1 dim tagged sectors to darkest neighbour). */
+export function EV_TurnTagLightsOff(line: PLine): void {
+  for (const sector of level.sectors) {
+    if (sector.tag !== line.tag) continue;
+    sector.lightLevel = P_FindMinSurroundingLight(level, sector, sector.lightLevel);
+  }
+}
+
 /**
- * P_SpawnSpecials, the light portion. Runs at level load, in sector order.
- * Sector special 9 (secret) is COUNTED here for the intermission but spawns no
- * thinker; doors 10/14 are handled by p_doors.
+ * EV_LightTurnOn: linedef specials 12/13/35/79/80/81/138/139.
+ * `bright === 0` searches the tagged sector's neighbours for the brightest light
+ * level (matching vanilla p_lights.c, where `bright` persists once found).
+ */
+export function EV_LightTurnOn(line: PLine, bright: number): void {
+  for (const sector of level.sectors) {
+    if (sector.tag !== line.tag) continue;
+    if (bright === 0) {
+      for (const li of sector.lineIndices) {
+        const other = getNextSector(level.lines[li], sector);
+        if (other && other.lightLevel > bright) bright = other.lightLevel;
+      }
+    }
+    sector.lightLevel = bright;
+  }
+}
+
+/**
+ * P_SpawnSpecials: light-effect and timed-door sectors. Runs at level load, in
+ * sector order. Sector special 9 (secret) is COUNTED here for the intermission.
  */
 export function P_SpawnLightSpecials(): number {
   let totalSecret = 0;
@@ -185,8 +220,10 @@ export function P_SpawnLightSpecials(): number {
         break;
       case 8:  P_SpawnGlowingLight(sector); break;
       case 9:  totalSecret++; break;
+      case 10: P_SpawnDoorCloseIn30(sector); break;
       case 12: P_SpawnStrobeFlash(sector, SLOWDARK, true); break;
       case 13: P_SpawnStrobeFlash(sector, FASTDARK, true); break;
+      case 14: P_SpawnDoorRaiseIn5Mins(sector); break;
       case 17: P_SpawnFireFlicker(sector); break;
       default: break;
     }

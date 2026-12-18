@@ -118,19 +118,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
    * health and armour between levels; only keys and position reset.
    */
   function loadLevel(mapName: string, skill: number, carry?: PPlayer): LevelState {
-    const level = G_LoadLevel(wad, mapName, skill);
-    if (carry) {
-      const p = level.player;
-      p.health = carry.health;
-      p.armorPoints = carry.armorPoints;
-      p.armorType = carry.armorType;
-      p.ammo = [...carry.ammo];
-      p.maxAmmo = [...carry.maxAmmo];
-      p.weaponOwned = [...carry.weaponOwned];
-      p.readyWeapon = carry.readyWeapon;
-      p.backpack = carry.backpack;
-      if (p.mo) p.mo.health = carry.health;
-    }
+    const level = G_LoadLevel(wad, mapName, skill, carry);
 
     const geo = buildLevelGeometry(wad, level.map, wallTex, surfaceMeta);
     // Switch textures use the WAD's SW1/SW2 pairs; they mutate these sidedefs.

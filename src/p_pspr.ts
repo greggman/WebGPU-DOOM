@@ -134,6 +134,8 @@ export function P_CheckAmmo(player: PPlayer): boolean {
   do {
     if (player.weaponOwned[WP.wp_plasma] && player.ammo[AM.am_cell]) {
       player.pendingWeapon = WP.wp_plasma;
+    } else if (player.weaponOwned[WP.wp_supershotgun] && player.ammo[AM.am_shell] > 2) {
+      player.pendingWeapon = WP.wp_supershotgun;
     } else if (player.weaponOwned[WP.wp_chaingun] && player.ammo[AM.am_clip]) {
       player.pendingWeapon = WP.wp_chaingun;
     } else if (player.weaponOwned[WP.wp_shotgun] && player.ammo[AM.am_shell]) {

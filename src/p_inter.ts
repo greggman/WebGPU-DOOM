@@ -12,6 +12,7 @@ import { S_StartSound } from './s_sound.js';
 import { R_PointToAngle2, ANG180 } from './r_point.js';
 import { finesine, finecosine, FINEMASK, ANGLETOFINESHIFT } from './tables.js';
 import { PST_DEAD } from './p_user.js';
+import { P_DropWeapon } from './p_pspr.js';
 import type { PMobj, PPlayer } from './p_local.js';
 
 /** p_inter.c. How long a monster stays locked on its attacker. */
@@ -30,6 +31,7 @@ const PICKUP_MSG: Record<string, string> = {
   ARM1: 'PICKED UP THE ARMOR', ARM2: 'PICKED UP THE MEGAARMOR',
   BON1: 'PICKED UP A HEALTH BONUS', BON2: 'PICKED UP AN ARMOR BONUS',
   SOUL: 'PICKED UP A SOULSPHERE',
+  MEGA: 'PICKED UP A MEGASPHERE',
   BKEY: 'PICKED UP A BLUE KEYCARD', YKEY: 'PICKED UP A YELLOW KEYCARD',
   RKEY: 'PICKED UP A RED KEYCARD', BSKU: 'PICKED UP A BLUE SKULL KEY',
   YSKU: 'PICKED UP A YELLOW SKULL KEY', RSKU: 'PICKED UP A RED SKULL KEY',
@@ -201,6 +203,11 @@ export function P_TouchSpecialThing(special: PMobj, toucher: PMobj): void {
       if (player.health > 200) player.health = 200;
       if (player.mo) player.mo.health = player.health;
       break;
+    case 'MEGA':
+      player.health = 200;
+      if (player.mo) player.mo.health = player.health;
+      P_GiveArmor(player, 2);
+      break;
 
     // --- keys. NOTE: no `return` in single-player, so they're picked up. ---
     case 'BKEY': P_GiveCard(player, 0); break;
@@ -278,7 +285,7 @@ export function P_TouchSpecialThing(special: PMobj, toucher: PMobj): void {
   // The pickup jingle: weapons and powerups get their own, everything else the
   // generic "blip". Full volume — it's the player picking it up.
   const sound = ['BFUG', 'MGUN', 'CSAW', 'LAUN', 'PLAS', 'SHOT', 'SGN2'].includes(spr) ? 'sfx_wpnup'
-    : ['SOUL', 'PINV', 'PSTR', 'PINS', 'SUIT', 'PMAP', 'PVIS'].includes(spr) ? 'sfx_getpow'
+    : ['SOUL', 'MEGA', 'PINV', 'PSTR', 'PINS', 'SUIT', 'PMAP', 'PVIS'].includes(spr) ? 'sfx_getpow'
       : 'sfx_itemup';
   S_StartSound(null, sound);
 }
@@ -309,7 +316,7 @@ export function P_KillMobj(source: PMobj | null, target: PMobj): void {
   if (target.player) {
     target.flags &= ~MF.MF_SOLID;
     target.player.state = PST_DEAD;
-    // P_DropWeapon
+    P_DropWeapon(target.player);
   }
 
   const info = mobjInfo[target.type];
@@ -386,8 +393,10 @@ export function P_DamageMobj(
   if (player && env.skill() === 0) damage >>= 1; // sk_baby: half damage
 
   // Thrust: getting shot pushes you. Thrust is inversely proportional to MASS,
-  // which is why a cacodemon barely flinches and a zombie flies.
-  if (inflictor && !(target.flags & MF.MF_NOCLIP)) {
+  // which is why a cacodemon barely flinches and a zombie flies. Chainsaw hits
+  // suppress knockback so victims stay in melee range (p_inter.c).
+  if (inflictor && !(target.flags & MF.MF_NOCLIP) &&
+      (!source || !source.player || source.player.readyWeapon !== WP.wp_chainsaw)) {
     let ang = R_PointToAngle2(inflictor.x, inflictor.y, target.x, target.y);
     let thrust = ((damage * (FRACUNIT >> 3) * 100) / mobjInfo[target.type].mass) | 0;
 
@@ -405,6 +414,13 @@ export function P_DamageMobj(
   }
 
   if (player) {
+    // End-of-game hell hack (p_inter.c): in E1M8's dark finale exit room
+    // (sector special 11), clamp lethal damage to leave 1 HP so monsters or
+    // floor ticks cannot kill the player before P_PlayerInSpecialSector exits.
+    if (target.sector && target.sector.special === 11 && damage >= target.health) {
+      damage = target.health - 1;
+    }
+
     // God mode / invulnerability absorb any survivable hit. Vanilla lets a
     // 1000+ hit (telefrag) through even in god mode; keep that.
     if (damage < 1000 && (player.cheatGod || player.powers[0 /* invuln */])) return;

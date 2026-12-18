@@ -18,14 +18,17 @@ import {
   NONE_EFFECT, CUSTOM_EFFECT,
   createDefaultFilterConfig, cloneFilterConfig, sanitizeFilterConfig,
   applySingleEffect, setScreenFilter, setObjectFilter, applyAllObjectsFilter,
-  primaryEffectName, planFilterPasses, isScreenEffect,
+  primaryEffectName, isScreenEffect,
   type FilterConfig, type ObjectCategoryId, type CustomShaderTarget,
 } from '../filter-config.js';
+import {
+  WATER_PBR_DEFAULT, WATER_PBR_INTERNAL_EFFECT, WATER_PBR_EFFECT, planCombinedPasses,
+} from '../water-pbr.js';
 
 const HEADER = /* wgsl */ `
 struct Uniforms {
   iResolution: vec3f, iTime: f32,
-  iMouse: vec4f, iFrame: f32,
+  iMouse: vec4f, iFrame: f32, iWaterPbr: u32,
   iCamPos: vec3f, iTanHalfFovX: f32,
   iCamRight: vec3f, iTanHalfFovY: f32,
   iCamUp: vec3f, iCategoryMask: u32,
@@ -85,6 +88,8 @@ const kSurfWallSolid  : f32 = 6.0;  // one-sided wall, floor to ceiling
 fn iSurfaceKind(uv: vec2f) -> f32 { let m = iMeta(uv); if ((m.w & 7u) != 1u) { return 0.0; } return f32(m.z & 7u); }
 // True on animated liquid flats (NUKAGE*, FWATER*, SWATER*, LAVA*, BLOOD*, SLIME*).
 fn iSurfaceIsLiquid(uv: vec2f) -> bool { let m = iMeta(uv); return (m.w & 7u) == 1u && (m.z & 8u) != 0u; }
+// True when the Water/Liquid Realtime PBR toggle is enabled in the UI.
+fn iWaterPbrEnabled() -> bool { return U.iWaterPbr != 0u; }
 
 // What the surface DOES. A MASK, not an enum — the exit switch is both, and a
 // slime floor in a lift sector is both. Test with iSurfaceHas(uv, kSpcDoor).
@@ -279,7 +284,9 @@ export function createPostProcess(device: GPUDevice, format: GPUTextureFormat): 
     });
   };
   const assemble = (name: string): EffectGPU => {
-    const eff = EFFECTS.find((e) => e.name === name) ?? EFFECTS[0];
+    const eff = name === WATER_PBR_INTERNAL_EFFECT
+      ? WATER_PBR_EFFECT
+      : (EFFECTS.find((e) => e.name === name) ?? EFFECTS[0]);
     const { specs, errors: parseErrs } = parseChannels(eff.wgsl);
     const layout = makeLayout(specs);
     const gpu: EffectGPU = {
@@ -335,6 +342,7 @@ export function createPostProcess(device: GPUDevice, format: GPUTextureFormat): 
   let focusedTarget: 'screen' | 'surface' = 'surface';
   let customGpu: EffectGPU | null = null;
   let customTarget: CustomShaderTarget | null = null;
+  let waterPbrEnabled = WATER_PBR_DEFAULT;
 
   let time = 0, frame = 0;
   const mouse = new Float32Array([0, 0, 0, 0]);
@@ -391,7 +399,7 @@ export function createPostProcess(device: GPUDevice, format: GPUTextureFormat): 
   };
 
   const warmPasses = (): void => {
-    for (const pass of planFilterPasses(filterConfig, customTarget)) {
+    for (const pass of planCombinedPasses(filterConfig, customTarget, waterPbrEnabled)) {
       getEffect(pass.effect);
     }
   };
@@ -443,6 +451,12 @@ export function createPostProcess(device: GPUDevice, format: GPUTextureFormat): 
       filterConfig = createDefaultFilterConfig();
       focusedEffect = NONE_EFFECT;
       focusedTarget = 'surface';
+      warmPasses();
+    },
+    isWaterPbrEnabled: () => waterPbrEnabled,
+    setWaterPbrEnabled(enabled: boolean): void {
+      waterPbrEnabled = Boolean(enabled);
+      warmPasses();
     },
     setMouse(x, y, down): void { mouse[0] = x; mouse[1] = y; mouse[2] = down ? 1 : 0; },
     setCamera(pos, right, up, fwd, tanX, tanY, viewOffsetY = 0, viewScaleY = 1): void {
@@ -498,6 +512,7 @@ export function createPostProcess(device: GPUDevice, format: GPUTextureFormat): 
           customTarget = { kind: 'all' };
         }
       }
+      warmPasses();
 
       await Promise.all(nextCustom.channels.map((c) => c.load));
       return [
@@ -513,7 +528,7 @@ export function createPostProcess(device: GPUDevice, format: GPUTextureFormat): 
       time += dtMs / 1000;
       frame += 1;
 
-      const passes = planFilterPasses(filterConfig, customTarget);
+      const passes = planCombinedPasses(filterConfig, customTarget, waterPbrEnabled);
       if (passes.some((p) => p.target === 'scratch' || p.source === 'scratch')) {
         ensureScratch(width, height);
       }
@@ -525,6 +540,7 @@ export function createPostProcess(device: GPUDevice, format: GPUTextureFormat): 
         uF32[b + 3] = time;                                                // iTime
         uF32[b + 4] = mouse[0]; uF32[b + 5] = mouse[1]; uF32[b + 6] = mouse[2]; uF32[b + 7] = 0; // iMouse
         uF32[b + 8] = frame;                                               // iFrame
+        uU32[b + 9] = passes[i].waterPbrUniform;                           // iWaterPbr
         uF32[b + 12] = cam[0]; uF32[b + 13] = cam[1]; uF32[b + 14] = cam[2]; uF32[b + 15] = cam[12]; // iCamPos, iTanHalfFovX
         uF32[b + 16] = cam[3]; uF32[b + 17] = cam[4]; uF32[b + 18] = cam[5]; uF32[b + 19] = cam[13]; // iCamRight, iTanHalfFovY
         uF32[b + 20] = cam[6]; uF32[b + 21] = cam[7]; uF32[b + 22] = cam[8];                         // iCamUp

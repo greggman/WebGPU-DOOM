@@ -6,6 +6,9 @@
 //   2. Per-Object / Surface Effects ("All Surfaces" preset + independent
 //      selectors per draw category: Walls, Floors & Ceilings, Liquids / Water,
 //      Sky, Monsters, Items & Pickups, Props & Effects, Weapons, HUD)
+//   3. Surface-specific options (Water / Liquid Realtime PBR toggle under
+//      Liquids / Water, strictly OFF by default, persisted via ?waterPbr=1 +
+//      localStorage)
 //
 // Persists filter preferences in localStorage (overridden by URL params
 // ?pp=<name> or ?screen=...&obj=...) and keeps src/author/license attribution
@@ -21,6 +24,12 @@ import {
   serializeFilterConfigToJson, parseFilterConfigFromJson,
   type FilterConfig, type ObjectCategoryId,
 } from './filter-config.js';
+import {
+  WATER_PBR_STORAGE_KEY,
+  resolveInitialWaterPbr,
+  serializeWaterPbrToJson,
+  writeWaterPbrToParams,
+} from './water-pbr.js';
 
 function setLink(el: HTMLAnchorElement, href: string | undefined, text: string): void {
   el.textContent = href ? text : '';
@@ -70,6 +79,26 @@ function saveConfig(cfg: FilterConfig): void {
   }
 }
 
+function loadSavedWaterPbr(): string | null {
+  try {
+    return window.localStorage.getItem(WATER_PBR_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function saveWaterPbr(enabled: boolean): void {
+  try {
+    if (enabled) {
+      window.localStorage.setItem(WATER_PBR_STORAGE_KEY, serializeWaterPbrToJson(true));
+    } else {
+      window.localStorage.removeItem(WATER_PBR_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage failures (e.g. private browsing / quota).
+  }
+}
+
 interface PanelRefs {
   root: HTMLElement;
   resetBtn: HTMLButtonElement;
@@ -80,6 +109,8 @@ interface PanelRefs {
   allRow: HTMLElement;
   catSelects: Map<ObjectCategoryId, HTMLSelectElement>;
   catRows: Map<ObjectCategoryId, HTMLElement>;
+  /** Liquids / Water -> Realtime PBR toggle (off by default). */
+  waterPbrCheckbox: HTMLInputElement;
 }
 
 function buildFilterPanel(
@@ -179,6 +210,7 @@ function buildFilterPanel(
   // Grouped object category rows
   const catSelects = new Map<ObjectCategoryId, HTMLSelectElement>();
   const catRows = new Map<ObjectCategoryId, HTMLElement>();
+  let waterPbrCheckbox!: HTMLInputElement;
 
   for (const grp of OBJECT_CATEGORY_GROUPS) {
     const groupEl = document.createElement('div');
@@ -213,6 +245,26 @@ function buildFilterPanel(
       groupEl.appendChild(row);
       catSelects.set(cat.id, select);
       catRows.set(cat.id, row);
+
+      // Liquids / Water gets an extra opt-in: realtime PBR shading on nukage,
+      // water, lava, blood & slime (off = classic flat animated texture).
+      if (cat.id === 'liquids') {
+        const extras = document.createElement('div');
+        extras.className = 'fx-row-extras';
+        extras.dataset.fxCategoryExtras = 'liquids';
+        const toggleLabel = document.createElement('label');
+        toggleLabel.className = 'fx-toggle';
+        waterPbrCheckbox = document.createElement('input');
+        waterPbrCheckbox.type = 'checkbox';
+        waterPbrCheckbox.id = 'fx-water-pbr';
+        const toggleText = document.createElement('span');
+        toggleText.textContent = 'Realtime PBR';
+        toggleLabel.append(waterPbrCheckbox, toggleText);
+        const hint = document.createElement('span');
+        hint.textContent = 'off = classic flat';
+        extras.append(toggleLabel, hint);
+        groupEl.appendChild(extras);
+      }
     }
 
     objSection.appendChild(groupEl);
@@ -220,7 +272,9 @@ function buildFilterPanel(
 
   root.appendChild(objSection);
 
-  return { root, resetBtn, closeBtn, screenSelect, screenRow, allSelect, allRow, catSelects, catRows };
+  return {
+    root, resetBtn, closeBtn, screenSelect, screenRow, allSelect, allRow, catSelects, catRows, waterPbrCheckbox,
+  };
 }
 
 export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProcessControl): void {
@@ -264,17 +318,22 @@ export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProces
     sel.value = value;
   }
 
-  function syncUrl(cfg: FilterConfig): void {
+  function syncUrl(cfg: FilterConfig, waterPbr: boolean): void {
     const q = writeFilterConfigToParams(new URLSearchParams(location.search), cfg, pp.effects);
+    writeWaterPbrToParams(q, waterPbr);
     const qs = q.toString();
     history.replaceState(null, '', location.pathname + (qs ? `?${qs}` : '') + location.hash);
   }
 
   function syncUI(opts: { persist?: boolean; updateUrl?: boolean; notifyEditor?: boolean } = {}): void {
     const cfg = pp.getFilterConfig();
+    const waterPbr = pp.isWaterPbrEnabled();
     const objSummary = summarizeObjectsFilter(cfg, pp.effects);
     const activeObjCount = countActiveObjectFilters(cfg);
-    const anyActive = hasAnyActiveFilter(cfg);
+    // Water PBR counts as one active per-object effect on the badge unless the
+    // Liquids row already carries a filter.
+    const badgeCount = activeObjCount + (waterPbr && cfg.objects.liquids === NONE_EFFECT ? 1 : 0);
+    const anyActive = hasAnyActiveFilter(cfg) || waterPbr;
 
     setSelectValue(screenSel, cfg.screen);
     setSelectValue(surfaceSel, objSummary);
@@ -289,18 +348,20 @@ export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProces
       for (const cat of OBJECT_CATEGORIES) {
         const val = cfg.objects[cat.id];
         setSelectValue(panel.catSelects.get(cat.id) ?? null, val);
-        panel.catRows.get(cat.id)?.classList.toggle('is-active', val !== NONE_EFFECT);
+        const rowActive = val !== NONE_EFFECT || (cat.id === 'liquids' && waterPbr);
+        panel.catRows.get(cat.id)?.classList.toggle('is-active', rowActive);
       }
 
+      panel.waterPbrCheckbox.checked = waterPbr;
       panel.resetBtn.disabled = !anyActive;
     }
 
     if (filtersBtn) {
-      filtersBtn.classList.toggle('has-active', activeObjCount > 0);
+      filtersBtn.classList.toggle('has-active', badgeCount > 0);
     }
     if (filtersBadge) {
-      if (activeObjCount > 0) {
-        filtersBadge.textContent = String(activeObjCount);
+      if (badgeCount > 0) {
+        filtersBadge.textContent = String(badgeCount);
         filtersBadge.hidden = false;
       } else {
         filtersBadge.textContent = '0';
@@ -310,19 +371,24 @@ export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProces
 
     showMeta(pp.current());
 
-    if (opts.persist) saveConfig(cfg);
-    if (opts.updateUrl) syncUrl(cfg);
+    if (opts.persist) {
+      saveConfig(cfg);
+      saveWaterPbr(waterPbr);
+    }
+    if (opts.updateUrl) syncUrl(cfg, waterPbr);
     if (opts.notifyEditor) {
       window.dispatchEvent(new CustomEvent('pp-filter-change', { detail: { effect: pp.current() } }));
     }
   }
 
   // Initial load: URL params take precedence over saved localStorage preferences;
-  // default is clean vanilla DOOM (all 'none').
+  // default is clean vanilla DOOM (all 'none', Water/Liquid Realtime PBR OFF —
+  // ?waterPbr=1 or a saved preference can opt in).
   const initialConfig = hasFilterUrlParams(location.search)
     ? parseFilterConfigFromSearch(location.search, pp.effects)
     : (loadSavedConfig(pp.effects) ?? createDefaultFilterConfig());
   pp.setFilterConfig(initialConfig);
+  pp.setWaterPbrEnabled(resolveInitialWaterPbr(location.search, loadSavedWaterPbr()));
   syncUI();
 
   // ---- Toolbar handlers ---------------------------------------------------
@@ -362,6 +428,7 @@ export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProces
 
     panel.resetBtn.addEventListener('click', () => {
       pp.resetFilters();
+      pp.setWaterPbrEnabled(false);
       syncUI({ persist: true, updateUrl: true, notifyEditor: true });
       canvas.focus();
     });
@@ -388,6 +455,11 @@ export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProces
       });
     }
 
+    panel.waterPbrCheckbox.addEventListener('change', () => {
+      pp.setWaterPbrEnabled(panel.waterPbrCheckbox.checked);
+      syncUI({ persist: true, updateUrl: true });
+    });
+
     // Keep dropdown keyboard navigation isolated from DOOM gameplay controls;
     // Escape inside the panel closes it cleanly.
     panel.root.addEventListener('keydown', (e) => {
@@ -404,11 +476,11 @@ export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProces
     });
   }
 
-  // Prevent arrow/enter keys inside toolbar dropdowns from leaking into game input.
+  // Prevent arrow/space/enter keys inside toolbar controls from leaking into game input.
   const toolbar = document.querySelector<HTMLElement>('#toolbar');
   toolbar?.addEventListener('keydown', (e) => {
     const t = e.target as HTMLElement | null;
-    if (t && (t.tagName === 'SELECT' || t.tagName === 'BUTTON')) {
+    if (t && (t.tagName === 'SELECT' || t.tagName === 'BUTTON' || t.tagName === 'INPUT')) {
       e.stopPropagation();
     }
   });

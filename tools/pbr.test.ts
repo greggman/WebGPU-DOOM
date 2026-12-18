@@ -6,10 +6,12 @@
 //   5. extractStaticSectorLights & collectPbrLights (muzzle flash, fireballs, lamps, barrels, 24-light cap, zero RNG mutation)
 //   6. WGSL & GLSL PBR shader helper parity & struct invariants
 //   7. Full binary WebP integrity audit across 100% of texture/pbr/original/ (662) & texture/pbr/upscaled/ (662)
+//   8. Per-category PBR map bundles (build.js output) and bundle-first PbrPackLoader loading with gated per-tile fallback
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, mkdtempSync, rmSync, cpSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 import { Wad } from '../src/wad.js';
@@ -69,6 +71,9 @@ import {
 import type { PostProcessControl, Renderer } from '../src/renderer.js';
 import { isLiquidFlat } from '../src/surfaceid.js';
 import { resolveWaterPbrForPackTransition } from '../src/water-pbr.js';
+import { AssetFetchGate } from '../src/asset-fetch.js';
+import { parseTextureBundle } from '../src/texture-bundle.js';
+import { DEFAULT_TEXTURE_MANIFESTS, encodeTextureBundle, generateTextureBundles } from '../tools/gen-texture-bundles.js';
 
 function parseWebpHeader(buf: Uint8Array): { width: number; height: number; hasAlpha: boolean; chunk: string } {
   assert.ok(buf.length >= 30, 'WebP buffer too small');
@@ -654,4 +659,163 @@ test('Original (1x) and Upscaled PBR asset packs cover 100% (901/901) of doom1.w
   }
 
   assert.ok(totalBytes < 30 * 1024 * 1024, `Combined PBR assets too large: ${(totalBytes / 1024 / 1024).toFixed(2)} MB`);
+});
+
+// ---------------------------------------------------------------------------
+// 8. PBR map bundles + bundle-first PbrPackLoader (GitHub Pages 429 mitigation)
+// ---------------------------------------------------------------------------
+
+test('shipped PBR packs bundle every normal/ORM/emissive map per category, byte-for-byte (build.js output)', () => {
+  assert.ok(DEFAULT_TEXTURE_MANIFESTS.includes('texture/pbr/original/manifest.json'));
+  assert.ok(DEFAULT_TEXTURE_MANIFESTS.includes('texture/pbr/upscaled/manifest.json'));
+  const root = mkdtempSync(path.join(os.tmpdir(), 'doom-pbr-packs-'));
+  try {
+    // Generate into a scratch copy so the test never touches the working tree.
+    for (const set of ['original', 'upscaled']) {
+      cpSync(path.resolve(process.cwd(), `texture/pbr/${set}`), path.join(root, `texture/pbr/${set}`), {
+        recursive: true,
+        filter: (src) => !/[\\/]bundles([\\/]|$)/.test(src),
+      });
+    }
+    const manifests = ['texture/pbr/original/manifest.json', 'texture/pbr/upscaled/manifest.json'];
+    const stats = generateTextureBundles({ root, manifests });
+    assert.deepEqual(stats.map((s) => `${s.manifest.split('/')[2]}/${s.category}`), [
+      'original/walls', 'original/flats', 'original/sprites', 'original/hud',
+      'upscaled/walls', 'upscaled/flats', 'upscaled/sprites', 'upscaled/hud',
+    ]);
+    const totals: Record<string, number> = {};
+    for (const s of stats) {
+      const set = s.manifest.split('/')[2];
+      const manifest = parsePbrManifest(JSON.parse(readFileSync(path.join(root, s.manifest), 'utf8')));
+      assert.ok(manifest);
+      const bundle = parseTextureBundle(readFileSync(path.join(root, s.path)));
+      assert.ok(bundle, `${s.path} parses`);
+      const entries = Object.values(manifest.categories[s.category as 'walls']);
+      const files = entries.flatMap((e) => [e.normal, e.orm, ...(e.emissive ? [e.emissive] : [])]);
+      assert.equal(bundle.fileCount, files.length, `${s.path}: one entry per normal/ORM/emissive map`);
+      for (const file of files) {
+        const onDisk = readFileSync(path.join(root, path.dirname(s.manifest), file));
+        const inBundle = bundle.bytes(file);
+        assert.ok(inBundle, `${file} missing from ${s.path}`);
+        assert.ok(onDisk.equals(inBundle), `${file} differs inside ${s.path}`);
+      }
+      const webp = parseWebpHeader(bundle.bytes(files[0])!);
+      assert.ok(webp.width > 0 && !webp.hasAlpha, 'bundle slices are intact opaque WebP maps');
+      totals[set] = (totals[set] ?? 0) + files.length;
+    }
+    assert.equal(totals.original, 1986, 'all 1,986 original PBR maps bundled');
+    assert.equal(totals.upscaled, 2015, 'all 2,015 upscaled PBR maps bundled');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('PbrPackLoader loads normal/ORM/emissive maps from one bundle per category, falls back per tile, and fails fast when rate limited', async () => {
+  const maps: Record<string, Uint8Array> = {
+    'walls/COMPSTA1.nrm.webp': new TextEncoder().encode('compsta1-normal'),
+    'walls/COMPSTA1.orm.webp': new TextEncoder().encode('compsta1-orm!'),
+    'walls/COMPSTA1.emi.webp': new TextEncoder().encode('compsta1-emissive-map'),
+    'walls/STONE.nrm.webp': new TextEncoder().encode('stone-n'),
+    'walls/STONE.orm.webp': new TextEncoder().encode('stone-o'),
+    'flats/NUKAGE1.nrm.webp': new TextEncoder().encode('nukage-normal'),
+    'flats/NUKAGE1.orm.webp': new TextEncoder().encode('nukage-orm'),
+    'flats/NUKAGE1.emi.webp': new TextEncoder().encode('nukage-emi'),
+    'hud/STBAR.nrm.webp': new TextEncoder().encode('stbar-n'),
+    'hud/STBAR.orm.webp': new TextEncoder().encode('stbar-o'),
+  };
+  const manifest = {
+    version: 1, source: 'original', format: 'webp', basePath: './texture/pbr/original',
+    categories: {
+      walls: {
+        COMPSTA1: { normal: 'walls/COMPSTA1.nrm.webp', orm: 'walls/COMPSTA1.orm.webp', emissive: 'walls/COMPSTA1.emi.webp', origWidth: 128, origHeight: 128, width: 128, height: 128, scale: 1, tiling: true, masked: false },
+        STONE: { normal: 'walls/STONE.nrm.webp', orm: 'walls/STONE.orm.webp', origWidth: 128, origHeight: 128, width: 128, height: 128, scale: 1, tiling: true, masked: false },
+      },
+      flats: {
+        NUKAGE1: { normal: 'flats/NUKAGE1.nrm.webp', orm: 'flats/NUKAGE1.orm.webp', emissive: 'flats/NUKAGE1.emi.webp', origWidth: 64, origHeight: 64, width: 64, height: 64, scale: 1, tiling: true, masked: false },
+      },
+      sprites: {},
+      hud: {
+        STBAR: { normal: 'hud/STBAR.nrm.webp', orm: 'hud/STBAR.orm.webp', origWidth: 320, origHeight: 32, width: 320, height: 32, scale: 1, tiling: false, masked: false },
+      },
+    },
+  };
+  const bundles: Record<string, Uint8Array> = {
+    walls: encodeTextureBundle(Object.entries(maps).filter(([f]) => f.startsWith('walls/'))),
+    flats: encodeTextureBundle(Object.entries(maps).filter(([f]) => f.startsWith('flats/'))),
+    // hud bundle intentionally absent → per-tile fallback
+  };
+  let t = 0;
+  const sleeps: number[] = [];
+  const gate = new AssetFetchGate({ maxInFlight: 6, now: () => t, sleep: async (ms) => { sleeps.push(ms); t += ms; }, random: () => 0.5 });
+  const calls: string[] = [];
+  const decoded: number[] = [];
+  let rateLimited = false;
+  const origCreateBitmap = (globalThis as Record<string, unknown>).createImageBitmap;
+  const origWarn = console.warn;
+  const warnings: string[] = [];
+  try {
+    (globalThis as Record<string, unknown>).createImageBitmap = async (blob: Blob) => { decoded.push(blob.size); return { width: 128, height: 128, close() {} }; };
+    console.warn = (...a: unknown[]) => { warnings.push(a.map(String).join(' ')); };
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.endsWith('manifest.json')) return new Response(JSON.stringify(manifest), { status: 200 });
+      if (rateLimited) return new Response('Rate limit exceeded', { status: 429, headers: { 'Retry-After': '0' } });
+      const bm = /\/bundles\/(\w+)\.bin$/.exec(url);
+      if (bm) return bundles[bm[1]] ? new Response(bundles[bm[1]], { status: 200 }) : new Response('nope', { status: 404 });
+      const tm = /texture\/pbr\/original\/(.+)$/.exec(url);
+      if (tm && maps[tm[1]]) return new Response(maps[tm[1]], { status: 200 });
+      return new Response('missing', { status: 404 });
+    };
+    const loader = new PbrPackLoader('./texture/pbr/original/manifest.json', mockFetch, gate);
+    const reqs = [
+      { layer: 0, category: 'walls' as const, name: 'COMPSTA1' },
+      { layer: 1, category: 'walls' as const, name: 'stone' },
+      { layer: 2, category: 'flats' as const, name: 'NUKAGE1', liquid: true },
+      { layer: 3, category: 'hud' as const, name: 'STBAR', hudShade: true },
+    ];
+
+    const r1 = await loader.loadAndPack(4, reqs);
+    assert.ok(r1);
+    assert.equal(r1.loadedCount, 4);
+    assert.equal(r1.emissiveCount, 2);
+    assert.equal((r1.layout.infoData[0 * HD_ENTRY_FLOATS + 5] & PBR_FLAG_EMISSIVE) !== 0, true);
+    assert.equal((r1.layout.infoData[2 * HD_ENTRY_FLOATS + 5] & PBR_FLAG_LIQUID) !== 0, true);
+    assert.equal((r1.layout.infoData[3 * HD_ENTRY_FLOATS + 5] & PBR_FLAG_HUD_SHADE) !== 0, true);
+    assert.deepEqual(decoded.sort((a, b) => a - b), Object.values(maps).map((b) => b.byteLength).sort((a, b) => a - b), 'every map decoded from its exact byte range');
+    assert.deepEqual(calls.filter((u) => /bundles\//.test(u)).sort(), [
+      './texture/pbr/original/bundles/flats.bin',
+      './texture/pbr/original/bundles/hud.bin',
+      './texture/pbr/original/bundles/walls.bin',
+    ], 'one bundle request per needed category (sprites not requested → not fetched)');
+    assert.deepEqual(calls.filter((u) => /\.webp$/.test(u)).sort(), ['./texture/pbr/original/hud/STBAR.nrm.webp', './texture/pbr/original/hud/STBAR.orm.webp'], 'only the bundle-less hud category falls back to per-tile fetches');
+    assert.equal(calls.length, 1 + 3 + 2);
+    assert.deepEqual(warnings, ['[pbr] bundle bundles/hud.bin missing; fetching hud tiles individually']);
+    assert.deepEqual(sleeps, []);
+
+    // Fully cached afterwards: zero requests (including the remembered 404 hud bundle).
+    const before = calls.length;
+    assert.equal((await loader.loadAndPack(4, reqs))?.loadedCount, 4);
+    assert.equal(calls.length, before);
+
+    // A second loader for the same manifest (e.g. the other PBR set) while the edge rate limits:
+    // breaker opens on the first 429, everything else fails fast, nothing is cached as failed.
+    const loader2 = new PbrPackLoader('./texture/pbr/original/manifest.json', mockFetch, gate);
+    rateLimited = true;
+    const start = calls.length;
+    const r2 = await loader2.loadAndPack(4, reqs);
+    assert.ok(r2);
+    assert.equal(r2.loadedCount, 0);
+    assert.equal(calls.length - start, 1 + 3, 'manifest + 3 bundle attempts, zero per-tile requests while locked out');
+    assert.equal(gate.rateLimited, true);
+    assert.deepEqual(sleeps, [], 'no waiting while locked out');
+    t += 20_000;
+    rateLimited = false;
+    const r3 = await loader2.loadAndPack(4, reqs);
+    assert.equal(r3?.loadedCount, 4, 'the next switch after the breaker expires loads everything');
+    assert.equal(gate.rateLimited, false);
+  } finally {
+    (globalThis as Record<string, unknown>).createImageBitmap = origCreateBitmap;
+    console.warn = origWarn;
+  }
 });

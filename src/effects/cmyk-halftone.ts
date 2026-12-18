@@ -2,6 +2,7 @@ import type { PostEffect } from './effect.js';
 
 export const cmykHalftone: PostEffect = {
   name: 'CMYK Halftone',
+  scope: 'screen',
   author: 'tsone',
   authorUrl: 'https://www.shadertoy.com/user/tsone',
   src: 'https://www.shadertoy.com/view/Mdf3Dn',

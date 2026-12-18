@@ -1,9 +1,35 @@
-// Shared wiring for the post-process toolbar (index-postprocess.html and its
-// WebGL2 twin). Populates the dropdown from the backend's effect list, keeps the
-// src/author/license links in step, honours + syncs ?pp=<name>, and feeds the
-// cursor into iMouse. Backend-agnostic: it only touches the PostProcessControl.
+// Shared wiring for the post-process toolbar and expanded per-object filter
+// panel (index-postprocess.html and index-postprocess-webgl2.html).
+//
+// Clearly separates:
+//   1. Screen Effect (whole-viewport post-processing: CRT, VHS, DOF, etc.)
+//   2. Per-Object / Surface Effects ("All Surfaces" preset + independent
+//      selectors per draw category: Walls, Floors & Ceilings, Liquids / Water,
+//      Sky, Monsters, Items & Pickups, Props & Effects, Weapons, HUD)
+//   3. Surface-specific options (Water / Liquid Realtime PBR toggle under
+//      Liquids / Water, strictly OFF by default, persisted via ?waterPbr=1 +
+//      localStorage)
+//
+// Persists filter preferences in localStorage (overridden by URL params
+// ?pp=<name> or ?screen=...&obj=...) and keeps src/author/license attribution
+// and cursor iMouse in sync. Backend-agnostic: only touches PostProcessControl.
 
 import type { PostProcessControl, PostEffectInfo } from './renderer.js';
+import {
+  NONE_EFFECT, CUSTOM_EFFECT, FILTER_STORAGE_KEY,
+  OBJECT_CATEGORIES, OBJECT_CATEGORY_GROUPS,
+  createDefaultFilterConfig, getScreenEffects, getSurfaceEffects,
+  summarizeObjectsFilter, countActiveObjectFilters, hasAnyActiveFilter,
+  hasFilterUrlParams, parseFilterConfigFromSearch, writeFilterConfigToParams,
+  serializeFilterConfigToJson, parseFilterConfigFromJson,
+  type FilterConfig, type ObjectCategoryId,
+} from './filter-config.js';
+import {
+  WATER_PBR_STORAGE_KEY,
+  resolveInitialWaterPbr,
+  serializeWaterPbrToJson,
+  writeWaterPbrToParams,
+} from './water-pbr.js';
 
 function setLink(el: HTMLAnchorElement, href: string | undefined, text: string): void {
   el.textContent = href ? text : '';
@@ -11,20 +37,266 @@ function setLink(el: HTMLAnchorElement, href: string | undefined, text: string):
   el.style.display = href ? '' : 'none';
 }
 
+function populateSelect(
+  sel: HTMLSelectElement,
+  items: readonly PostEffectInfo[],
+  opts: { includeMixedOption?: boolean } = {},
+): void {
+  sel.replaceChildren();
+  for (const info of items) {
+    const o = document.createElement('option');
+    o.value = info.name;
+    o.textContent = info.name;
+    sel.appendChild(o);
+  }
+  if (opts.includeMixedOption) {
+    const mixed = document.createElement('option');
+    mixed.value = CUSTOM_EFFECT;
+    mixed.textContent = 'custom (mixed)';
+    mixed.hidden = true;
+    mixed.disabled = true;
+    sel.appendChild(mixed);
+  }
+}
+
+function loadSavedConfig(effects: readonly PostEffectInfo[]): FilterConfig | null {
+  try {
+    return parseFilterConfigFromJson(window.localStorage.getItem(FILTER_STORAGE_KEY), effects);
+  } catch {
+    return null;
+  }
+}
+
+function saveConfig(cfg: FilterConfig): void {
+  try {
+    if (hasAnyActiveFilter(cfg)) {
+      window.localStorage.setItem(FILTER_STORAGE_KEY, serializeFilterConfigToJson(cfg));
+    } else {
+      window.localStorage.removeItem(FILTER_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage failures (e.g. private browsing / quota).
+  }
+}
+
+function loadSavedWaterPbr(): string | null {
+  try {
+    return window.localStorage.getItem(WATER_PBR_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function saveWaterPbr(enabled: boolean): void {
+  try {
+    if (enabled) {
+      window.localStorage.setItem(WATER_PBR_STORAGE_KEY, serializeWaterPbrToJson(true));
+    } else {
+      window.localStorage.removeItem(WATER_PBR_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage failures (e.g. private browsing / quota).
+  }
+}
+
+interface PanelRefs {
+  root: HTMLElement;
+  resetBtn: HTMLButtonElement;
+  closeBtn: HTMLButtonElement;
+  screenSelect: HTMLSelectElement;
+  screenRow: HTMLElement;
+  allSelect: HTMLSelectElement;
+  allRow: HTMLElement;
+  catSelects: Map<ObjectCategoryId, HTMLSelectElement>;
+  catRows: Map<ObjectCategoryId, HTMLElement>;
+  /** Liquids / Water -> Realtime PBR toggle (off by default). */
+  waterPbrCheckbox: HTMLInputElement;
+}
+
+function buildFilterPanel(
+  root: HTMLElement,
+  screenEffects: readonly PostEffectInfo[],
+  surfaceEffects: readonly PostEffectInfo[],
+): PanelRefs {
+  root.replaceChildren();
+
+  // Header
+  const header = document.createElement('div');
+  header.className = 'fx-panel-header';
+  const title = document.createElement('span');
+  title.className = 'fx-panel-title';
+  title.textContent = 'Graphical Filters';
+  const actions = document.createElement('div');
+  actions.className = 'fx-panel-actions';
+  const resetBtn = document.createElement('button');
+  resetBtn.type = 'button';
+  resetBtn.id = 'fx-reset-btn';
+  resetBtn.className = 'fx-btn fx-btn-reset';
+  resetBtn.textContent = 'reset all';
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.id = 'fx-close-btn';
+  closeBtn.className = 'fx-btn fx-btn-close';
+  closeBtn.textContent = '\u00d7';
+  closeBtn.setAttribute('aria-label', 'Close filter panel');
+  actions.append(resetBtn, closeBtn);
+  header.append(title, actions);
+  root.appendChild(header);
+
+  // Section 1: Whole-Screen Post-Processing
+  const screenSection = document.createElement('section');
+  screenSection.className = 'fx-section';
+  screenSection.dataset.fxSection = 'screen';
+  const screenHeader = document.createElement('div');
+  screenHeader.className = 'fx-section-header';
+  const screenTitle = document.createElement('span');
+  screenTitle.className = 'fx-section-title';
+  screenTitle.textContent = 'Screen Effect';
+  const screenHint = document.createElement('span');
+  screenHint.className = 'fx-section-hint';
+  screenHint.textContent = 'whole viewport';
+  screenHeader.append(screenTitle, screenHint);
+
+  const screenRow = document.createElement('div');
+  screenRow.className = 'fx-row';
+  screenRow.dataset.fxTarget = 'screen';
+  const screenLabel = document.createElement('label');
+  screenLabel.className = 'fx-label';
+  screenLabel.htmlFor = 'fx-select-screen';
+  screenLabel.textContent = 'Display';
+  const screenControls = document.createElement('div');
+  screenControls.className = 'fx-controls';
+  const screenSelect = document.createElement('select');
+  screenSelect.id = 'fx-select-screen';
+  screenSelect.className = 'fx-select';
+  populateSelect(screenSelect, screenEffects);
+  screenControls.appendChild(screenSelect);
+  screenRow.append(screenLabel, screenControls);
+  screenSection.append(screenHeader, screenRow);
+  root.appendChild(screenSection);
+
+  // Section 2: Per-Object / Surface Effects
+  const objSection = document.createElement('section');
+  objSection.className = 'fx-section';
+  objSection.dataset.fxSection = 'objects';
+  const objHeader = document.createElement('div');
+  objHeader.className = 'fx-section-header';
+  const objTitle = document.createElement('span');
+  objTitle.className = 'fx-section-title';
+  objTitle.textContent = 'Per-Object / Surface Effects';
+  const objHint = document.createElement('span');
+  objHint.className = 'fx-section-hint';
+  objHint.textContent = 'by draw category';
+  objHeader.append(objTitle, objHint);
+
+  // "All Surfaces" preset row
+  const allRow = document.createElement('div');
+  allRow.className = 'fx-row fx-row-preset';
+  allRow.dataset.fxTarget = 'all';
+  const allLabel = document.createElement('label');
+  allLabel.className = 'fx-label';
+  allLabel.htmlFor = 'fx-select-all';
+  allLabel.textContent = 'All Surfaces';
+  const allControls = document.createElement('div');
+  allControls.className = 'fx-controls';
+  const allSelect = document.createElement('select');
+  allSelect.id = 'fx-select-all';
+  allSelect.className = 'fx-select';
+  populateSelect(allSelect, surfaceEffects, { includeMixedOption: true });
+  allControls.appendChild(allSelect);
+  allRow.append(allLabel, allControls);
+  objSection.append(objHeader, allRow);
+
+  // Grouped object category rows
+  const catSelects = new Map<ObjectCategoryId, HTMLSelectElement>();
+  const catRows = new Map<ObjectCategoryId, HTMLElement>();
+  let waterPbrCheckbox!: HTMLInputElement;
+
+  for (const grp of OBJECT_CATEGORY_GROUPS) {
+    const groupEl = document.createElement('div');
+    groupEl.className = 'fx-group';
+    groupEl.dataset.fxGroup = grp.id;
+    const groupLabel = document.createElement('div');
+    groupLabel.className = 'fx-group-label';
+    groupLabel.textContent = grp.label;
+    groupEl.appendChild(groupLabel);
+
+    for (const cat of OBJECT_CATEGORIES) {
+      if (cat.group !== grp.id) continue;
+      const row = document.createElement('div');
+      row.className = 'fx-row';
+      row.dataset.fxCategory = cat.id;
+
+      const label = document.createElement('label');
+      label.className = 'fx-label';
+      label.htmlFor = `fx-cat-${cat.id}`;
+      label.textContent = cat.label;
+
+      const controls = document.createElement('div');
+      controls.className = 'fx-controls';
+      const select = document.createElement('select');
+      select.id = `fx-cat-${cat.id}`;
+      select.className = 'fx-select';
+      select.dataset.fxCategory = cat.id;
+      populateSelect(select, surfaceEffects);
+      controls.appendChild(select);
+
+      row.append(label, controls);
+      groupEl.appendChild(row);
+      catSelects.set(cat.id, select);
+      catRows.set(cat.id, row);
+
+      // Liquids / Water gets an extra opt-in: realtime PBR shading on nukage,
+      // water, lava, blood & slime (off = classic flat animated texture).
+      if (cat.id === 'liquids') {
+        const extras = document.createElement('div');
+        extras.className = 'fx-row-extras';
+        extras.dataset.fxCategoryExtras = 'liquids';
+        const toggleLabel = document.createElement('label');
+        toggleLabel.className = 'fx-toggle';
+        waterPbrCheckbox = document.createElement('input');
+        waterPbrCheckbox.type = 'checkbox';
+        waterPbrCheckbox.id = 'fx-water-pbr';
+        const toggleText = document.createElement('span');
+        toggleText.textContent = 'Realtime PBR';
+        toggleLabel.append(waterPbrCheckbox, toggleText);
+        const hint = document.createElement('span');
+        hint.textContent = 'off = classic flat';
+        extras.append(toggleLabel, hint);
+        groupEl.appendChild(extras);
+      }
+    }
+
+    objSection.appendChild(groupEl);
+  }
+
+  root.appendChild(objSection);
+
+  return {
+    root, resetBtn, closeBtn, screenSelect, screenRow, allSelect, allRow, catSelects, catRows, waterPbrCheckbox,
+  };
+}
+
 export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProcessControl): void {
-  const sel = document.querySelector<HTMLSelectElement>('#pp')!;
+  const screenSel = document.querySelector<HTMLSelectElement>('#pp-screen');
+  const surfaceSel = document.querySelector<HTMLSelectElement>('#pp')!;
+  const filtersBtn = document.querySelector<HTMLButtonElement>('#filters-btn');
+  const filtersBadge = document.querySelector<HTMLElement>('#filters-badge');
+  const panelRoot = document.querySelector<HTMLElement>('#filter-panel');
   const srcEl = document.querySelector<HTMLAnchorElement>('#src')!;
   const authorEl = document.querySelector<HTMLAnchorElement>('#author')!;
   const licenseEl = document.querySelector<HTMLAnchorElement>('#license')!;
 
   const byName = new Map<string, PostEffectInfo>();
-  for (const info of pp.effects) {
-    byName.set(info.name, info); // in byName (so ?pp=<name> works) even when hidden
-    if (info.hidden) continue;   // ...but kept out of the dropdown
-    const o = document.createElement('option');
-    o.value = info.name; o.textContent = info.name;
-    sel.appendChild(o);
-  }
+  for (const info of pp.effects) byName.set(info.name, info);
+
+  const screenEffects = getScreenEffects(pp.effects);
+  const surfaceEffects = getSurfaceEffects(pp.effects);
+
+  if (screenSel) populateSelect(screenSel, screenEffects);
+  populateSelect(surfaceSel, surfaceEffects, { includeMixedOption: true });
+
+  const panel = panelRoot ? buildFilterPanel(panelRoot, screenEffects, surfaceEffects) : null;
 
   function showMeta(name: string): void {
     const info = byName.get(name);
@@ -33,25 +305,187 @@ export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProces
     setLink(licenseEl, info?.licenseUrl ?? (info?.license ? '#' : undefined), info?.license ?? '');
   }
 
-  function choose(name: string, updateUrl: boolean): void {
-    pp.setEffect(name);
-    sel.value = pp.current();
+  function setSelectValue(sel: HTMLSelectElement | null, value: string): void {
+    if (!sel) return;
+    // Allow hidden effects loaded via ?pp=<hidden> without crashing or dropping selection.
+    if (!Array.from(sel.options).some((o) => o.value === value)) {
+      const hiddenOpt = document.createElement('option');
+      hiddenOpt.value = value;
+      hiddenOpt.textContent = value;
+      hiddenOpt.hidden = true;
+      sel.appendChild(hiddenOpt);
+    }
+    sel.value = value;
+  }
+
+  function syncUrl(cfg: FilterConfig, waterPbr: boolean): void {
+    const q = writeFilterConfigToParams(new URLSearchParams(location.search), cfg, pp.effects);
+    writeWaterPbrToParams(q, waterPbr);
+    const qs = q.toString();
+    history.replaceState(null, '', location.pathname + (qs ? `?${qs}` : '') + location.hash);
+  }
+
+  function syncUI(opts: { persist?: boolean; updateUrl?: boolean; notifyEditor?: boolean } = {}): void {
+    const cfg = pp.getFilterConfig();
+    const waterPbr = pp.isWaterPbrEnabled();
+    const objSummary = summarizeObjectsFilter(cfg, pp.effects);
+    const activeObjCount = countActiveObjectFilters(cfg);
+    // Water PBR counts as one active per-object effect on the badge unless the
+    // Liquids row already carries a filter.
+    const badgeCount = activeObjCount + (waterPbr && cfg.objects.liquids === NONE_EFFECT ? 1 : 0);
+    const anyActive = hasAnyActiveFilter(cfg) || waterPbr;
+
+    setSelectValue(screenSel, cfg.screen);
+    setSelectValue(surfaceSel, objSummary);
+
+    if (panel) {
+      setSelectValue(panel.screenSelect, cfg.screen);
+      panel.screenRow.classList.toggle('is-active', cfg.screen !== NONE_EFFECT);
+
+      setSelectValue(panel.allSelect, objSummary);
+      panel.allRow.classList.toggle('is-active', objSummary !== NONE_EFFECT);
+
+      for (const cat of OBJECT_CATEGORIES) {
+        const val = cfg.objects[cat.id];
+        setSelectValue(panel.catSelects.get(cat.id) ?? null, val);
+        const rowActive = val !== NONE_EFFECT || (cat.id === 'liquids' && waterPbr);
+        panel.catRows.get(cat.id)?.classList.toggle('is-active', rowActive);
+      }
+
+      panel.waterPbrCheckbox.checked = waterPbr;
+      panel.resetBtn.disabled = !anyActive;
+    }
+
+    if (filtersBtn) {
+      filtersBtn.classList.toggle('has-active', badgeCount > 0);
+    }
+    if (filtersBadge) {
+      if (badgeCount > 0) {
+        filtersBadge.textContent = String(badgeCount);
+        filtersBadge.hidden = false;
+      } else {
+        filtersBadge.textContent = '0';
+        filtersBadge.hidden = true;
+      }
+    }
+
     showMeta(pp.current());
-    if (updateUrl) {
-      const q = new URLSearchParams(location.search);
-      q.set('pp', pp.current());
-      history.replaceState(null, '', `?${q.toString()}`);
+
+    if (opts.persist) {
+      saveConfig(cfg);
+      saveWaterPbr(waterPbr);
+    }
+    if (opts.updateUrl) syncUrl(cfg, waterPbr);
+    if (opts.notifyEditor) {
+      window.dispatchEvent(new CustomEvent('pp-filter-change', { detail: { effect: pp.current() } }));
     }
   }
 
-  const wanted = new URLSearchParams(location.search).get('pp');
-  choose(wanted && byName.has(wanted) ? wanted : pp.current(), false);
-  sel.addEventListener('change', () => { choose(sel.value, true); canvas.focus(); });
+  // Initial load: URL params take precedence over saved localStorage preferences;
+  // default is clean vanilla DOOM (all 'none', Water/Liquid Realtime PBR OFF —
+  // ?waterPbr=1 or a saved preference can opt in).
+  const initialConfig = hasFilterUrlParams(location.search)
+    ? parseFilterConfigFromSearch(location.search, pp.effects)
+    : (loadSavedConfig(pp.effects) ?? createDefaultFilterConfig());
+  pp.setFilterConfig(initialConfig);
+  pp.setWaterPbrEnabled(resolveInitialWaterPbr(location.search, loadSavedWaterPbr()));
+  syncUI();
 
-  // iMouse: device-pixel cursor + button, for mouse and touch alike.
-  // `touch-action: none` stops the browser claiming a finger DRAG as scroll/zoom
-  // (which fires pointercancel and cuts off pointermove); pointer capture keeps
-  // events flowing if the finger/cursor leaves the canvas.
+  // ---- Toolbar handlers ---------------------------------------------------
+
+  screenSel?.addEventListener('change', () => {
+    pp.setScreenEffect(screenSel.value);
+    syncUI({ persist: true, updateUrl: true, notifyEditor: true });
+    canvas.focus();
+  });
+
+  surfaceSel.addEventListener('change', () => {
+    if (surfaceSel.value === CUSTOM_EFFECT) return;
+    pp.setAllObjectEffects(surfaceSel.value);
+    syncUI({ persist: true, updateUrl: true, notifyEditor: true });
+    canvas.focus();
+  });
+
+  // ---- Expanded Per-Object Panel handlers ---------------------------------
+
+  function setPanelOpen(open: boolean): void {
+    if (!panel || !filtersBtn) return;
+    panel.root.hidden = !open;
+    filtersBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    filtersBtn.classList.toggle('is-open', open);
+  }
+
+  filtersBtn?.addEventListener('click', () => {
+    if (!panel) return;
+    setPanelOpen(panel.root.hidden);
+  });
+
+  if (panel) {
+    panel.closeBtn.addEventListener('click', () => {
+      setPanelOpen(false);
+      canvas.focus();
+    });
+
+    panel.resetBtn.addEventListener('click', () => {
+      pp.resetFilters();
+      pp.setWaterPbrEnabled(false);
+      syncUI({ persist: true, updateUrl: true, notifyEditor: true });
+      canvas.focus();
+    });
+
+    panel.screenSelect.addEventListener('change', () => {
+      pp.setScreenEffect(panel.screenSelect.value);
+      syncUI({ persist: true, updateUrl: true, notifyEditor: true });
+      canvas.focus();
+    });
+
+    panel.allSelect.addEventListener('change', () => {
+      if (panel.allSelect.value === CUSTOM_EFFECT) return;
+      pp.setAllObjectEffects(panel.allSelect.value);
+      syncUI({ persist: true, updateUrl: true, notifyEditor: true });
+      canvas.focus();
+    });
+
+    for (const cat of OBJECT_CATEGORIES) {
+      const sel = panel.catSelects.get(cat.id)!;
+      sel.addEventListener('change', () => {
+        pp.setObjectEffect(cat.id, sel.value);
+        syncUI({ persist: true, updateUrl: true, notifyEditor: true });
+        canvas.focus();
+      });
+    }
+
+    panel.waterPbrCheckbox.addEventListener('change', () => {
+      pp.setWaterPbrEnabled(panel.waterPbrCheckbox.checked);
+      syncUI({ persist: true, updateUrl: true });
+    });
+
+    // Keep dropdown keyboard navigation isolated from DOOM gameplay controls;
+    // Escape inside the panel closes it cleanly.
+    panel.root.addEventListener('keydown', (e) => {
+      if (e.code === 'Escape') {
+        setPanelOpen(false);
+        canvas.focus();
+      }
+      e.stopPropagation();
+    });
+
+    // Clicking the canvas to play / lock pointer dismisses the floating panel.
+    canvas.addEventListener('mousedown', () => {
+      if (!panel.root.hidden) setPanelOpen(false);
+    });
+  }
+
+  // Prevent arrow/space/enter keys inside toolbar controls from leaking into game input.
+  const toolbar = document.querySelector<HTMLElement>('#toolbar');
+  toolbar?.addEventListener('keydown', (e) => {
+    const t = e.target as HTMLElement | null;
+    if (t && (t.tagName === 'SELECT' || t.tagName === 'BUTTON' || t.tagName === 'INPUT')) {
+      e.stopPropagation();
+    }
+  });
+
+  // ---- iMouse: device-pixel cursor + button, for mouse and touch alike ----
   canvas.style.touchAction = 'none';
   const dpr = (): number => Math.min(window.devicePixelRatio, 2);
   let down = false;

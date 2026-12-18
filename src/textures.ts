@@ -125,6 +125,28 @@ export function loadTextures(wad: Wad): Map<string, Texture> {
   return out;
 }
 
+/**
+ * Lightweight header-only scan of TEXTURE1/TEXTURE2 returning each wall
+ * texture's height in map units. Used by the playsim (FloorType.RaiseToTexture,
+ * P_InitSwitchList) without decoding patch pixels.
+ */
+export function loadTextureHeights(wad: Wad): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const lumpName of ['TEXTURE1', 'TEXTURE2']) {
+    if (wad.checkNumForName(lumpName) < 0) continue;
+    const l = wad.lump(lumpName);
+    const v = new DataView(l.buffer, l.byteOffset, l.byteLength);
+    const numTextures = v.getInt32(0, true);
+    for (let i = 0; i < numTextures; i++) {
+      const ofs = v.getInt32(4 + i * 4, true);
+      const name = name8(l, ofs);
+      const height = v.getInt16(ofs + 14, true);
+      if (height > 0) out.set(name, height);
+    }
+  }
+  return out;
+}
+
 export interface TextureArray {
   texture: GPUTexture;
   /** Per-layer vec4f: size in .xy (the shader wraps against it), anchor in .zw. */

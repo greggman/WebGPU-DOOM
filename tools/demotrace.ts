@@ -28,7 +28,11 @@ const buf = readFileSync(WAD_PATH);
 const wad = new Wad(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer);
 
 const demo = readDemo(wad, which);
-const level = G_LoadLevel(wad, `E${demo.episode}M${demo.map}`);
+const level = G_LoadLevel(wad, `E${demo.episode}M${demo.map}`, demo.skill, {
+  fastMonsters: demo.fastParm,
+  respawnMonsters: demo.respawnParm,
+  noMonsters: demo.noMonsters,
+});
 const { player } = level;
 const mo = player.mo!;
 

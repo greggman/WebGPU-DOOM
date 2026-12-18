@@ -13,7 +13,7 @@ const BUTTONTIME = 35; // one second at 35 Hz (vanilla BUTTONTIME = TICRATE)
 type SlotKey = 'topTexture' | 'midTexture' | 'bottomTexture';
 const SLOTS: SlotKey[] = ['topTexture', 'midTexture', 'bottomTexture'];
 
-interface Button { side: SideDef; slot: SlotKey; restore: string; timer: number; x: number; y: number }
+interface Button { line: PLine; side: SideDef; slot: SlotKey; restore: string; timer: number; x: number; y: number }
 
 let pairs = new Map<string, string>(); // SW1x <-> SW2x, both directions
 let sideDefs: SideDef[] = [];
@@ -34,11 +34,31 @@ export function P_InitSwitchList(names: Set<string>, sides: SideDef[]): void {
   geoDirty = false;
 }
 
+/** P_StartButton: schedule a repeatable switch to flip back, deduplicated per
+ *  line so rapidly double-pressing an SR switch cannot stack timers and lock it
+ *  in its SW2* texture. */
+export function P_StartButton(
+  line: PLine,
+  side: SideDef,
+  slot: SlotKey,
+  restore: string,
+  time: number,
+  x: number,
+  y: number,
+): void {
+  for (const b of buttons) {
+    if (b.timer > 0 && b.line === line) return;
+  }
+  buttons.push({ line, side, slot, restore, timer: time, x, y });
+}
+
 /** Flip whichever of the front side's textures is a switch. Repeatable lines get
  *  a timer to flip back. `special` is the ORIGINAL line special (the exit switch
- *  clicks with a distinct sound). No-op on non-switch walls, so it's safe to call
- *  for every used line. */
-export function P_ChangeSwitchTexture(line: PLine, useAgain: boolean, special: number): void {
+ *  clicks with a distinct sound). Non-repeatable lines always have their special
+ *  cleared (matching p_switch.c). No-op on non-switch wall textures. */
+export function P_ChangeSwitchTexture(line: PLine, useAgain: boolean, special = line.special): void {
+  if (!useAgain) line.special = 0;
+
   const side = sideDefs[line.sideNum[0]];
   if (!side) return;
   const x = (line.v1x + line.v2x) >> 1, y = (line.v1y + line.v2y) >> 1;
@@ -46,13 +66,22 @@ export function P_ChangeSwitchTexture(line: PLine, useAgain: boolean, special: n
   for (const slot of SLOTS) {
     const alt = pairs.get(side[slot]);
     if (alt === undefined) continue;
+    if (useAgain && buttons.some((b) => b.timer > 0 && b.line === line)) {
+      S_StartSoundAt(x, y, sound);
+      return;
+    }
     const was = side[slot];
     side[slot] = alt;
     geoDirty = true;
     S_StartSoundAt(x, y, sound);
-    if (useAgain) buttons.push({ side, slot, restore: was, timer: BUTTONTIME, x, y });
+    if (useAgain) P_StartButton(line, side, slot, was, BUTTONTIME, x, y);
     return;
   }
+}
+
+/** Number of active repeatable-switch restore timers (for tests). */
+export function P_ActiveButtonCount(): number {
+  return buttons.length;
 }
 
 /** P_UpdateButtons: flip repeatable switches back to their "off" texture. */

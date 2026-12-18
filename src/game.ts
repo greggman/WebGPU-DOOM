@@ -16,7 +16,7 @@ import { S_ChangeMusic } from './s_sound.js';
 import { createAudio } from './sound.js';
 import { buildStatusBar, pspriteLump, drawText } from './st_stuff.js';
 import { Menu } from './m_menu.js';
-import { G_LoadLevel } from './g_level.js';
+import { G_LoadLevel, type LevelOptions } from './g_level.js';
 import { P_InitSwitchList, P_ConsumeGeoDirty } from './p_switch.js';
 import { M_CheatKey, type CheatEnv } from './m_cheat.js';
 import { AM_Reveal } from './automap.js';
@@ -117,20 +117,8 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
    * player's inventory from the previous level — DOOM keeps weapons, ammo,
    * health and armour between levels; only keys and position reset.
    */
-  function loadLevel(mapName: string, skill: number, carry?: PPlayer): LevelState {
-    const level = G_LoadLevel(wad, mapName, skill);
-    if (carry) {
-      const p = level.player;
-      p.health = carry.health;
-      p.armorPoints = carry.armorPoints;
-      p.armorType = carry.armorType;
-      p.ammo = [...carry.ammo];
-      p.maxAmmo = [...carry.maxAmmo];
-      p.weaponOwned = [...carry.weaponOwned];
-      p.readyWeapon = carry.readyWeapon;
-      p.backpack = carry.backpack;
-      if (p.mo) p.mo.health = carry.health;
-    }
+  function loadLevel(mapName: string, skill: number, carry?: PPlayer, opts: LevelOptions = {}): LevelState {
+    const level = G_LoadLevel(wad, mapName, skill, carry, opts);
 
     const geo = buildLevelGeometry(wad, level.map, wallTex, surfaceMeta);
     // Switch textures use the WAD's SW1/SW2 pairs; they mutate these sidedefs.
@@ -211,7 +199,11 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   function playDemo(n: number): void {
     demo = readDemo(wad, `DEMO${n}`);
     demoTic = 0;
-    swap(loadLevel(`E${demo.episode}M${demo.map}`, demo.skill));
+    swap(loadLevel(`E${demo.episode}M${demo.map}`, demo.skill, undefined, {
+      fastMonsters: demo.fastParm,
+      respawnMonsters: demo.respawnParm,
+      noMonsters: demo.noMonsters,
+    }));
     mode = 'attract';
   }
   function advanceDemo(): void {
@@ -305,16 +297,18 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
         let n = 0;
         for (const sec of cur.level.sim.sectors) {
           for (let m = sec.thingList; m; m = m.snext) {
-            if ((m.flags & MF.MF_COUNTKILL) && m.health > 0) { P_KillMobj(null, m); n++; }
+            if ((m.flags & MF.MF_COUNTKILL) && m.health > 0) { m.health = 0; P_KillMobj(null, m); n++; }
           }
         }
         consoleLog.push(`killed ${n} monsters`);
         break;
       }
-      case 'skill':
-        skill = Math.max(0, Math.min(4, parseInt(arg ?? '2', 10)));
+      case 'skill': {
+        const parsed = parseInt(arg ?? '2', 10);
+        skill = Number.isNaN(parsed) ? 2 : Math.max(0, Math.min(4, parsed));
         consoleLog.push(`skill = ${skill} (applies on next level load)`);
         break;
+      }
       case 'freecam': {
         const mo = p.mo;
         if (mo) {
@@ -379,6 +373,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     },
     music: (name) => S_ChangeMusic(name, true),
     revealMap: () => renderer.automap.cheatCycle(),
+    skill: () => skill,
   };
 
   // Keys typed into a text field — the post-process shader editor's CodeMirror
@@ -402,6 +397,9 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       return;
     }
 
+    // Ignore held-key auto-repeat while a modal menu confirmation prompt is open
+    // (e.g. holding Space to pick Nightmare! shouldn't immediately dismiss Y/N).
+    if (menu.messageText !== null && e.repeat) { e.preventDefault(); return; }
     // The menu eats keys while open (and Esc opens it). Gameplay never sees them.
     if (menu.key(e.code)) { e.preventDefault(); return; }
     // Any key during the title/attract loop brings up the menu (DOOM's behaviour).
@@ -817,7 +815,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
 
     // Menu over everything.
     menu.tick();
-    renderer.drawHud(menu.build(), 0);
+    renderer.drawHud(menu.build(renderer.patchOf), 0);
 
     // Console on top of the menu.
     if (consoleOpen) {

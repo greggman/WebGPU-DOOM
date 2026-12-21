@@ -65,10 +65,16 @@ import { updateAnimTranslation } from './p_anim.js';
 import { FRACUNIT } from './m_fixed.js';
 import { SPRITE_FLOATS, type Renderer } from './renderer.js';
 import { SID_WEAPON } from './spriteid.js';
-import { createRenderPackController, renderPackRegistry, type RenderPack } from './render-packs.js';
+import { createRenderPackController, isChristmasRenderPack, renderPackRegistry, type RenderPack } from './render-packs.js';
 import { wireRenderPackSelector } from './render-pack-ui.js';
 import { MAX_PBR_LIGHTS } from './pbr.js';
 import { collectPbrLights } from './pbr-lights.js';
+import {
+  parseHolidayGreetingFromSearch,
+  renderDoomGreetingCanvas,
+  resolveHolidayBannerState,
+  sanitizeHolidayGreeting,
+} from './christmas-greeting.js';
 
 declare let Stats: any;
 const stats = new Stats();
@@ -92,6 +98,28 @@ const norm = (v: number[]): number[] => {
 export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Renderer): Promise<void> {
   const freeCam = createFreeCamera();
   const renderPacks = createRenderPackController(renderer, renderPackRegistry);
+  const parsedGreeting = parseHolidayGreetingFromSearch(location.search);
+  let customHolidayGreeting: string | null = parsedGreeting.greeting;
+  let holidayBannerActive = false;
+  let lastBannerKey = '';
+  function syncHolidayVisuals(): void {
+    const pack = renderPacks.activePack;
+    const isXmas = isChristmasRenderPack(pack);
+    const retroStyle = Boolean(pack.holiday?.retroStyle ?? (pack.textures?.scale === 1));
+    renderer.setChristmasMode?.(isXmas, retroStyle);
+    const banner = resolveHolidayBannerState(isXmas && (pack.holiday?.menuGreeting ?? true), customHolidayGreeting);
+    holidayBannerActive = banner.visible;
+    const nextKey = banner.visible ? `${banner.text}|${retroStyle ? 'retro' : 'upscaled'}` : '';
+    if (nextKey !== lastBannerKey) {
+      lastBannerKey = nextKey;
+      if (banner.visible && typeof document !== 'undefined') {
+        const bannerCanvas = renderDoomGreetingCanvas(banner.text, retroStyle ? 'retro' : 'upscaled');
+        renderer.setHolidayBanner?.(bannerCanvas, retroStyle);
+      } else {
+        renderer.setHolidayBanner?.(null, false);
+      }
+    }
+  }
   const pbrLightPosRad = new Float32Array(MAX_PBR_LIGHTS * 4);
   const pbrLightColInt = new Float32Array(MAX_PBR_LIGHTS * 4);
   const wallTex = loadTextures(wad);
@@ -374,6 +402,13 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
         consoleLog.push(`loading render pack ${match.label}...`);
         break;
       }
+      case 'greeting': {
+        const rawGreeting = raw.trim().slice(verb.length).trim();
+        customHolidayGreeting = rawGreeting ? sanitizeHolidayGreeting(rawGreeting) : null;
+        syncHolidayVisuals();
+        consoleLog.push(customHolidayGreeting ? `holiday greeting: ${customHolidayGreeting}` : 'holiday greeting reset to default');
+        break;
+      }
       default:
         consoleLog.push(`unknown: ${verb}`);
     }
@@ -506,6 +541,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       clearInput();
       releasePointerLock();
     },
+    useHolidayBanner: () => holidayBannerActive,
   }, loadOptions());
 
   controlsUi = wireControlsUI(canvas, {
@@ -1130,8 +1166,16 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       eye, right, up, fwd, layout.tanHalfX, layout.tanHalfY, layout.viewOffsetY, layout.viewScaleY,
     );
     // Realtime PBR Render Packs: gather the nearest dynamic point lights (muzzle
-    // flashes, projectiles, glowing props, sector light) for Cook-Torrance shading.
+    // flashes, projectiles, glowing props, sector light, and holiday wall strands).
     if (renderer.pbr?.enabled && renderer.setPbrLighting && (mode === 'play' || mode === 'attract')) {
+      const christmasPbr = isChristmasRenderPack(renderPacks.activePack)
+        ? {
+            strandLights: (renderPacks.activePack.holiday?.wallLights ?? true)
+              ? cur.geo.christmas.wallLights.strandLights
+              : undefined,
+            holidayMonsters: true,
+          }
+        : undefined;
       const lightCount = collectPbrLights(
         sim,
         player,
@@ -1141,6 +1185,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
         now * 0.001,
         pbrLightPosRad,
         pbrLightColInt,
+        christmasPbr,
       );
       renderer.setPbrLighting(
         eye,
@@ -1218,6 +1263,15 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
           renderer.drawSky(drawMvp, right, up, fwd, drawTanHalfX, drawTanHalfY, cur.geo.skyLayer, pal);
         }
         if (opaqueCount + fuzzCount > 0) renderer.drawSprites(instances, opaqueCount, fuzzCount, right, P_LevelTime());
+
+        // Christmas Render Packs: 3D hanging wall light strands + outdoor F_SKY1 snowfall.
+        if (isChristmasRenderPack(renderPacks.activePack) && renderer.drawChristmasEffects) {
+          renderer.drawChristmasEffects(drawMvp, right, up, now * 0.001, {
+            wallLights: renderPacks.activePack.holiday?.wallLights ?? true,
+            outdoorSnow: renderPacks.activePack.holiday?.outdoorSnow ?? true,
+            retroStyle: renderPacks.activePack.holiday?.retroStyle ?? false,
+          });
+        }
 
         // The player's weapon: both overlays (gun, then flash) at their psprite
         // position with vanilla's -16 status-bar offset, STBAR clipping,
@@ -1315,9 +1369,11 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
 
   // Pause & Render Pack controls. Always exposed (not ?dev-gated), since
   // pausing or switching visual Render Packs is a normal user action.
+  renderPacks.onChange(() => syncHolidayVisuals());
   wireRenderPackSelector(canvas, renderPacks, (msg) => {
     if (messagesEnabled && mode === 'play') { hudMsg = msg; hudMsgTimer = HUD_MSG_MS; }
   });
+  syncHolidayVisuals();
 
   (globalThis as Record<string, unknown>).__game = {
     togglePause(): boolean { return pause.toggleToolbarPause(performance.now()); },
@@ -1329,6 +1385,14 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       return renderPacks.list().map(({ id, label, description }) => ({ id, label, description }));
     },
     renderPackStatus(): string { return renderPacks.status; },
+    isChristmasPackActive(): boolean { return isChristmasRenderPack(renderPacks.activePack); },
+    getHolidayGreeting(): string | null { return customHolidayGreeting; },
+    setHolidayGreeting(raw: string | null): string | null {
+      customHolidayGreeting = raw ? sanitizeHolidayGreeting(raw) : null;
+      syncHolidayVisuals();
+      return customHolidayGreeting;
+    },
+    isHolidayBannerActive(): boolean { return holidayBannerActive; },
     isWaterPbrEnabled(): boolean {
       return renderer.postProcess
         ? renderer.postProcess.isWaterPbrEnabled()

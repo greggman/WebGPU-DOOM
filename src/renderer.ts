@@ -145,6 +145,21 @@ export interface Renderer {
     extraLight?: number,
   ): void;
 
+  /** Toggle festive holiday shader hints (e.g. Spectre festive shimmer) for Christmas Render Packs. */
+  setChristmasMode?(enabled: boolean, retroStyle?: boolean): void;
+
+  /** Upload (or clear) the dynamically rendered DOOM-styled holiday menu greeting canvas. */
+  setHolidayBanner?(canvas: HTMLCanvasElement | null, nearestFilter?: boolean): void;
+
+  /** Draw 3D Christmas wall string lights & outdoor F_SKY1 falling snow (no-op when disabled). */
+  drawChristmasEffects?(
+    mvp: Float32Array,
+    cameraRight: readonly number[],
+    cameraUp: readonly number[],
+    timeSec: number,
+    opts?: { wallLights?: boolean; outdoorSnow?: boolean; retroStyle?: boolean },
+  ): void;
+
   /** Atlas layer for a sprite lump name, or undefined if absent. */
   spriteLayerOf(name: string): number | undefined;
   /** Sync the drawing buffer to the canvas/DPR. */

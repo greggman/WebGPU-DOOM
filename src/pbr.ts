@@ -68,6 +68,8 @@ export interface PbrManifest {
 export interface PbrConfig {
   enabled: boolean;
   manifestUrl?: string;
+  /** Optional delta/overlay PBR manifest URL whose normal/ORM/emissive maps override base entries. */
+  overlayManifestUrl?: string;
 }
 
 /** Public PBR control seam exposed on Renderer (driven by RenderPackController). */
@@ -221,7 +223,7 @@ export class PbrPackLoader {
    * resolved by the caller (null = fetch the file individually); when omitted it
    * is looked up here.
    */
-  private loadFileBitmap(file: string, category: PbrCategory, bundle?: TextureBundle | null): Promise<ImageBitmap | null> {
+  loadFileBitmap(file: string, category: PbrCategory, bundle?: TextureBundle | null): Promise<ImageBitmap | null> {
     let p = this.bitmapCache.get(file);
     if (!p) {
       p = (async () => {
@@ -346,6 +348,130 @@ export class PbrPackLoader {
       emissiveCount: hasEmissiveLayers.size,
     };
   }
+}
+
+/**
+ * Load & pack PBR normal/ORM/emissive atlases from a base PbrPackLoader layered
+ * with an optional delta/overlay PbrPackLoader (reusing the cached base bundles
+ * so switching e.g. Retro PBR -> Christmas Retro PBR never re-fetches base maps).
+ */
+export async function loadAndPackPbrLayered(
+  layerCount: number,
+  requests: PbrAssetRequest[],
+  baseLoader: PbrPackLoader,
+  overlayLoader: PbrPackLoader | null,
+  concurrency = 16,
+): Promise<PbrPackedAssets | null> {
+  if (!overlayLoader) {
+    return baseLoader.loadAndPack(layerCount, requests, concurrency);
+  }
+  const [baseManifest, overlayManifest] = await Promise.all([
+    baseLoader.loadManifest(),
+    overlayLoader.loadManifest(),
+  ]);
+  if (!baseManifest || !overlayManifest) return null;
+
+  const baseCats = new Set<PbrCategory>();
+  const overlayCats = new Set<PbrCategory>();
+  for (const req of requests) {
+    const upper = req.name.toUpperCase();
+    if (overlayManifest.categories[req.category]?.[upper]) {
+      overlayCats.add(req.category);
+    } else if (baseManifest.categories[req.category]?.[upper]) {
+      baseCats.add(req.category);
+    }
+  }
+
+  const [baseBundles, overlayBundles] = await Promise.all([
+    baseCats.size > 0
+      ? Promise.all([...baseCats].map(async (c) => [c, await baseLoader.loadBundle(c)] as const)).then((p) => new Map(p))
+      : Promise.resolve(new Map<PbrCategory, TextureBundle | null>()),
+    overlayCats.size > 0
+      ? Promise.all([...overlayCats].map(async (c) => [c, await overlayLoader.loadBundle(c)] as const)).then((p) => new Map(p))
+      : Promise.resolve(new Map<PbrCategory, TextureBundle | null>()),
+  ]);
+
+  const normalBitmaps = new Map<number, ImageBitmap>();
+  const ormBitmaps = new Map<number, ImageBitmap>();
+  const emissiveBitmaps = new Map<number, ImageBitmap>();
+  const items: PackItem[] = [];
+  const hasEmissiveLayers = new Set<number>();
+  const hasHudShadeLayers = new Set<number>();
+  const hasLiquidLayers = new Set<number>();
+  let cursor = 0;
+
+  const worker = async (): Promise<void> => {
+    while (cursor < requests.length) {
+      const req = requests[cursor++];
+      const upper = req.name.toUpperCase();
+      const overlayEntry = overlayManifest.categories[req.category]?.[upper];
+      const baseEntry = baseManifest.categories[req.category]?.[upper];
+      const useOverlay = Boolean(overlayEntry);
+      const entry = overlayEntry ?? baseEntry;
+      if (!entry) continue;
+
+      const activeLoader = useOverlay ? overlayLoader : baseLoader;
+      const bundle = (useOverlay ? overlayBundles : baseBundles).get(req.category) ?? null;
+
+      let [nrmBmp, ormBmp, emiBmp] = await Promise.all([
+        activeLoader.loadFileBitmap(entry.normal, req.category, bundle),
+        activeLoader.loadFileBitmap(entry.orm, req.category, bundle),
+        entry.emissive ? activeLoader.loadFileBitmap(entry.emissive, req.category, bundle) : Promise.resolve(null),
+      ]);
+      // Fall back to base entry if an overlay tile failed to decode
+      if ((!nrmBmp || !ormBmp) && useOverlay && baseEntry) {
+        const fbBundle = baseBundles.get(req.category) ?? await baseLoader.loadBundle(req.category);
+        [nrmBmp, ormBmp, emiBmp] = await Promise.all([
+          baseLoader.loadFileBitmap(baseEntry.normal, req.category, fbBundle),
+          baseLoader.loadFileBitmap(baseEntry.orm, req.category, fbBundle),
+          baseEntry.emissive ? baseLoader.loadFileBitmap(baseEntry.emissive, req.category, fbBundle) : Promise.resolve(null),
+        ]);
+      }
+      if (!nrmBmp || !ormBmp) continue;
+
+      normalBitmaps.set(req.layer, nrmBmp);
+      ormBitmaps.set(req.layer, ormBmp);
+      if (emiBmp) {
+        emissiveBitmaps.set(req.layer, emiBmp);
+        hasEmissiveLayers.add(req.layer);
+      }
+      if (req.hudShade) hasHudShadeLayers.add(req.layer);
+      if (req.liquid) hasLiquidLayers.add(req.layer);
+      items.push({
+        layer: req.layer,
+        width: nrmBmp.width,
+        height: nrmBmp.height,
+        tiling: entry.tiling,
+        masked: entry.masked,
+        skyWrapX: req.skyWrapX,
+      });
+    }
+  };
+
+  const workers: Promise<void>[] = [];
+  const n = Math.min(concurrency, Math.max(1, requests.length));
+  for (let i = 0; i < n; i++) workers.push(worker());
+  await Promise.all(workers);
+
+  const layout = packAtlasSlots(layerCount, items);
+  for (const layer of hasEmissiveLayers) {
+    if (layer >= 0 && layer < layerCount) layout.infoData[layer * HD_ENTRY_FLOATS + 5] |= PBR_FLAG_EMISSIVE;
+  }
+  for (const layer of hasHudShadeLayers) {
+    if (layer >= 0 && layer < layerCount) layout.infoData[layer * HD_ENTRY_FLOATS + 5] |= PBR_FLAG_HUD_SHADE;
+  }
+  for (const layer of hasLiquidLayers) {
+    if (layer >= 0 && layer < layerCount) layout.infoData[layer * HD_ENTRY_FLOATS + 5] |= PBR_FLAG_LIQUID;
+  }
+
+  return {
+    layout,
+    normalBitmaps,
+    ormBitmaps,
+    emissiveBitmaps,
+    loadedCount: items.length,
+    emissiveCount: hasEmissiveLayers.size,
+  };
 }
 
 // ---- Shared WGSL / GLSL Cook-Torrance GGX PBR Shading Helpers ---------------

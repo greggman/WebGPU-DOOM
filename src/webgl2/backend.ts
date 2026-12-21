@@ -27,12 +27,15 @@ import { VIRT_W, VIRT_H, clipHudQuad } from '../view.js';
 import { isLiquidFlat } from '../surfaceid.js';
 import {
   ATLAS_MIP_LEVELS,
+  DEFAULT_MANIFEST_URL,
   createEmptyHdInfo,
   GLSL_DOOM_SHADE_HELPERS,
+  loadAndPackUpscaledLayered,
   renderAtlasPages,
   UpscaledPackLoader,
   type AssetRequest,
   type PackedAtlasLayout,
+  type UpscaledConfig,
   type UpscaledControl,
   type UpscaledStatus,
 } from '../upscaled.js';
@@ -42,12 +45,25 @@ import {
   GLSL_PBR_SHADE_HELPERS,
   MAX_PBR_LIGHTS,
   PbrPackLoader,
+  loadAndPackPbrLayered,
   type PbrAssetRequest,
   type PbrConfig,
   type PbrControl,
   type PbrManifest,
   type PbrStatus,
 } from '../pbr.js';
+import {
+  CHRISTMAS_HALO_STRIDE,
+  CHRISTMAS_SNOW_STRIDE,
+  CHRISTMAS_WIRE_STRIDE,
+  GLSL_CHRISTMAS_HALO_FS,
+  GLSL_CHRISTMAS_HALO_VS,
+  GLSL_CHRISTMAS_SNOW_FS,
+  GLSL_CHRISTMAS_SNOW_VS,
+  GLSL_CHRISTMAS_WIRE_FS,
+  GLSL_CHRISTMAS_WIRE_VS,
+} from '../christmas.js';
+import { HOLIDAY_BANNER_PATCH_NAME, createHolidayBannerPlaceholderPatch } from '../christmas-greeting.js';
 
 // ---- shaders --------------------------------------------------------------
 
@@ -208,13 +224,23 @@ precision highp float;
 layout(location=0) in vec3 a_pos; layout(location=1) in float a_layer;
 layout(location=2) in float a_flip; layout(location=3) in float a_light;
 uniform mat4 u_mvp; uniform vec3 u_camRight; uniform sampler2D u_texInfo;
+uniform sampler2D u_hdInfo; uniform int u_useUpscaled;
 out vec2 v_uv; flat out float v_light; out float v_depth; flat out int v_layer;
 out vec3 v_wpos; flat out int v_mirror; flat out int v_fullbright;
 ${gb ? 'flat out vec3 v_nrm; flat out int v_meta; flat out int v_type;' : ''}
 void main(){
-  vec4 info=texelFetch(u_texInfo,ivec2(int(a_layer),0),0);
+  int layer = int(a_layer);
+  vec4 info=texelFetch(u_texInfo,ivec2(layer,0),0);
   vec2 size=info.xy; float leftOff=info.z, topOff=info.w;
-  float top=a_pos.y+topOff, bottom=top-size.y, left=-leftOff, right=left+size.x;
+  float extraTop = 0.0;
+  if(u_useUpscaled != 0 && size.x > 0.0) {
+    vec4 hdMeta = texelFetch(u_hdInfo, ivec2(layer * 2 + 1, 0), 0);
+    if(hdMeta.x >= 0.0) {
+      float scaleX = hdMeta.z / size.x;
+      if(scaleX > 0.0) extraTop = max(0.0, hdMeta.w / scaleX - size.y);
+    }
+  }
+  float top=a_pos.y+topOff+extraTop, bottom=a_pos.y+topOff-size.y, left=-leftOff, right=left+size.x;
   ivec2 corners[6]=ivec2[6](ivec2(0,0),ivec2(1,0),ivec2(1,1),ivec2(0,0),ivec2(1,1),ivec2(0,1));
   ivec2 cs=corners[gl_VertexID];
   int flags=int(a_flip);
@@ -223,7 +249,7 @@ void main(){
   float x=cs.x==1?right:left; float y=cs.y==1?bottom:top;
   vec3 world=vec3(a_pos.x,0.0,a_pos.z)+u_camRight*x+vec3(0.0,y,0.0);
   vec4 c=u_mvp*vec4(world,1.0); gl_Position=c;
-  v_uv=uv; v_light=a_light; v_depth=c.w; v_layer=int(a_layer);
+  v_uv=uv; v_light=a_light; v_depth=c.w; v_layer=layer;
   v_wpos=world; v_mirror=flags&1; v_fullbright=(a_light<0.0)?1:0;
   ${gb ? 'v_nrm=normalize(cross(u_camRight, vec3(0.0,1.0,0.0))); v_meta=((flags>>2)&7) | ((flags&1)<<3) | (((flags>>5)&7)<<4); v_type=(flags>>8)&255;' : ''}  // unit normal; category/type/flip -> rgba16uint meta
 }`;
@@ -309,18 +335,30 @@ void main(){
 }`;
 
 const SPRITE_FUZZ_FS = (gb: boolean): string => `#version 300 es
-precision highp float; precision highp int; precision highp usampler2DArray;
+precision highp float; precision highp int; precision highp usampler2DArray; precision highp sampler2DArray;
 uniform highp usampler2DArray u_atlas; uniform sampler2D u_texInfo;
 uniform sampler2D u_fuzzBg; uniform int u_fuzzTick;
+uniform sampler2DArray u_hdAtlas; uniform sampler2D u_hdInfo; uniform int u_useUpscaled;
+uniform int u_holidayMode;
 in vec2 v_uv; flat in float v_light; in float v_depth; flat in int v_layer; ${gbDecl(gb)}
 ${gb ? 'flat in vec3 v_nrm; flat in int v_meta; flat in int v_type;' : ''}
 const int FUZZ_DY[50] = int[50](${FUZZ_DY.join(', ')});
 const float FUZZ_DARKEN[50] = float[50](${FUZZ_DARKEN.join(', ')});
 void main(){
-  vec2 size=texelFetch(u_texInfo,ivec2(v_layer,0),0).xy;
-  ivec2 texel=ivec2(clamp(v_uv*size,vec2(0.0),size-vec2(1.0)));
-  uvec2 idx=texelFetch(u_atlas,ivec3(texel,v_layer),0).rg;
-  if(idx.g==0u) discard;
+  vec2 duvdx = dFdx(v_uv), duvdy = dFdy(v_uv);
+  vec4 hdRect = texelFetch(u_hdInfo, ivec2(v_layer * 2, 0), 0);
+  vec4 hdMeta = texelFetch(u_hdInfo, ivec2(v_layer * 2 + 1, 0), 0);
+  if(u_useUpscaled != 0 && hdMeta.x >= 0.0) {
+    vec2 halfTexel = vec2(0.5) / max(hdMeta.zw, vec2(1.0));
+    vec2 sampleUV = hdRect.xy + clamp(v_uv, halfTexel, vec2(1.0) - halfTexel) * hdRect.zw;
+    vec4 hdTex = textureGrad(u_hdAtlas, vec3(sampleUV, hdMeta.x), duvdx * hdRect.zw, duvdy * hdRect.zw);
+    if(hdTex.a < 0.5) discard;
+  } else {
+    vec2 size=texelFetch(u_texInfo,ivec2(v_layer,0),0).xy;
+    ivec2 texel=ivec2(clamp(v_uv*size,vec2(0.0),size-vec2(1.0)));
+    uvec2 idx=texelFetch(u_atlas,ivec3(texel,v_layer),0).rg;
+    if(idx.g==0u) discard;
+  }
   ivec2 texSize=textureSize(u_fuzzBg,0);
   float cellSize=max(1.0,float(texSize.y)/200.0);
   uint vx=uint(max(0.0,gl_FragCoord.x)/cellSize);
@@ -332,8 +370,44 @@ void main(){
   int px=clamp(int(gl_FragCoord.x),0,texSize.x-1);
   int py=clamp(int(gl_FragCoord.y)-dyPx,0,texSize.y-1);
   vec3 bg=texelFetch(u_fuzzBg,ivec2(px,py),0).rgb;
-  fragColor=vec4(bg*FUZZ_DARKEN[fuzzIdx],1.0);
+  vec3 rgb=bg*FUZZ_DARKEN[fuzzIdx];
+  if(u_holidayMode != 0) {
+    float spark = float((colHash ^ (vy * 2654435761u)) & 255u) / 255.0;
+    vec3 tint = spark < 0.33 ? vec3(0.32, 0.44, 0.56) : (spark > 0.66 ? vec3(0.48, 0.14, 0.16) : vec3(0.18, 0.42, 0.24));
+    rgb = clamp(rgb + tint * (0.20 + 0.22 * spark), vec3(0.0), vec3(1.0));
+  }
+  fragColor=vec4(rgb,1.0);
   ${gb ? 'o_nd=vec4(v_nrm, v_depth); o_meta=uvec4(uvec2(clamp(v_uv,0.0,1.0)*65535.0), uint(v_type), uint(v_meta));' : ''}
+}`;
+
+const BANNER_VS = `#version 300 es
+precision highp float;
+uniform vec4 u_rect;
+uniform vec2 u_hudScale;
+out vec2 v_uv;
+void main() {
+  vec2 corners[6] = vec2[6](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,0), vec2(1,1), vec2(0,1));
+  vec2 c = corners[gl_VertexID];
+  vec2 px = u_rect.xy + c * u_rect.zw;
+  vec2 ndc = vec2((px.x / ${VIRT_W}.0 * 2.0 - 1.0) * u_hudScale.x, (1.0 - px.y / ${VIRT_H}.0 * 2.0) * u_hudScale.y);
+  gl_Position = vec4(ndc, 0.0, 1.0);
+  v_uv = c;
+}`;
+
+const BANNER_FS = (gb: boolean): string => `#version 300 es
+precision highp float; precision highp int;
+uniform sampler2D u_bannerTex;
+uniform int u_palRow;
+uniform int u_cutoutOnly;
+in vec2 v_uv;
+${gbDecl(gb)}
+${GLSL_DOOM_SHADE_HELPERS}
+void main() {
+  vec4 tex = texture(u_bannerTex, v_uv);
+  if (tex.a < (u_cutoutOnly != 0 ? 0.35 : 0.02)) discard;
+  vec3 rgb = applyDoomPaletteTint(tex.rgb, u_palRow);
+  fragColor = vec4(rgb, u_cutoutOnly != 0 ? 1.0 : tex.a);
+  ${gb ? `o_nd = vec4(0.0, 0.0, 0.0, 0.0); o_meta = uvec4(uvec2(v_uv * 65535.0), 0u, ${SID_HUD}u);` : ''}
 }`;
 
 const HUD_VS = `#version 300 es
@@ -440,8 +514,26 @@ void main(){
 
 // ---- backend --------------------------------------------------------------
 
+interface HdGlSet {
+  key: string;
+  spriteTex: WebGLTexture | null;
+  spriteInfo: Float32Array<ArrayBuffer>;
+  hudTex: WebGLTexture | null;
+  hudInfo: Float32Array<ArrayBuffer>;
+  hasWorldAssets: boolean;
+}
+
+interface HdGlCache {
+  key: string;
+  baseUrl: string | null;
+  overlayUrl: string | null;
+  nearestFilter: boolean;
+  sharedSet: HdGlSet | null;
+  sharedPromise: Promise<boolean> | null;
+}
+
 interface PbrGlSet {
-  manifestUrl: string;
+  key: string;
   normalTex: WebGLTexture;
   ormTex: WebGLTexture;
   emiTex: WebGLTexture;
@@ -449,7 +541,9 @@ interface PbrGlSet {
 }
 
 interface PbrGlCache {
-  loader: PbrPackLoader;
+  key: string;
+  baseUrl: string;
+  overlayUrl: string | null;
   spriteSet: PbrGlSet | null;
   hudSet: PbrGlSet | null;
   sharedPromise: Promise<boolean> | null;
@@ -486,6 +580,10 @@ export function createWebGL2Backend(
   const spriteProg = createProgram(gl, SPRITE_VS(gb), SPRITE_FS(gb));
   const spriteFuzzProg = createProgram(gl, SPRITE_VS(gb), SPRITE_FUZZ_FS(gb));
   const hudProg = createProgram(gl, HUD_VS, HUD_FS(gb));
+  const bannerProg = createProgram(gl, BANNER_VS, BANNER_FS(gb));
+  const christmasWireProg = createProgram(gl, GLSL_CHRISTMAS_WIRE_VS, GLSL_CHRISTMAS_WIRE_FS(gb));
+  const christmasHaloProg = createProgram(gl, GLSL_CHRISTMAS_HALO_VS, GLSL_CHRISTMAS_HALO_FS(gb));
+  const christmasSnowProg = createProgram(gl, GLSL_CHRISTMAS_SNOW_VS, GLSL_CHRISTMAS_SNOW_FS(gb));
   const U = (p: WebGLProgram, n: string): WebGLUniformLocation | null => gl.getUniformLocation(p, n);
 
   const wipe = createWebGL2Wipe(gl);
@@ -499,7 +597,6 @@ export function createWebGL2Backend(
   const anisoExt = gl.getExtension('EXT_texture_filter_anisotropic');
   const maxAniso = anisoExt ? Math.min(8, gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT) as number) : 1;
 
-  const hdLoader = new UpscaledPackLoader();
   const makeSolidArrayTex = (r: number, g: number, b: number, a: number): WebGLTexture => {
     const t = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, t);
@@ -516,6 +613,7 @@ export function createWebGL2Backend(
     layout: PackedAtlasLayout,
     bitmaps: Map<number, ImageBitmap>,
     clearColor?: string,
+    nearestFilter = false,
   ): WebGLTexture => {
     const pages = renderAtlasPages(layout, bitmaps, ATLAS_MIP_LEVELS, clearColor);
     const t = gl.createTexture()!;
@@ -527,14 +625,20 @@ export function createWebGL2Backend(
         gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, m, 0, 0, p, c.width, c.height, 1, gl.RGBA, gl.UNSIGNED_BYTE, c);
       }
     }
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    if (nearestFilter) {
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAX_LEVEL, 0);
+    } else {
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAX_LEVEL, ATLAS_MIP_LEVELS - 1);
+      if (anisoExt && maxAniso > 1) {
+        gl.texParameterf(gl.TEXTURE_2D_ARRAY, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, maxAniso);
+      }
+    }
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAX_LEVEL, ATLAS_MIP_LEVELS - 1);
-    if (anisoExt && maxAniso > 1) {
-      gl.texParameterf(gl.TEXTURE_2D_ARRAY, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, maxAniso);
-    }
     return t;
   };
 
@@ -543,16 +647,52 @@ export function createWebGL2Backend(
   const dummyPbrOrmTex = makeSolidArrayTex(255, 192, 0, 255);
   const dummyPbrEmiTex = makeSolidArrayTex(0, 0, 0, 255);
 
+  // ---- Upscaled & overlay texture caches (base loaders shared across packs) ----
+  const hdLoaders = new Map<string, UpscaledPackLoader>();
+  const hdCaches = new Map<string, HdGlCache>();
+  const getHdLoader = (url: string): UpscaledPackLoader => {
+    let l = hdLoaders.get(url);
+    if (!l) { l = new UpscaledPackLoader(url); hdLoaders.set(url, l); }
+    return l;
+  };
+  const makeHdKey = (baseUrl: string | null, overlayUrl: string | null, nearest: boolean): string =>
+    `${baseUrl ?? 'wad'}|${overlayUrl ?? ''}|${nearest ? 'n' : 'l'}`;
+  const getHdCache = (baseUrl: string | null, overlayUrl: string | null, nearestFilter: boolean): HdGlCache => {
+    const key = makeHdKey(baseUrl, overlayUrl, nearestFilter);
+    let c = hdCaches.get(key);
+    if (!c) {
+      c = { key, baseUrl, overlayUrl, nearestFilter, sharedSet: null, sharedPromise: null };
+      hdCaches.set(key, c);
+    }
+    return c;
+  };
+
+  let worldHdKey: string | null = null;
   let worldHdTex: WebGLTexture | null = null;
   let worldHdInfoTex: WebGLTexture = makeInfoTex(createEmptyHdInfo(1));
-  let spriteHdTex: WebGLTexture | null = null;
-  let spriteHdLayoutInfo: Float32Array<ArrayBuffer> | null = null;
   let spriteHdInfoTex: WebGLTexture = makeInfoTex(createEmptyHdInfo(1));
-  let hudHdTex: WebGLTexture | null = null;
   let hudHdInfoTex: WebGLTexture = makeInfoTex(createEmptyHdInfo(1));
-  let sharedHdPromise: Promise<boolean> | null = null;
 
+  // ---- PBR caches (base loaders shared across overlays) ----
+  const pbrLoaders = new Map<string, PbrPackLoader>();
   const pbrCaches = new Map<string, PbrGlCache>();
+  const getPbrLoader = (url: string): PbrPackLoader => {
+    let l = pbrLoaders.get(url);
+    if (!l) { l = new PbrPackLoader(url); pbrLoaders.set(url, l); }
+    return l;
+  };
+  const makePbrKey = (baseUrl: string, overlayUrl: string | null): string =>
+    `${baseUrl}|${overlayUrl ?? ''}`;
+  const getPbrCache = (baseUrl: string, overlayUrl: string | null = null): PbrGlCache => {
+    const key = makePbrKey(baseUrl, overlayUrl);
+    let c = pbrCaches.get(key);
+    if (!c) {
+      c = { key, baseUrl, overlayUrl, spriteSet: null, hudSet: null, sharedPromise: null };
+      pbrCaches.set(key, c);
+    }
+    return c;
+  };
+
   let worldPbrSet: PbrGlSet | null = null;
   let worldPbrInfoTex: WebGLTexture = makeInfoTex(createEmptyHdInfo(1));
   let spritePbrInfoTex: WebGLTexture = makeInfoTex(createEmptyHdInfo(1));
@@ -565,6 +705,7 @@ export function createWebGL2Backend(
   let upscaledWant = false;
   let upscaledEnabled = false;
   let upscaledStatus: UpscaledStatus = 'off';
+  let upscaledKey: string | null = null;
   let upscaledSeq = 0;
   const upscaledListeners = new Set<(enabled: boolean, status: UpscaledStatus) => void>();
   const notifyUpscaled = (): void => { for (const fn of upscaledListeners) fn(upscaledEnabled, upscaledStatus); };
@@ -573,9 +714,14 @@ export function createWebGL2Backend(
   let pbrEnabled = false;
   let pbrStatus: PbrStatus = 'off';
   let pbrManifestUrl: string | null = null;
+  let pbrCacheKey: string | null = null;
   let pbrSeq = 0;
   const pbrListeners = new Set<(enabled: boolean, status: PbrStatus) => void>();
   const notifyPbr = (): void => { for (const fn of pbrListeners) fn(pbrEnabled, pbrStatus); };
+
+  let christmasMode = false;
+  let christmasRetro = false;
+  let holidayBannerTex: WebGLTexture | null = null;
 
   const pbrCamScratch = new Float32Array(3);
   const pbrParamsScratch = new Float32Array(4);
@@ -584,15 +730,6 @@ export function createWebGL2Backend(
   let hudYaw = 0;
   let hudPlayerLight = 0.8;
   let hudExtraLight = 0;
-
-  const getPbrCache = (manifestUrl: string): PbrGlCache => {
-    let c = pbrCaches.get(manifestUrl);
-    if (!c) {
-      c = { loader: new PbrPackLoader(manifestUrl), spriteSet: null, hudSet: null, sharedPromise: null };
-      pbrCaches.set(manifestUrl, c);
-    }
-    return c;
-  };
 
   const buildSpriteInfoForLevel = (worldCount: number, spriteInfo: Float32Array<ArrayBuffer> | null): Float32Array<ArrayBuffer> => {
     const out = createEmptyHdInfo(worldCount + sprTex.length);
@@ -651,6 +788,7 @@ export function createWebGL2Backend(
     for (const ep of [
       { n: CROSSHAIR_PATCH_NAME, img: createCrosshairPatch() },
       { n: STBAR_SIDE_NAME, img: createStbarSidePatch() },
+      { n: HOLIDAY_BANNER_PATCH_NAME, img: createHolidayBannerPlaceholderPatch() },
     ]) {
       if (seen.has(ep.n)) continue;
       seen.add(ep.n);
@@ -674,60 +812,94 @@ export function createWebGL2Backend(
   gl.deleteTexture(hudPbrInfoTex);
   hudPbrInfoTex = makeInfoTex(createEmptyHdInfo(hudReqs.length));
 
-  async function ensureSharedHdLoaded(): Promise<boolean> {
-    if (spriteHdTex && hudHdTex) return true;
-    if (!sharedHdPromise) {
-      sharedHdPromise = (async () => {
-        const manifest = await hdLoader.loadManifest();
-        if (!manifest) return false;
+  async function ensureSharedHdLoaded(cache: HdGlCache): Promise<boolean> {
+    if (cache.sharedSet) return true;
+    if (!cache.sharedPromise) {
+      cache.sharedPromise = (async () => {
+        const baseLoader = cache.baseUrl ? getHdLoader(cache.baseUrl) : null;
+        const overlayLoader = cache.overlayUrl ? getHdLoader(cache.overlayUrl) : null;
+        const [baseManifest, overlayManifest] = await Promise.all([
+          baseLoader ? baseLoader.loadManifest() : Promise.resolve(null),
+          overlayLoader ? overlayLoader.loadManifest() : Promise.resolve(null),
+        ]);
+        if (baseLoader && !baseManifest) return false;
+        if (overlayLoader && !overlayManifest) return false;
+
         const sprReqs: AssetRequest[] = sprTex.map((t, i) => ({ layer: i, category: 'sprites', name: t.name }));
         const [sprPacked, hudPacked] = await Promise.all([
-          hdLoader.loadAndPack(sprTex.length, sprReqs),
-          hdLoader.loadAndPack(hudReqs.length, hudReqs),
+          loadAndPackUpscaledLayered(sprTex.length, sprReqs, baseLoader, overlayLoader),
+          loadAndPackUpscaledLayered(hudReqs.length, hudReqs, baseLoader, overlayLoader),
         ]);
         if (!sprPacked || !hudPacked) return false;
         if (sprPacked.loadedCount === 0 && hudPacked.loadedCount === 0) return false;
-        spriteHdTex = uploadPackedAtlasTexture(sprPacked.layout, sprPacked.bitmaps);
-        spriteHdLayoutInfo = sprPacked.layout.infoData;
-        hudHdTex = uploadPackedAtlasTexture(hudPacked.layout, hudPacked.bitmaps);
-        gl.deleteTexture(hudHdInfoTex);
-        hudHdInfoTex = makeInfoTex(hudPacked.layout.infoData);
+
+        const hasWorldAssets = Boolean(
+          (baseManifest && (Object.keys(baseManifest.categories.walls).length > 0 || Object.keys(baseManifest.categories.flats).length > 0)) ||
+          (overlayManifest && (Object.keys(overlayManifest.categories.walls).length > 0 || Object.keys(overlayManifest.categories.flats).length > 0)),
+        );
+
+        cache.sharedSet = {
+          key: cache.key,
+          spriteTex: sprPacked.loadedCount > 0 ? uploadPackedAtlasTexture(sprPacked.layout, sprPacked.bitmaps, undefined, cache.nearestFilter) : null,
+          spriteInfo: sprPacked.layout.infoData,
+          hudTex: hudPacked.loadedCount > 0 ? uploadPackedAtlasTexture(hudPacked.layout, hudPacked.bitmaps, undefined, cache.nearestFilter) : null,
+          hudInfo: hudPacked.layout.infoData,
+          hasWorldAssets,
+        };
         return true;
       })();
     }
-    const ok = await sharedHdPromise;
-    if (!ok) sharedHdPromise = null;
+    const ok = await cache.sharedPromise;
+    if (!ok) cache.sharedPromise = null;
     return ok;
   }
 
-  async function loadWorldHdForCurrentLevel(gen: number): Promise<boolean> {
+  async function loadWorldHdForCurrentLevel(cache: HdGlCache, gen: number): Promise<boolean> {
     if (currentWorldTextures.length === 0) return true;
+    const shared = cache.sharedSet;
+    if (!shared?.hasWorldAssets) {
+      if (worldHdTex) { gl.deleteTexture(worldHdTex); worldHdTex = null; }
+      worldHdKey = cache.key;
+      gl.deleteTexture(worldHdInfoTex);
+      worldHdInfoTex = makeInfoTex(createEmptyHdInfo(currentWorldTextures.length));
+      gl.deleteTexture(spriteHdInfoTex);
+      spriteHdInfoTex = makeInfoTex(buildSpriteInfoForLevel(currentWorldTextures.length, shared?.spriteInfo ?? null));
+      return true;
+    }
+    const baseLoader = cache.baseUrl ? getHdLoader(cache.baseUrl) : null;
+    const overlayLoader = cache.overlayUrl ? getHdLoader(cache.overlayUrl) : null;
     const reqs: AssetRequest[] = currentWorldTextures.map((t, i) => ({
       layer: i,
       category: t.category === 'flats' ? 'flats' : 'walls',
       name: t.name,
       skyWrapX: i === currentSkyLayer,
     }));
-    const packed = await hdLoader.loadAndPack(currentWorldTextures.length, reqs);
+    const packed = await loadAndPackUpscaledLayered(currentWorldTextures.length, reqs, baseLoader, overlayLoader);
     if (!packed || gen !== levelGen) return false;
-    const nextTex = uploadPackedAtlasTexture(packed.layout, packed.bitmaps);
-    if (gen !== levelGen) { gl.deleteTexture(nextTex); return false; }
+    const nextTex = packed.loadedCount > 0 ? uploadPackedAtlasTexture(packed.layout, packed.bitmaps, undefined, cache.nearestFilter) : null;
+    if (gen !== levelGen) { if (nextTex) gl.deleteTexture(nextTex); return false; }
     if (worldHdTex) gl.deleteTexture(worldHdTex);
     worldHdTex = nextTex;
+    worldHdKey = cache.key;
     gl.deleteTexture(worldHdInfoTex);
     worldHdInfoTex = makeInfoTex(packed.layout.infoData);
     gl.deleteTexture(spriteHdInfoTex);
-    spriteHdInfoTex = makeInfoTex(buildSpriteInfoForLevel(currentWorldTextures.length, spriteHdLayoutInfo));
+    spriteHdInfoTex = makeInfoTex(buildSpriteInfoForLevel(currentWorldTextures.length, shared.spriteInfo));
     return true;
   }
 
-  async function ensureSharedPbrLoaded(manifestUrl: string): Promise<boolean> {
-    const cache = getPbrCache(manifestUrl);
+  async function ensureSharedPbrLoaded(cache: PbrGlCache): Promise<boolean> {
     if (cache.spriteSet && cache.hudSet) return true;
     if (!cache.sharedPromise) {
       cache.sharedPromise = (async () => {
-        const manifest = await cache.loader.loadManifest();
-        if (!manifest) return false;
+        const baseLoader = getPbrLoader(cache.baseUrl);
+        const overlayLoader = cache.overlayUrl ? getPbrLoader(cache.overlayUrl) : null;
+        const [baseManifest, overlayManifest] = await Promise.all([
+          baseLoader.loadManifest(),
+          overlayLoader ? overlayLoader.loadManifest() : Promise.resolve(null),
+        ]);
+        if (!baseManifest || (overlayLoader && !overlayManifest)) return false;
+
         const sprReqs: PbrAssetRequest[] = sprTex.map((t, i) => ({ layer: i, category: 'sprites', name: t.name }));
         const hudPbrReqs: PbrAssetRequest[] = hudReqs.map((r) => ({
           layer: r.layer,
@@ -736,13 +908,13 @@ export function createWebGL2Backend(
           hudShade: weaponSet.has(r.name) || METALLIC_HUD_PANELS.has(r.name),
         }));
         const [sprPacked, hudPacked] = await Promise.all([
-          cache.loader.loadAndPack(sprTex.length, sprReqs),
-          cache.loader.loadAndPack(hudReqs.length, hudPbrReqs),
+          loadAndPackPbrLayered(sprTex.length, sprReqs, baseLoader, overlayLoader),
+          loadAndPackPbrLayered(hudReqs.length, hudPbrReqs, baseLoader, overlayLoader),
         ]);
         if (!sprPacked || sprPacked.loadedCount === 0 || !hudPacked) return false;
 
         cache.spriteSet = {
-          manifestUrl,
+          key: cache.key,
           normalTex: uploadPackedAtlasTexture(sprPacked.layout, sprPacked.normalBitmaps, '#8080ff'),
           ormTex: uploadPackedAtlasTexture(sprPacked.layout, sprPacked.ormBitmaps, '#ffc000'),
           emiTex: sprPacked.emissiveCount > 0
@@ -751,7 +923,7 @@ export function createWebGL2Backend(
           infoData: sprPacked.layout.infoData,
         };
         cache.hudSet = {
-          manifestUrl,
+          key: cache.key,
           normalTex: uploadPackedAtlasTexture(hudPacked.layout, hudPacked.normalBitmaps, '#8080ff'),
           ormTex: uploadPackedAtlasTexture(hudPacked.layout, hudPacked.ormBitmaps, '#ffc000'),
           emiTex: hudPacked.emissiveCount > 0
@@ -767,9 +939,10 @@ export function createWebGL2Backend(
     return ok;
   }
 
-  async function loadWorldPbrForCurrentLevel(manifestUrl: string, gen: number): Promise<boolean> {
+  async function loadWorldPbrForCurrentLevel(cache: PbrGlCache, gen: number): Promise<boolean> {
     if (currentWorldTextures.length === 0) return true;
-    const cache = getPbrCache(manifestUrl);
+    const baseLoader = getPbrLoader(cache.baseUrl);
+    const overlayLoader = cache.overlayUrl ? getPbrLoader(cache.overlayUrl) : null;
     const reqs: PbrAssetRequest[] = currentWorldTextures.map((t, i) => ({
       layer: i,
       category: t.category === 'flats' ? 'flats' : 'walls',
@@ -777,7 +950,7 @@ export function createWebGL2Backend(
       skyWrapX: i === currentSkyLayer,
       liquid: t.category === 'flats' && isLiquidFlat(t.name),
     }));
-    const packed = await cache.loader.loadAndPack(currentWorldTextures.length, reqs);
+    const packed = await loadAndPackPbrLayered(currentWorldTextures.length, reqs, baseLoader, overlayLoader);
     if (!packed || packed.loadedCount === 0 || gen !== levelGen) return false;
 
     const normalTex = uploadPackedAtlasTexture(packed.layout, packed.normalBitmaps, '#8080ff');
@@ -797,7 +970,7 @@ export function createWebGL2Backend(
       gl.deleteTexture(worldPbrSet.ormTex);
       gl.deleteTexture(worldPbrSet.emiTex);
     }
-    worldPbrSet = { manifestUrl, normalTex, ormTex, emiTex, infoData: packed.layout.infoData };
+    worldPbrSet = { key: cache.key, normalTex, ormTex, emiTex, infoData: packed.layout.infoData };
     gl.deleteTexture(worldPbrInfoTex);
     worldPbrInfoTex = makeInfoTex(packed.layout.infoData);
     gl.deleteTexture(spritePbrInfoTex);
@@ -805,39 +978,75 @@ export function createWebGL2Backend(
     return true;
   }
 
-  const upscaled: UpscaledControl = {
-    get enabled() { return upscaledEnabled; },
-    get status() { return upscaledStatus; },
-    get manifest() { return hdLoader.manifest; },
-    async setEnabled(on: boolean): Promise<boolean> {
-      const seq = ++upscaledSeq;
-      upscaledWant = on;
-      if (!on) {
-        upscaledEnabled = false;
-        upscaledStatus = 'off';
-        notifyUpscaled();
-        return false;
-      }
-      if (upscaledEnabled && upscaledStatus === 'on' && (currentWorldTextures.length === 0 || worldHdTex)) return true;
-      upscaledStatus = 'loading';
+  async function applyUpscaledConfig(cfg: UpscaledConfig): Promise<boolean> {
+    const seq = ++upscaledSeq;
+    upscaledWant = cfg.enabled;
+    if (!cfg.enabled) {
+      upscaledEnabled = false;
+      upscaledStatus = 'off';
       notifyUpscaled();
-      const sharedOk = await ensureSharedHdLoaded();
+      return false;
+    }
+
+    const baseUrl = cfg.manifestUrl ?? (cfg.overlayManifestUrl ? null : DEFAULT_MANIFEST_URL);
+    const overlayUrl = cfg.overlayManifestUrl ?? null;
+    const nearest = Boolean(cfg.nearestFilter);
+    const cache = getHdCache(baseUrl, overlayUrl, nearest);
+    const prevKey = upscaledKey;
+    upscaledKey = cache.key;
+
+    if (upscaledEnabled && upscaledStatus === 'on' && prevKey === cache.key && (currentWorldTextures.length === 0 || worldHdKey === cache.key)) {
+      return true;
+    }
+
+    upscaledStatus = 'loading';
+    notifyUpscaled();
+    const sharedOk = await ensureSharedHdLoaded(cache);
+    if (seq !== upscaledSeq || !upscaledWant) return false;
+    if (!sharedOk) {
+      upscaledEnabled = false;
+      upscaledStatus = 'error';
+      notifyUpscaled();
+      return false;
+    }
+
+    const shared = cache.sharedSet!;
+    gl.deleteTexture(hudHdInfoTex);
+    hudHdInfoTex = makeInfoTex(shared.hudInfo);
+
+    if (currentWorldTextures.length > 0 && worldHdKey !== cache.key) {
+      const worldOk = await loadWorldHdForCurrentLevel(cache, levelGen);
       if (seq !== upscaledSeq || !upscaledWant) return false;
-      if (!sharedOk) {
+      if (!worldOk) {
         upscaledEnabled = false;
         upscaledStatus = 'error';
         notifyUpscaled();
         return false;
       }
-      if (currentWorldTextures.length > 0 && !worldHdTex) {
-        await loadWorldHdForCurrentLevel(levelGen);
-      }
-      if (seq !== upscaledSeq || !upscaledWant) return false;
-      upscaledEnabled = true;
-      upscaledStatus = 'on';
-      notifyUpscaled();
-      return true;
+    } else if (currentWorldTextures.length > 0) {
+      gl.deleteTexture(spriteHdInfoTex);
+      spriteHdInfoTex = makeInfoTex(buildSpriteInfoForLevel(currentWorldTextures.length, shared.spriteInfo));
+    }
+
+    if (seq !== upscaledSeq || !upscaledWant) return false;
+    upscaledEnabled = true;
+    upscaledStatus = 'on';
+    notifyUpscaled();
+    return true;
+  }
+
+  const upscaled: UpscaledControl = {
+    get enabled() { return upscaledEnabled; },
+    get status() { return upscaledStatus; },
+    get manifest() {
+      const c = upscaledKey ? hdCaches.get(upscaledKey) : null;
+      const url = c?.overlayUrl ?? c?.baseUrl ?? DEFAULT_MANIFEST_URL;
+      return hdLoaders.get(url)?.manifest ?? null;
     },
+    setEnabled(on: boolean): Promise<boolean> {
+      return applyUpscaledConfig({ enabled: on, manifestUrl: DEFAULT_MANIFEST_URL });
+    },
+    setConfig: applyUpscaledConfig,
     toggle(): Promise<boolean> { return this.setEnabled(!upscaledWant); },
     onChange(listener) {
       upscaledListeners.add(listener);
@@ -850,7 +1059,7 @@ export function createWebGL2Backend(
     get status() { return pbrStatus; },
     get activeManifestUrl() { return pbrManifestUrl; },
     get manifest(): PbrManifest | null {
-      return pbrManifestUrl ? getPbrCache(pbrManifestUrl).loader.manifest : null;
+      return pbrManifestUrl ? getPbrLoader(pbrManifestUrl).manifest : null;
     },
     async setConfig(cfg: PbrConfig): Promise<boolean> {
       const seq = ++pbrSeq;
@@ -863,17 +1072,20 @@ export function createWebGL2Backend(
       }
 
       const url = cfg.manifestUrl ?? DEFAULT_PBR_ORIGINAL_MANIFEST_URL;
-      const prevUrl = pbrManifestUrl;
+      const overlayUrl = cfg.overlayManifestUrl ?? null;
+      const cache = getPbrCache(url, overlayUrl);
+      const prevKey = pbrCacheKey;
       pbrManifestUrl = url;
+      pbrCacheKey = cache.key;
 
-      if (pbrEnabled && pbrStatus === 'on' && prevUrl === url && (currentWorldTextures.length === 0 || worldPbrSet?.manifestUrl === url)) {
+      if (pbrEnabled && pbrStatus === 'on' && prevKey === cache.key && (currentWorldTextures.length === 0 || worldPbrSet?.key === cache.key)) {
         return true;
       }
 
       pbrStatus = 'loading';
       notifyPbr();
 
-      const sharedOk = await ensureSharedPbrLoaded(url);
+      const sharedOk = await ensureSharedPbrLoaded(cache);
       if (seq !== pbrSeq || !pbrWant) return false;
       if (!sharedOk) {
         pbrEnabled = false;
@@ -882,8 +1094,8 @@ export function createWebGL2Backend(
         return false;
       }
 
-      if (currentWorldTextures.length > 0 && worldPbrSet?.manifestUrl !== url) {
-        const worldOk = await loadWorldPbrForCurrentLevel(url, levelGen);
+      if (currentWorldTextures.length > 0 && worldPbrSet?.key !== cache.key) {
+        const worldOk = await loadWorldPbrForCurrentLevel(cache, levelGen);
         if (seq !== pbrSeq || !pbrWant) return false;
         if (!worldOk) {
           pbrEnabled = false;
@@ -893,10 +1105,10 @@ export function createWebGL2Backend(
         }
       } else if (currentWorldTextures.length > 0) {
         gl.deleteTexture(spritePbrInfoTex);
-        spritePbrInfoTex = makeInfoTex(buildSpriteInfoForLevel(currentWorldTextures.length, getPbrCache(url).spriteSet?.infoData ?? null));
+        spritePbrInfoTex = makeInfoTex(buildSpriteInfoForLevel(currentWorldTextures.length, cache.spriteSet?.infoData ?? null));
       }
 
-      const hudSet = getPbrCache(url).hudSet;
+      const hudSet = cache.hudSet;
       if (hudSet) {
         gl.deleteTexture(hudPbrInfoTex);
         hudPbrInfoTex = makeInfoTex(hudSet.infoData);
@@ -933,6 +1145,15 @@ export function createWebGL2Backend(
   const spriteVbo = gl.createBuffer()!;
   const hudVao = gl.createVertexArray()!;
   const hudVbo = gl.createBuffer()!;
+  const christmasWireVao = gl.createVertexArray()!;
+  const christmasWireVbo = gl.createBuffer()!;
+  let christmasWireCount = 0;
+  const christmasHaloVao = gl.createVertexArray()!;
+  const christmasHaloVbo = gl.createBuffer()!;
+  let christmasHaloCount = 0;
+  const christmasSnowVao = gl.createVertexArray()!;
+  const christmasSnowVbo = gl.createBuffer()!;
+  let christmasSnowCount = 0;
 
   function makeColorTex(internal: number, format: number, type: number, filter: number = gl.LINEAR): WebGLTexture {
     const t = gl.createTexture()!;
@@ -1027,6 +1248,105 @@ export function createWebGL2Backend(
       hudPlayerLight = playerLight;
       hudExtraLight = extraLight;
     },
+    setChristmasMode(enabled: boolean, retroStyle = false) {
+      christmasMode = enabled;
+      christmasRetro = retroStyle;
+    },
+    setHolidayBanner(bannerCanvas: HTMLCanvasElement | null, nearestFilter = false) {
+      if (holidayBannerTex) {
+        gl.deleteTexture(holidayBannerTex);
+        holidayBannerTex = null;
+      }
+      if (!bannerCanvas || bannerCanvas.width <= 0 || bannerCanvas.height <= 0) return;
+      const t = gl.createTexture()!;
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bannerCanvas);
+      const filt = nearestFilter ? gl.NEAREST : gl.LINEAR;
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filt);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filt);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      holidayBannerTex = t;
+    },
+    drawChristmasEffects(mvp, cameraRight, cameraUp, timeSec, opts) {
+      const showLights = opts?.wallLights ?? true;
+      const showSnow = opts?.outdoorSnow ?? true;
+      const retro = opts?.retroStyle ?? christmasRetro;
+      if (!showLights && !showSnow) return;
+
+      gl.viewport(vpX, height - vpY - vpH, vpW, vpH);
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LESS);
+      gl.disable(gl.CULL_FACE);
+
+      if (showLights && christmasWireCount > 0) {
+        gl.depthMask(true);
+        gl.disable(gl.BLEND);
+        gl.useProgram(christmasWireProg);
+        gl.uniformMatrix4fv(U(christmasWireProg, 'u_mvp'), false, mvp);
+        gl.uniform1f(U(christmasWireProg, 'u_time'), timeSec);
+        gl.bindVertexArray(christmasWireVao);
+        gl.drawArrays(gl.TRIANGLES, 0, christmasWireCount);
+      }
+
+      const canBlend = !gb || Boolean(drawBuffersIndexed);
+      const beginTransparentPass = (additive: boolean): void => {
+        gl.depthMask(false);
+        if (gb && drawBuffersIndexed) {
+          drawBuffersIndexed.enableiOES(gl.BLEND, 0);
+          drawBuffersIndexed.disableiOES(gl.BLEND, 1);
+          drawBuffersIndexed.disableiOES(gl.BLEND, 2);
+          drawBuffersIndexed.colorMaskiOES?.(1, false, false, false, false);
+          drawBuffersIndexed.colorMaskiOES?.(2, false, false, false, false);
+          if (additive) gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+          else gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        } else if (gb) {
+          gl.disable(gl.BLEND);
+        } else {
+          gl.enable(gl.BLEND);
+          if (additive) gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+          else gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        }
+      };
+      const endTransparentPass = (): void => {
+        if (gb && drawBuffersIndexed) {
+          drawBuffersIndexed.disableiOES(gl.BLEND, 0);
+          drawBuffersIndexed.colorMaskiOES?.(1, true, true, true, true);
+          drawBuffersIndexed.colorMaskiOES?.(2, true, true, true, true);
+        }
+        gl.disable(gl.BLEND);
+        gl.depthMask(true);
+      };
+
+      if (showLights && christmasHaloCount > 0) {
+        beginTransparentPass(true);
+        gl.useProgram(christmasHaloProg);
+        gl.uniformMatrix4fv(U(christmasHaloProg, 'u_mvp'), false, mvp);
+        gl.uniform3f(U(christmasHaloProg, 'u_camRight'), cameraRight[0], cameraRight[1], cameraRight[2]);
+        gl.uniform3f(U(christmasHaloProg, 'u_camUp'), cameraUp[0], cameraUp[1], cameraUp[2]);
+        gl.uniform1f(U(christmasHaloProg, 'u_time'), timeSec);
+        gl.uniform1i(U(christmasHaloProg, 'u_cutoutOnly'), canBlend ? 0 : 1);
+        gl.bindVertexArray(christmasHaloVao);
+        gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, christmasHaloCount);
+        endTransparentPass();
+      }
+
+      if (showSnow && christmasSnowCount > 0) {
+        beginTransparentPass(false);
+        gl.useProgram(christmasSnowProg);
+        gl.uniformMatrix4fv(U(christmasSnowProg, 'u_mvp'), false, mvp);
+        gl.uniform3f(U(christmasSnowProg, 'u_camRight'), cameraRight[0], cameraRight[1], cameraRight[2]);
+        gl.uniform3f(U(christmasSnowProg, 'u_camUp'), cameraUp[0], cameraUp[1], cameraUp[2]);
+        gl.uniform1f(U(christmasSnowProg, 'u_time'), timeSec);
+        gl.uniform1f(U(christmasSnowProg, 'u_retroMode'), retro ? 1.0 : 0.0);
+        gl.uniform1i(U(christmasSnowProg, 'u_cutoutOnly'), canBlend ? 0 : 1);
+        gl.bindVertexArray(christmasSnowVao);
+        gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, christmasSnowCount);
+        endTransparentPass();
+      }
+
+      gl.bindVertexArray(null);
+    },
     spriteLayerOf(name) { const i = sprIndex.get(name); return i === undefined ? undefined : spriteLayerOffset + i; },
     resize,
     setLevel(geo, sectors) {
@@ -1037,10 +1357,12 @@ export function createWebGL2Backend(
       currentWorldTextures = geo.textures;
       currentSkyLayer = geo.skyLayer;
       if (worldHdTex) { gl.deleteTexture(worldHdTex); worldHdTex = null; }
+      worldHdKey = null;
+      const activeHdCache = upscaledKey ? hdCaches.get(upscaledKey) ?? null : null;
       gl.deleteTexture(worldHdInfoTex);
       worldHdInfoTex = makeInfoTex(createEmptyHdInfo(geo.textures.length));
       gl.deleteTexture(spriteHdInfoTex);
-      spriteHdInfoTex = makeInfoTex(buildSpriteInfoForLevel(geo.textures.length, spriteHdLayoutInfo));
+      spriteHdInfoTex = makeInfoTex(buildSpriteInfoForLevel(geo.textures.length, activeHdCache?.sharedSet?.spriteInfo ?? null));
 
       if (worldPbrSet) {
         gl.deleteTexture(worldPbrSet.normalTex);
@@ -1048,28 +1370,54 @@ export function createWebGL2Backend(
         gl.deleteTexture(worldPbrSet.emiTex);
         worldPbrSet = null;
       }
-      const activeSprPbrInfo = pbrManifestUrl ? (getPbrCache(pbrManifestUrl).spriteSet?.infoData ?? null) : null;
+      const activeSprPbrInfo = pbrCacheKey ? (pbrCaches.get(pbrCacheKey)?.spriteSet?.infoData ?? null) : null;
       gl.deleteTexture(worldPbrInfoTex);
       worldPbrInfoTex = makeInfoTex(createEmptyHdInfo(geo.textures.length));
       gl.deleteTexture(spritePbrInfoTex);
       spritePbrInfoTex = makeInfoTex(buildSpriteInfoForLevel(geo.textures.length, activeSprPbrInfo));
 
       makeAtlas([...geo.textures, ...sprTex]);
-      if (upscaledWant) {
+      if (upscaledWant && activeHdCache) {
         const gen = levelGen;
-        void ensureSharedHdLoaded().then((ok) => {
-          if (ok && upscaledWant && gen === levelGen) void loadWorldHdForCurrentLevel(gen);
-        });
-      }
-      if (pbrWant && pbrManifestUrl) {
-        const gen = levelGen;
-        const url = pbrManifestUrl;
-        void ensureSharedPbrLoaded(url).then((ok) => {
-          if (ok && pbrWant && pbrManifestUrl === url && gen === levelGen) {
-            void loadWorldPbrForCurrentLevel(url, gen);
+        const targetCache = activeHdCache;
+        void ensureSharedHdLoaded(targetCache).then((ok) => {
+          if (ok && upscaledWant && upscaledKey === targetCache.key && gen === levelGen) {
+            void loadWorldHdForCurrentLevel(targetCache, gen);
           }
         });
       }
+      if (pbrWant && pbrCacheKey) {
+        const gen = levelGen;
+        const targetCache = pbrCaches.get(pbrCacheKey);
+        if (targetCache) {
+          void ensureSharedPbrLoaded(targetCache).then((ok) => {
+            if (ok && pbrWant && pbrCacheKey === targetCache.key && gen === levelGen) {
+              void loadWorldPbrForCurrentLevel(targetCache, gen);
+            }
+          });
+        }
+      }
+      // Upload Christmas 3D wall light strands + outdoor snow buffers once per level
+      christmasWireCount = geo.christmas.wallLights.wireVertexCount;
+      gl.bindVertexArray(christmasWireVao); gl.bindBuffer(gl.ARRAY_BUFFER, christmasWireVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, geo.christmas.wallLights.wireVertices, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, CHRISTMAS_WIRE_STRIDE, 0);
+      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, CHRISTMAS_WIRE_STRIDE, 12);
+      gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 1, gl.FLOAT, false, CHRISTMAS_WIRE_STRIDE, 24);
+      gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 1, gl.FLOAT, false, CHRISTMAS_WIRE_STRIDE, 28);
+
+      christmasHaloCount = geo.christmas.wallLights.haloCount;
+      gl.bindVertexArray(christmasHaloVao); gl.bindBuffer(gl.ARRAY_BUFFER, christmasHaloVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, geo.christmas.wallLights.haloInstances, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0); gl.vertexAttribDivisor(0, 1); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, CHRISTMAS_HALO_STRIDE, 0);
+      gl.enableVertexAttribArray(1); gl.vertexAttribDivisor(1, 1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, CHRISTMAS_HALO_STRIDE, 16);
+
+      christmasSnowCount = geo.christmas.snow.count;
+      gl.bindVertexArray(christmasSnowVao); gl.bindBuffer(gl.ARRAY_BUFFER, christmasSnowVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, geo.christmas.snow.instances, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0); gl.vertexAttribDivisor(0, 1); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, CHRISTMAS_SNOW_STRIDE, 0);
+      gl.enableVertexAttribArray(1); gl.vertexAttribDivisor(1, 1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, CHRISTMAS_SNOW_STRIDE, 16);
+      gl.bindVertexArray(null);
       if (!worldVao) { worldVao = gl.createVertexArray(); worldVbo = gl.createBuffer(); }
       gl.bindVertexArray(worldVao); gl.bindBuffer(gl.ARRAY_BUFFER, worldVbo);
       gl.bufferData(gl.ARRAY_BUFFER, geo.vertices, gl.STATIC_DRAW);
@@ -1229,8 +1577,9 @@ export function createWebGL2Backend(
         gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texInfo); gl.uniform1i(U(spriteProg, 'u_texInfo'), 1);
         gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, cmapTex); gl.uniform1i(U(spriteProg, 'u_colormap'), 4);
         gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, palTex); gl.uniform1i(U(spriteProg, 'u_palette'), 5);
-        bindHd(spriteProg, spriteHdTex, spriteHdInfoTex);
-        const activeSpritePbr = pbrManifestUrl ? getPbrCache(pbrManifestUrl).spriteSet : null;
+        const activeSprHdTex = upscaledKey ? (hdCaches.get(upscaledKey)?.sharedSet?.spriteTex ?? null) : null;
+        bindHd(spriteProg, activeSprHdTex, spriteHdInfoTex);
+        const activeSpritePbr = pbrCacheKey ? (pbrCaches.get(pbrCacheKey)?.spriteSet ?? null) : null;
         bindPbr(spriteProg, activeSpritePbr, spritePbrInfoTex);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, opaqueCount);
       }
@@ -1241,7 +1590,7 @@ export function createWebGL2Backend(
         // depthMask(false) and no blending so they refract the scene behind them
         // without erasing behind-actors or requiring OES_draw_buffers_indexed.
         gl.readBuffer(gl.COLOR_ATTACHMENT0);
-        gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D, fuzzBgTex);
+        gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D, fuzzBgTex);
         gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
 
         const base = opaqueCount * 24;
@@ -1254,9 +1603,12 @@ export function createWebGL2Backend(
         gl.uniformMatrix4fv(U(spriteFuzzProg, 'u_mvp'), false, lastMvp);
         gl.uniform3fv(U(spriteFuzzProg, 'u_camRight'), cameraRight);
         gl.uniform1i(U(spriteFuzzProg, 'u_fuzzTick'), fuzzTick | 0);
+        gl.uniform1i(U(spriteFuzzProg, 'u_holidayMode'), christmasMode ? 1 : 0);
         gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas); gl.uniform1i(U(spriteFuzzProg, 'u_atlas'), 0);
         gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texInfo); gl.uniform1i(U(spriteFuzzProg, 'u_texInfo'), 1);
-        gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D, fuzzBgTex); gl.uniform1i(U(spriteFuzzProg, 'u_fuzzBg'), 6);
+        const activeSprHdTex = upscaledKey ? (hdCaches.get(upscaledKey)?.sharedSet?.spriteTex ?? null) : null;
+        bindHd(spriteFuzzProg, activeSprHdTex, spriteHdInfoTex);
+        gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D, fuzzBgTex); gl.uniform1i(U(spriteFuzzProg, 'u_fuzzBg'), 8);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, fuzzCount);
         gl.depthMask(true);
       }
@@ -1269,36 +1621,10 @@ export function createWebGL2Backend(
       automapCtl.draw();
     },
     drawHud(quads, paletteRow) {
-      let n = 0;
-      const data = new Float32Array(quads.length * 8);
-      for (const q of quads) {
-        const layer = hudLayerOf.get(q.name); const img = patchOf.get(q.name);
-        if (layer === undefined || !img) continue;
-        const w = q.w ?? img.width;
-        const h = q.h ?? img.height;
-        const clipped = clipHudQuad(
-          q.x - img.leftOffset * (w / img.width),
-          q.y - img.topOffset * (h / img.height),
-          w,
-          h,
-          q.clipBottom,
-        );
-        if (!clipped) continue;
-        const o = n * 8;
-        data[o] = clipped.x; data[o + 1] = clipped.y; data[o + 2] = clipped.w; data[o + 3] = clipped.h;
-        data[o + 4] = layer | ((q.sid ?? SID_HUD) << 16);
-        data[o + 5] = (paletteRow & 0xff) | (q.fuzz ? 256 : 0);
-        data[o + 6] = q.cmapRow ?? -1;
-        data[o + 7] = clipped.vMax;
-        n++;
-      }
-      if (n === 0) return;
+      if (quads.length === 0) return;
       gl.viewport(0, 0, width, height);
-      gl.bindVertexArray(hudVao); gl.bindBuffer(gl.ARRAY_BUFFER, hudVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, data.subarray(0, n * 8), gl.DYNAMIC_DRAW);
-      gl.enableVertexAttribArray(0); gl.vertexAttribDivisor(0, 1); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 32, 0);
-      gl.enableVertexAttribArray(1); gl.vertexAttribDivisor(1, 1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 16);
       gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
+      const canBlend = !gb || Boolean(drawBuffersIndexed);
       if (drawBuffersIndexed) {
         drawBuffersIndexed.enableiOES(gl.BLEND, 0);
         drawBuffersIndexed.disableiOES(gl.BLEND, 1);
@@ -1309,25 +1635,81 @@ export function createWebGL2Backend(
       } else {
         gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       }
-      gl.useProgram(hudProg);
-      gl.uniform2f(U(hudProg, 'u_hudScale'), hudScaleX, hudScaleY);
-      gl.uniform1ui(U(hudProg, 'u_fuzzTick'), fuzzTick);
-      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, hudAtlasTex); gl.uniform1i(U(hudProg, 'u_atlas'), 0);
-      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, hudSizesTex); gl.uniform1i(U(hudProg, 'u_sizes'), 1);
-      gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, cmapTex); gl.uniform1i(U(hudProg, 'u_colormap'), 4);
-      gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, palTex); gl.uniform1i(U(hudProg, 'u_palette'), 5);
-      bindHd(hudProg, hudHdTex, hudHdInfoTex);
-      const activeHudPbr = pbrManifestUrl ? getPbrCache(pbrManifestUrl).hudSet : null;
-      gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D_ARRAY, activeHudPbr?.normalTex ?? dummyPbrNrmTex); gl.uniform1i(U(hudProg, 'u_pbrNormalAtlas'), 8);
-      gl.activeTexture(gl.TEXTURE9); gl.bindTexture(gl.TEXTURE_2D_ARRAY, activeHudPbr?.ormTex ?? dummyPbrOrmTex); gl.uniform1i(U(hudProg, 'u_pbrOrmAtlas'), 9);
-      gl.activeTexture(gl.TEXTURE10); gl.bindTexture(gl.TEXTURE_2D_ARRAY, activeHudPbr?.emiTex ?? dummyPbrEmiTex); gl.uniform1i(U(hudProg, 'u_pbrEmiAtlas'), 10);
-      gl.activeTexture(gl.TEXTURE11); gl.bindTexture(gl.TEXTURE_2D, hudPbrInfoTex); gl.uniform1i(U(hudProg, 'u_pbrInfo'), 11);
-      gl.uniform1i(U(hudProg, 'u_usePbr'), pbrEnabled ? 1 : 0);
-      gl.uniform1f(U(hudProg, 'u_hudYaw'), hudYaw);
-      gl.uniform1f(U(hudProg, 'u_hudPlayerLight'), hudPlayerLight);
-      gl.uniform1f(U(hudProg, 'u_hudExtraLight'), hudExtraLight);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, n);
-      for (let i = 0; i < 2; i++) gl.vertexAttribDivisor(i, 0);
+
+      const activeHudHdTex = upscaledKey ? (hdCaches.get(upscaledKey)?.sharedSet?.hudTex ?? null) : null;
+      const activeHudPbr = pbrCacheKey ? (pbrCaches.get(pbrCacheKey)?.hudSet ?? null) : null;
+
+      const flushAtlasBatch = (batch: Quad[]): void => {
+        if (batch.length === 0) return;
+        let n = 0;
+        const data = new Float32Array(batch.length * 8);
+        for (const q of batch) {
+          const layer = hudLayerOf.get(q.name); const img = patchOf.get(q.name);
+          if (layer === undefined || !img) continue;
+          const w = q.w ?? img.width;
+          const h = q.h ?? img.height;
+          const clipped = clipHudQuad(
+            q.x - img.leftOffset * (w / img.width),
+            q.y - img.topOffset * (h / img.height),
+            w,
+            h,
+            q.clipBottom,
+          );
+          if (!clipped) continue;
+          const o = n * 8;
+          data[o] = clipped.x; data[o + 1] = clipped.y; data[o + 2] = clipped.w; data[o + 3] = clipped.h;
+          data[o + 4] = layer | ((q.sid ?? SID_HUD) << 16);
+          data[o + 5] = (paletteRow & 0xff) | (q.fuzz ? 256 : 0);
+          data[o + 6] = q.cmapRow ?? -1;
+          data[o + 7] = clipped.vMax;
+          n++;
+        }
+        if (n === 0) return;
+        gl.bindVertexArray(hudVao); gl.bindBuffer(gl.ARRAY_BUFFER, hudVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, data.subarray(0, n * 8), gl.DYNAMIC_DRAW);
+        gl.enableVertexAttribArray(0); gl.vertexAttribDivisor(0, 1); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 32, 0);
+        gl.enableVertexAttribArray(1); gl.vertexAttribDivisor(1, 1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 16);
+        gl.useProgram(hudProg);
+        gl.uniform2f(U(hudProg, 'u_hudScale'), hudScaleX, hudScaleY);
+        gl.uniform1ui(U(hudProg, 'u_fuzzTick'), fuzzTick);
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, hudAtlasTex); gl.uniform1i(U(hudProg, 'u_atlas'), 0);
+        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, hudSizesTex); gl.uniform1i(U(hudProg, 'u_sizes'), 1);
+        gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, cmapTex); gl.uniform1i(U(hudProg, 'u_colormap'), 4);
+        gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, palTex); gl.uniform1i(U(hudProg, 'u_palette'), 5);
+        bindHd(hudProg, activeHudHdTex, hudHdInfoTex);
+        gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D_ARRAY, activeHudPbr?.normalTex ?? dummyPbrNrmTex); gl.uniform1i(U(hudProg, 'u_pbrNormalAtlas'), 8);
+        gl.activeTexture(gl.TEXTURE9); gl.bindTexture(gl.TEXTURE_2D_ARRAY, activeHudPbr?.ormTex ?? dummyPbrOrmTex); gl.uniform1i(U(hudProg, 'u_pbrOrmAtlas'), 9);
+        gl.activeTexture(gl.TEXTURE10); gl.bindTexture(gl.TEXTURE_2D_ARRAY, activeHudPbr?.emiTex ?? dummyPbrEmiTex); gl.uniform1i(U(hudProg, 'u_pbrEmiAtlas'), 10);
+        gl.activeTexture(gl.TEXTURE11); gl.bindTexture(gl.TEXTURE_2D, hudPbrInfoTex); gl.uniform1i(U(hudProg, 'u_pbrInfo'), 11);
+        gl.uniform1i(U(hudProg, 'u_usePbr'), pbrEnabled ? 1 : 0);
+        gl.uniform1f(U(hudProg, 'u_hudYaw'), hudYaw);
+        gl.uniform1f(U(hudProg, 'u_hudPlayerLight'), hudPlayerLight);
+        gl.uniform1f(U(hudProg, 'u_hudExtraLight'), hudExtraLight);
+        gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, n);
+        for (let i = 0; i < 2; i++) gl.vertexAttribDivisor(i, 0);
+      };
+
+      let run: Quad[] = [];
+      for (const q of quads) {
+        if (q.name === HOLIDAY_BANNER_PATCH_NAME && holidayBannerTex) {
+          flushAtlasBatch(run);
+          run = [];
+          const img = patchOf.get(q.name);
+          const w = q.w ?? img?.width ?? 256;
+          const h = q.h ?? img?.height ?? 58;
+          gl.useProgram(bannerProg);
+          gl.uniform4f(U(bannerProg, 'u_rect'), q.x, q.y, w, h);
+          gl.uniform2f(U(bannerProg, 'u_hudScale'), hudScaleX, hudScaleY);
+          gl.uniform1i(U(bannerProg, 'u_palRow'), paletteRow & 0xff);
+          gl.uniform1i(U(bannerProg, 'u_cutoutOnly'), canBlend ? 0 : 1);
+          gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, holidayBannerTex); gl.uniform1i(U(bannerProg, 'u_bannerTex'), 0);
+          gl.bindVertexArray(emptyVao);
+          gl.drawArrays(gl.TRIANGLES, 0, 6);
+        } else {
+          run.push(q);
+        }
+      }
+      flushAtlasBatch(run);
       gl.bindVertexArray(null);
       gl.disable(gl.BLEND);
     },

@@ -21,6 +21,13 @@ import {
   clampMouseSens,
   mouseSensitivityLabel,
 } from './mouse_controls.js';
+import {
+  HOLIDAY_BANNER_PATCH_NAME,
+  HOLIDAY_BANNER_VIRT_H,
+  HOLIDAY_BANNER_VIRT_W,
+  HOLIDAY_BANNER_VIRT_X,
+  HOLIDAY_BANNER_VIRT_Y,
+} from './christmas-greeting.js';
 
 const LINEHEIGHT = 16;
 const SKULLXOFF = -32;
@@ -167,6 +174,8 @@ export interface MenuHooks {
   saveGame?: (slot: number, description: string) => boolean;
   loadGame?: (slot: number) => boolean;
   onOpen?: () => void;
+  /** When true, main menu swaps M_DOOM for the DOOM-styled holiday greeting banner. */
+  useHolidayBanner?: () => boolean;
 }
 
 const clamp = (v: number, lo: number, hi: number): number => (v < lo ? lo : v > hi ? hi : v);
@@ -1123,7 +1132,19 @@ export class Menu {
 
     const quads: Quad[] = [];
     if (m.titles) {
-      for (const t of m.titles) quads.push({ name: t.lump, x: t.x, y: t.y });
+      for (const t of m.titles) {
+        if (t.lump === 'M_DOOM' && this.hooks.useHolidayBanner?.()) {
+          quads.push({
+            name: HOLIDAY_BANNER_PATCH_NAME,
+            x: HOLIDAY_BANNER_VIRT_X,
+            y: HOLIDAY_BANNER_VIRT_Y,
+            w: HOLIDAY_BANNER_VIRT_W,
+            h: HOLIDAY_BANNER_VIRT_H,
+          });
+        } else {
+          quads.push({ name: t.lump, x: t.x, y: t.y });
+        }
+      }
     }
 
     const ys = this.itemYs(m);

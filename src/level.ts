@@ -12,6 +12,7 @@ import { FRACUNIT } from './m_fixed.js';
 import { resolveAnims, type LayerAnim } from './p_anim.js';
 import { LIGHT_MOD_FLAT, wallFakeContrast } from './lighting.js';
 import { extractStaticSectorLights, type StaticSectorLight } from './pbr-lights.js';
+import { extractChristmasLevelData, type ChristmasLevelData } from './christmas.js';
 import {
   classifySurfaces, switchTextures, packSurface, isLiquidFlat, SPC_MOVING, SPC_SWITCH, SPC_FLOOR_ONLY,
   SURF_FLOOR, SURF_CEILING, SURF_WALL_UPPER, SURF_WALL_MIDDLE, SURF_WALL_LOWER, SURF_WALL_SOLID,
@@ -55,6 +56,8 @@ export interface LevelGeometry {
   anims: LayerAnim[];
   /** Static ceiling light fixtures & nukage pool centers for realtime PBR. */
   staticLights: StaticSectorLight[];
+  /** Christmas Render Pack 3D wall light strands & outdoor F_SKY1 snow emitters. */
+  christmas: ChristmasLevelData;
 }
 
 /** g_game.c: sky is SKY1..SKY4 by episode (Doom 1) or SKY1/2/3 by map (Doom II). */
@@ -116,6 +119,7 @@ interface GeoCache {
   /** Wall texture names that are one half of an SW1/SW2 switch pair. */
   switches: Set<string>;
   staticLights: StaticSectorLight[];
+  christmas: ChristmasLevelData;
 }
 
 // Per-map cache of everything that does NOT change when a sector's height moves:
@@ -204,6 +208,7 @@ function buildGeoCache(wad: Wad, map: DoomMap, wallTex: Map<string, Texture>, su
     surfaces: surfaceMeta ? classifySurfaces(map) : null,
     switches: surfaceMeta ? switchTextures(wallTex.keys()) : new Set(),
     staticLights: extractStaticSectorLights(map, cells),
+    christmas: extractChristmasLevelData(map, cells),
   };
   geoCache.set(map, cache);
   return cache;
@@ -221,7 +226,7 @@ export function buildLevelGeometry(
   surfaceMeta = false,
 ): LevelGeometry {
   const cache = geoCache.get(map) ?? buildGeoCache(wad, map, wallTex, surfaceMeta);
-  const { textures, flatLayerOf, wallLayerOf, cells, skyLayer, anims, surfaces, switches, staticLights } = cache;
+  const { textures, flatLayerOf, wallLayerOf, cells, skyLayer, anims, surfaces, switches, staticLights, christmas } = cache;
 
   // 8 floats, or 9 with the packed surface meta the G-buffer builds consume.
   const F = vertexStride(surfaceMeta) / 4;
@@ -448,7 +453,7 @@ export function buildLevelGeometry(
     count: n / F,
     skyVertices: skyScratch.subarray(0, sn) as Float32Array<ArrayBuffer>,
     skyCount: sn / 3,
-    textures, skyLayer, anims, staticLights,
+    textures, skyLayer, anims, staticLights, christmas,
   };
 }
 

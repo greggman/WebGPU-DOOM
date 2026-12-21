@@ -59,6 +59,8 @@ import {
 } from '../src/pbr.js';
 import { collectPbrLights } from '../src/pbr-lights.js';
 import {
+  CHRISTMAS_RETRO_PBR_PACK_ID,
+  CHRISTMAS_UPSCALED_PBR_PACK_ID,
   RETRO_PACK_ID,
   RETRO_PBR_PACK_ID,
   RETRO_UPSCALE_PACK_ID,
@@ -114,7 +116,7 @@ function parseWebpHeader(buf: Uint8Array): { width: number; height: number; hasA
   throw new Error(`Unsupported WebP chunk: ${chunk}`);
 }
 
-test('RenderPackRegistry ships all 4 Render Packs in order, resolves ?pack URLs, and supports GeometryPackConfig extensions', () => {
+test('RenderPackRegistry ships all 6 Render Packs in order, resolves ?pack URLs, and supports GeometryPackConfig extensions', () => {
   const reg = createDefaultRenderPackRegistry();
   const list = reg.list();
   assert.deepEqual(
@@ -130,6 +132,8 @@ test('RenderPackRegistry ships all 4 Render Packs in order, resolves ?pack URLs,
       { id: RETRO_UPSCALE_PACK_ID, label: 'Retro Upscale', texMode: 'upscaled', matMode: 'classic', geoMode: 'classic' },
       { id: RETRO_PBR_PACK_ID, label: 'Retro PBR', texMode: 'wad', matMode: 'pbr', geoMode: 'classic' },
       { id: RETRO_UPSCALED_PBR_PACK_ID, label: 'Retro Upscaled PBR', texMode: 'upscaled', matMode: 'pbr', geoMode: 'classic' },
+      { id: CHRISTMAS_RETRO_PBR_PACK_ID, label: 'Christmas Retro PBR', texMode: 'wad', matMode: 'pbr', geoMode: 'classic' },
+      { id: CHRISTMAS_UPSCALED_PBR_PACK_ID, label: 'Christmas Upscaled PBR', texMode: 'upscaled', matMode: 'pbr', geoMode: 'classic' },
     ],
   );
 
@@ -140,6 +144,8 @@ test('RenderPackRegistry ships all 4 Render Packs in order, resolves ?pack URLs,
   assert.equal(reg.resolveInitialPackId(''), RETRO_PACK_ID);
   assert.equal(reg.resolveInitialPackId('?pack=retro-pbr'), RETRO_PBR_PACK_ID);
   assert.equal(reg.resolveInitialPackId('?pack=retro-upscaled-pbr'), RETRO_UPSCALED_PBR_PACK_ID);
+  assert.equal(reg.resolveInitialPackId('?pack=christmas-retro-pbr'), CHRISTMAS_RETRO_PBR_PACK_ID);
+  assert.equal(reg.resolveInitialPackId('?pack=christmas-upscaled-pbr'), CHRISTMAS_UPSCALED_PBR_PACK_ID);
   assert.equal(reg.resolveInitialPackId('?pack=Retro%20PBR'), RETRO_PBR_PACK_ID);
   assert.equal(reg.resolveInitialPackId('?pack=Retro%20Upscaled%20PBR'), RETRO_UPSCALED_PBR_PACK_ID);
   assert.equal(reg.resolveInitialPackId('?pack=retro-upscale'), RETRO_UPSCALE_PACK_ID);
@@ -151,7 +157,7 @@ test('RenderPackRegistry ships all 4 Render Packs in order, resolves ?pack URLs,
     id: 'detailed-mesh',
     label: 'Detailed Mesh Pack',
     description: '3D meshes for walls and monsters with identical DOOM gameplay and physics',
-    order: 40,
+    order: 60,
     textures: { mode: 'upscaled', scale: 4 },
     materials: { mode: 'pbr', normalMaps: true, roughnessMaps: true, metallicMaps: true },
     geometry: { mode: 'mesh', wallMeshes: true, spriteMeshes: true, preserveVanillaPlaysim: true },
@@ -159,7 +165,7 @@ test('RenderPackRegistry ships all 4 Render Packs in order, resolves ?pack URLs,
   reg.register(meshPack);
   assert.deepEqual(
     reg.list().map((p) => p.id),
-    ['retro', 'retro-upscale', 'retro-pbr', 'retro-upscaled-pbr', 'detailed-mesh'],
+    ['retro', 'retro-upscale', 'retro-pbr', 'retro-upscaled-pbr', 'christmas-retro-pbr', 'christmas-upscaled-pbr', 'detailed-mesh'],
   );
 });
 
@@ -242,7 +248,11 @@ test('RenderPackController switches live across all 4 packs, rolls back failures
   assert.equal(pbrEnabled, true);
   assert.equal(pbrUrl, DEFAULT_PBR_UPSCALED_MANIFEST_URL);
 
-  // Cycle back to Retro
+  // Cycle advances through Christmas Retro PBR -> Christmas Upscaled PBR -> wraps back to Retro
+  assert.equal(await ctrl.cycle(), true);
+  assert.equal(ctrl.activeId, CHRISTMAS_RETRO_PBR_PACK_ID);
+  assert.equal(await ctrl.cycle(), true);
+  assert.equal(ctrl.activeId, CHRISTMAS_UPSCALED_PBR_PACK_ID);
   assert.equal(await ctrl.cycle(), true);
   assert.equal(ctrl.activeId, RETRO_PACK_ID);
   assert.equal(upscaledEnabled, false);

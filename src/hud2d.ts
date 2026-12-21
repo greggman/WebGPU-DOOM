@@ -15,6 +15,7 @@ import { SID_HUD, SID_WEAPON } from './spriteid.js';
 import { VIRT_W, VIRT_H, clipHudQuad } from './view.js';
 import { createEmptyHdInfo, WGSL_DOOM_SHADE_HELPERS } from './upscaled.js';
 import { WGSL_HUD_PBR_HELPER } from './pbr.js';
+import { HOLIDAY_BANNER_PATCH_NAME } from './christmas-greeting.js';
 
 export { VIRT_W, VIRT_H };
 
@@ -174,6 +175,45 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
 }
 `;
 
+const bannerShader = (gb: boolean): string => /* wgsl */ `
+${WGSL_DOOM_SHADE_HELPERS}
+struct BannerGlobals {
+  rect   : vec4f, // x, y, w, h in 320x200 virtual space
+  scale  : vec2f, // hudScaleX, hudScaleY
+  palRow : u32,
+  _pad   : u32,
+};
+@group(0) @binding(0) var<uniform> b : BannerGlobals;
+@group(0) @binding(1) var bannerTex : texture_2d<f32>;
+@group(0) @binding(2) var bannerSampler : sampler;
+
+struct VsOut {
+  @builtin(position) clip : vec4f,
+  @location(0) uv         : vec2f,
+};
+${gb ? 'struct FsOut { @location(0) color : vec4f, @location(1) nd : vec4f, @location(2) mval : vec4u, };' : ''}
+
+@vertex
+fn vs(@builtin(vertex_index) vi : u32) -> VsOut {
+  var corner = array(vec2f(0,0), vec2f(1,0), vec2f(1,1), vec2f(0,0), vec2f(1,1), vec2f(0,1));
+  let c = corner[vi];
+  let px = b.rect.x + c.x * b.rect.z;
+  let py = b.rect.y + c.y * b.rect.w;
+  var out : VsOut;
+  out.clip = vec4f((px / ${VIRT_W}.0 * 2.0 - 1.0) * b.scale.x, (1.0 - py / ${VIRT_H}.0 * 2.0) * b.scale.y, 0.0, 1.0);
+  out.uv = c;
+  return out;
+}
+
+@fragment
+fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
+  let tex = textureSample(bannerTex, bannerSampler, in.uv);
+  if (tex.a < 0.02) { discard; }
+  let rgb = applyDoomPaletteTint(tex.rgb, b.palRow);
+  ${gb ? `var o : FsOut; o.color = vec4f(rgb, tex.a); o.nd = vec4f(0.0, 0.0, 0.0, 0.0); o.mval = vec4u(u32(in.uv.x * 65535.0), u32(in.uv.y * 65535.0), 0u, ${SID_HUD}u); return o;` : 'return vec4f(rgb, tex.a);'}
+}
+`;
+
 const FLOATS = 8; // vec4f rect + vec4f meta
 const INSTANCE_STRIDE = FLOATS * 4; // 32 bytes
 
@@ -187,13 +227,15 @@ export interface Hud2D {
   /** Update the centered 4:3 NDC scale and 35Hz fuzz tic counter. */
   setGlobals(scaleX: number, scaleY: number, fuzzTick: number): void;
   /** Toggle sampling from the upscaled HD HUD atlas. */
-  setUpscaled(on: boolean): void;
+  setUpscaled(on: boolean, nearestFilter?: boolean): void;
   /** Bind a loaded HD HUD atlas texture + HdEntry table. */
   setHdAtlas(hdTexture: GPUTexture, hdInfoData: Float32Array<ArrayBuffer>): void;
   /** Toggle realtime PBR HUD shading and feed its per-frame lighting inputs. */
   setPbr(on: boolean, yawRad?: number, playerLight?: number, extraLight?: number, timeSec?: number): void;
   /** Bind externally-owned PBR HUD atlas textures (normal / ORM / emissive) + HdEntry table. */
   setPbrAtlas(nrmTex: GPUTexture, ormTex: GPUTexture, emiTex: GPUTexture, pbrInfoData: Float32Array<ArrayBuffer>): void;
+  /** Upload (or clear) the dynamic DOOM-styled holiday greeting banner canvas. */
+  setHolidayBanner(canvas: HTMLCanvasElement | null, nearestFilter?: boolean): void;
   /** Reset the per-frame instance cursor (and free any buffers retired last frame). */
   beginFrame(): void;
   /** Append a batch of quads and record a draw. Grows dynamically with no 512 cap. */
@@ -351,6 +393,43 @@ export function createHud2D(
     mipmapFilter: 'linear',
     lodMaxClamp: 3,
   });
+  const hdNearestSampler = device.createSampler({
+    label: 'hud-hd-nearest-sampler',
+    magFilter: 'nearest',
+    minFilter: 'nearest',
+    mipmapFilter: 'nearest',
+    lodMaxClamp: 0,
+  });
+  let useNearestHdSampler = false;
+
+  // Dedicated lightweight pipeline for the dynamic DOOM holiday greeting banner texture
+  const bannerModule = device.createShaderModule({ label: 'hud-holiday-banner', code: bannerShader(!!gbufferFormat) });
+  const bannerLayout = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+    ],
+  });
+  const bannerPipeline = device.createRenderPipeline({
+    label: 'hud-holiday-banner',
+    layout: device.createPipelineLayout({ bindGroupLayouts: [bannerLayout] }),
+    vertex: { module: bannerModule, entryPoint: 'vs' },
+    fragment: { module: bannerModule, entryPoint: 'fs', targets },
+    primitive: { topology: 'triangle-list' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
+  });
+  const bannerUniformBuf = device.createBuffer({
+    label: 'hud-banner-uniform',
+    size: 32,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  const bannerUniformScratch = new ArrayBuffer(32);
+  const bannerUniformF32 = new Float32Array(bannerUniformScratch);
+  const bannerUniformU32 = new Uint32Array(bannerUniformScratch);
+  let holidayBannerTex: GPUTexture | null = null;
+  let holidayBannerBindGroup: GPUBindGroup | null = null;
+  const retiredTextures: GPUTexture[] = [];
 
   const makeDummyTex = (label: string, r: number, g: number, b: number, a: number): GPUTexture => {
     const t = device.createTexture({
@@ -391,7 +470,7 @@ export function createHud2D(
       { binding: 3, resource: colormapView },
       { binding: 4, resource: { buffer: hudGlobalsBuf } },
       { binding: 5, resource: hdAtlasTex.createView({ dimension: '2d-array' }) },
-      { binding: 6, resource: hdSampler },
+      { binding: 6, resource: useNearestHdSampler ? hdNearestSampler : hdSampler },
       { binding: 7, resource: { buffer: hdInfoBuf } },
       { binding: 8, resource: pbrNrmTex.createView({ dimension: '2d-array' }) },
       { binding: 9, resource: pbrOrmTex.createView({ dimension: '2d-array' }) },
@@ -440,13 +519,16 @@ export function createHud2D(
       hudGlobalsU32[2] = fuzzTick >>> 0;
       device.queue.writeBuffer(hudGlobalsBuf, 0, hudGlobalsScratch);
     },
-    setUpscaled(on: boolean) {
+    setUpscaled(on: boolean, nearestFilter = false) {
       hudGlobalsU32[3] = on ? 1 : 0;
       device.queue.writeBuffer(hudGlobalsBuf, 0, hudGlobalsScratch);
+      if (nearestFilter !== useNearestHdSampler) {
+        useNearestHdSampler = nearestFilter;
+        bindGroup = makeBindGroup();
+      }
     },
     setHdAtlas(nextTex: GPUTexture, nextInfo: Float32Array<ArrayBuffer>) {
-      hdAtlasTex.destroy();
-      hdInfoBuf.destroy();
+      retiredBufs.push(hdInfoBuf);
       hdAtlasTex = nextTex;
       hdInfoBuf = device.createBuffer({
         label: 'hud-hd-info',
@@ -465,7 +547,7 @@ export function createHud2D(
       device.queue.writeBuffer(hudGlobalsBuf, 0, hudGlobalsScratch);
     },
     setPbrAtlas(nrmTex: GPUTexture, ormTex: GPUTexture, emiTex: GPUTexture, nextInfo: Float32Array<ArrayBuffer>) {
-      pbrInfoBuf.destroy();
+      retiredBufs.push(pbrInfoBuf);
       pbrNrmTex = nrmTex;
       pbrOrmTex = ormTex;
       pbrEmiTex = emiTex;
@@ -477,54 +559,103 @@ export function createHud2D(
       device.queue.writeBuffer(pbrInfoBuf, 0, nextInfo);
       bindGroup = makeBindGroup();
     },
+    setHolidayBanner(canvas: HTMLCanvasElement | null, nearestFilter = false) {
+      if (holidayBannerTex) {
+        retiredTextures.push(holidayBannerTex);
+        holidayBannerTex = null;
+        holidayBannerBindGroup = null;
+      }
+      if (!canvas || canvas.width <= 0 || canvas.height <= 0) return;
+      const tex = device.createTexture({
+        label: 'hud-holiday-banner-tex',
+        size: [canvas.width, canvas.height],
+        format: 'rgba8unorm',
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+      device.queue.copyExternalImageToTexture({ source: canvas }, { texture: tex }, [canvas.width, canvas.height]);
+      holidayBannerTex = tex;
+      holidayBannerBindGroup = device.createBindGroup({
+        layout: bannerLayout,
+        entries: [
+          { binding: 0, resource: { buffer: bannerUniformBuf } },
+          { binding: 1, resource: tex.createView() },
+          { binding: 2, resource: nearestFilter ? hdNearestSampler : hdSampler },
+        ],
+      });
+    },
     beginFrame() {
       cursor = 0;
       while (retiredBufs.length > 0) retiredBufs.pop()!.destroy();
+      while (retiredTextures.length > 0) retiredTextures.pop()!.destroy();
     },
     draw(rp, quads, paletteRow) {
       if (quads.length === 0) return;
-      ensureCapacity(cursor + quads.length);
-      const start = cursor;
-      let n = 0;
-      for (const q of quads) {
-        const layer = layerOf.get(q.name);
-        const img = patchOf.get(q.name);
-        if (layer === undefined || !img) continue;
-        // patch offsets anchor the graphic — weapon sprites, digits and centred overlays use them.
-        const w = q.w ?? img.width;
-        const h = q.h ?? img.height;
-        const clipped = clipHudQuad(
-          q.x - img.leftOffset * (w / img.width),
-          q.y - img.topOffset * (h / img.height),
-          w,
-          h,
-          q.clipBottom,
+      const flushAtlasBatch = (batch: Quad[]): void => {
+        if (batch.length === 0) return;
+        ensureCapacity(cursor + batch.length);
+        const start = cursor;
+        let n = 0;
+        for (const q of batch) {
+          const layer = layerOf.get(q.name);
+          const img = patchOf.get(q.name);
+          if (layer === undefined || !img) continue;
+          const w = q.w ?? img.width;
+          const h = q.h ?? img.height;
+          const clipped = clipHudQuad(
+            q.x - img.leftOffset * (w / img.width),
+            q.y - img.topOffset * (h / img.height),
+            w,
+            h,
+            q.clipBottom,
+          );
+          if (!clipped) continue;
+          const o = cursor * FLOATS;
+          instanceData[o + 0] = clipped.x;
+          instanceData[o + 1] = clipped.y;
+          instanceData[o + 2] = clipped.w;
+          instanceData[o + 3] = clipped.h;
+          instanceData[o + 4] = layer | ((q.sid ?? SID_HUD) << 16);
+          instanceData[o + 5] = (paletteRow & 0xff) | (q.fuzz ? 256 : 0);
+          instanceData[o + 6] = q.cmapRow ?? -1;
+          instanceData[o + 7] = clipped.vMax;
+          cursor++; n++;
+        }
+        if (n === 0) return;
+        device.queue.writeBuffer(
+          instanceBuf, start * INSTANCE_STRIDE,
+          instanceData, start * FLOATS, n * FLOATS,
         );
-        if (!clipped) continue;
-        const o = cursor * FLOATS;
-        instanceData[o + 0] = clipped.x;
-        instanceData[o + 1] = clipped.y;
-        instanceData[o + 2] = clipped.w;
-        instanceData[o + 3] = clipped.h;
-        // Category in high 16 bits; layer index in low 16.
-        instanceData[o + 4] = layer | ((q.sid ?? SID_HUD) << 16);
-        instanceData[o + 5] = (paletteRow & 0xff) | (q.fuzz ? 256 : 0);
-        instanceData[o + 6] = q.cmapRow ?? -1;
-        instanceData[o + 7] = clipped.vMax;
-        cursor++; n++;
+        rp.setPipeline(pipeline);
+        rp.setBindGroup(0, bindGroup);
+        rp.setVertexBuffer(0, instanceBuf);
+        rp.draw(6, n, 0, start);
+      };
+
+      let run: Quad[] = [];
+      for (const q of quads) {
+        if (q.name === HOLIDAY_BANNER_PATCH_NAME && holidayBannerBindGroup) {
+          flushAtlasBatch(run);
+          run = [];
+          const img = patchOf.get(q.name);
+          const w = q.w ?? img?.width ?? 256;
+          const h = q.h ?? img?.height ?? 58;
+          bannerUniformF32[0] = q.x;
+          bannerUniformF32[1] = q.y;
+          bannerUniformF32[2] = w;
+          bannerUniformF32[3] = h;
+          bannerUniformF32[4] = hudGlobalsF32[0];
+          bannerUniformF32[5] = hudGlobalsF32[1];
+          bannerUniformU32[6] = paletteRow & 0xff;
+          bannerUniformU32[7] = 0;
+          device.queue.writeBuffer(bannerUniformBuf, 0, bannerUniformScratch);
+          rp.setPipeline(bannerPipeline);
+          rp.setBindGroup(0, holidayBannerBindGroup);
+          rp.draw(6);
+        } else {
+          run.push(q);
+        }
       }
-      if (n === 0) return;
-
-      // Write only this batch's region, and draw it with firstInstance=start.
-      device.queue.writeBuffer(
-        instanceBuf, start * INSTANCE_STRIDE,
-        instanceData, start * FLOATS, n * FLOATS,
-      );
-
-      rp.setPipeline(pipeline);
-      rp.setBindGroup(0, bindGroup);
-      rp.setVertexBuffer(0, instanceBuf);
-      rp.draw(6, n, 0, start);
+      flushAtlasBatch(run);
     },
   };
 }

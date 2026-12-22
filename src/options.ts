@@ -1,7 +1,18 @@
-// Persistent user options backed by localStorage.
-// Kept pure/injectable so unit tests can run without a browser DOM.
+// Persistent in-game Options (the DOOM Options / Sound Volume menus and the
+// F5 / F8 / F11 hotkeys) backed by localStorage under OPTIONS_STORAGE_KEY.
+// Kept pure/injectable so unit tests can run without a browser DOM; storage
+// access goes through the shared hardened core in preferences.ts.
 
-export const OPTIONS_STORAGE_KEY = 'webgpu-doom:options:v1';
+import {
+  OPTIONS_STORAGE_KEY,
+  getDefaultPreferenceStorage,
+  readPreferenceJson,
+  writePreferenceJson,
+  type PreferenceReader,
+  type PreferenceStorage,
+} from './preferences.js';
+
+export { OPTIONS_STORAGE_KEY };
 
 export interface DoomOptions {
   /** Sound effects volume, 0..15 (default 8). */
@@ -46,35 +57,20 @@ export function sanitizeOptions(raw: unknown): DoomOptions {
   };
 }
 
-export function getDefaultStorage(): Storage | null {
-  try {
-    return typeof globalThis !== 'undefined' && 'localStorage' in globalThis
-      ? globalThis.localStorage
-      : null;
-  } catch {
-    return null;
-  }
+/** The page's localStorage when usable (never Node's stub, never a blocked frame). */
+export function getDefaultStorage(): PreferenceStorage | null {
+  return getDefaultPreferenceStorage();
 }
 
-export function loadOptions(storage: Pick<Storage, 'getItem'> | null = getDefaultStorage()): DoomOptions {
-  if (!storage) return { ...DEFAULT_OPTIONS };
-  try {
-    const raw = storage.getItem(OPTIONS_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_OPTIONS };
-    return sanitizeOptions(JSON.parse(raw));
-  } catch {
-    return { ...DEFAULT_OPTIONS };
-  }
+export function loadOptions(storage: PreferenceReader | null = getDefaultStorage()): DoomOptions {
+  const raw = readPreferenceJson(OPTIONS_STORAGE_KEY, storage);
+  return raw === null ? { ...DEFAULT_OPTIONS } : sanitizeOptions(raw);
 }
 
 export function saveOptions(
   opts: DoomOptions,
-  storage: Pick<Storage, 'setItem'> | null = getDefaultStorage(),
+  storage: Pick<PreferenceStorage, 'setItem'> | null = getDefaultStorage(),
 ): void {
-  if (!storage) return;
-  try {
-    storage.setItem(OPTIONS_STORAGE_KEY, JSON.stringify(sanitizeOptions(opts)));
-  } catch {
-    // Ignore storage quota or private-mode security errors.
-  }
+  // Storage quota / private-mode security errors are swallowed by the core.
+  writePreferenceJson(OPTIONS_STORAGE_KEY, sanitizeOptions(opts), storage);
 }

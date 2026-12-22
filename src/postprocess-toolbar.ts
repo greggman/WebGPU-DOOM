@@ -12,22 +12,25 @@
 //
 // Persists filter preferences in localStorage (overridden by URL params
 // ?pp=<name> or ?screen=...&obj=...) and keeps src/author/license attribution
-// and cursor iMouse in sync. Backend-agnostic: only touches PostProcessControl.
+// and cursor iMouse in sync. Only an explicit user interaction writes to
+// storage, and each control writes only its own family (filters vs. Water
+// PBR), so a URL-driven page load or a Render-Pack-driven Water PBR flip can
+// never clobber a saved preference. Backend-agnostic: only touches
+// PostProcessControl.
 
 import type { PostProcessControl, PostEffectInfo } from './renderer.js';
 import {
-  NONE_EFFECT, CUSTOM_EFFECT, FILTER_STORAGE_KEY,
+  NONE_EFFECT, CUSTOM_EFFECT,
   OBJECT_CATEGORIES, OBJECT_CATEGORY_GROUPS,
-  createDefaultFilterConfig, getScreenEffects, getSurfaceEffects,
+  getScreenEffects, getSurfaceEffects,
   summarizeObjectsFilter, countActiveObjectFilters, hasAnyActiveFilter,
-  hasFilterUrlParams, parseFilterConfigFromSearch, writeFilterConfigToParams,
-  serializeFilterConfigToJson, parseFilterConfigFromJson,
+  writeFilterConfigToParams,
+  resolveInitialFilterConfig, saveFilterConfigPreference,
   type FilterConfig, type ObjectCategoryId,
 } from './filter-config.js';
 import {
-  WATER_PBR_STORAGE_KEY,
-  resolveInitialWaterPbr,
-  serializeWaterPbrToJson,
+  resolveInitialWaterPbrPreference,
+  saveWaterPbrPreference,
   writeWaterPbrToParams,
 } from './water-pbr.js';
 
@@ -56,46 +59,6 @@ function populateSelect(
     mixed.hidden = true;
     mixed.disabled = true;
     sel.appendChild(mixed);
-  }
-}
-
-function loadSavedConfig(effects: readonly PostEffectInfo[]): FilterConfig | null {
-  try {
-    return parseFilterConfigFromJson(window.localStorage.getItem(FILTER_STORAGE_KEY), effects);
-  } catch {
-    return null;
-  }
-}
-
-function saveConfig(cfg: FilterConfig): void {
-  try {
-    if (hasAnyActiveFilter(cfg)) {
-      window.localStorage.setItem(FILTER_STORAGE_KEY, serializeFilterConfigToJson(cfg));
-    } else {
-      window.localStorage.removeItem(FILTER_STORAGE_KEY);
-    }
-  } catch {
-    // Ignore storage failures (e.g. private browsing / quota).
-  }
-}
-
-function loadSavedWaterPbr(): string | null {
-  try {
-    return window.localStorage.getItem(WATER_PBR_STORAGE_KEY);
-  } catch {
-    return null;
-  }
-}
-
-function saveWaterPbr(enabled: boolean): void {
-  try {
-    if (enabled) {
-      window.localStorage.setItem(WATER_PBR_STORAGE_KEY, serializeWaterPbrToJson(true));
-    } else {
-      window.localStorage.removeItem(WATER_PBR_STORAGE_KEY);
-    }
-  } catch {
-    // Ignore storage failures (e.g. private browsing / quota).
   }
 }
 
@@ -325,7 +288,16 @@ export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProces
     history.replaceState(null, '', location.pathname + (qs ? `?${qs}` : '') + location.hash);
   }
 
-  function syncUI(opts: { persist?: boolean; updateUrl?: boolean; notifyEditor?: boolean } = {}): void {
+  interface SyncOptions {
+    /** Persist the screen + per-object filter config (user touched a filter control). */
+    persistFilters?: boolean;
+    /** Persist the Water/Liquid PBR state (user touched the toggle or Reset). */
+    persistWaterPbr?: boolean;
+    updateUrl?: boolean;
+    notifyEditor?: boolean;
+  }
+
+  function syncUI(opts: SyncOptions = {}): void {
     const cfg = pp.getFilterConfig();
     const waterPbr = pp.isWaterPbrEnabled();
     const objSummary = summarizeObjectsFilter(cfg, pp.effects);
@@ -371,10 +343,8 @@ export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProces
 
     showMeta(pp.current());
 
-    if (opts.persist) {
-      saveConfig(cfg);
-      saveWaterPbr(waterPbr);
-    }
+    if (opts.persistFilters) saveFilterConfigPreference(cfg);
+    if (opts.persistWaterPbr) saveWaterPbrPreference(waterPbr);
     if (opts.updateUrl) syncUrl(cfg, waterPbr);
     if (opts.notifyEditor) {
       window.dispatchEvent(new CustomEvent('pp-filter-change', { detail: { effect: pp.current() } }));
@@ -383,32 +353,31 @@ export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProces
 
   // Initial load: URL params take precedence over saved localStorage preferences;
   // default is clean vanilla DOOM (all 'none', Water/Liquid Realtime PBR OFF —
-  // ?waterPbr=1 or a saved preference can opt in).
-  const initialConfig = hasFilterUrlParams(location.search)
-    ? parseFilterConfigFromSearch(location.search, pp.effects)
-    : (loadSavedConfig(pp.effects) ?? createDefaultFilterConfig());
-  pp.setFilterConfig(initialConfig);
-  pp.setWaterPbrEnabled(resolveInitialWaterPbr(location.search, loadSavedWaterPbr()));
+  // ?waterPbr=1 or a saved preference can opt in). Nothing is written back here.
+  pp.setFilterConfig(resolveInitialFilterConfig(location.search, pp.effects));
+  pp.setWaterPbrEnabled(resolveInitialWaterPbrPreference(location.search));
   syncUI();
 
   // Render Pack transitions (e.g. entering "Retro PBR") flip Water/Liquid PBR
-  // programmatically; keep the panel, badge and URL in sync.
+  // programmatically; keep the panel, badge and URL in sync. Persistence is NOT
+  // done here: the startup restore of a saved/URL pack must not write anything,
+  // and a user-picked pack persists its resulting water state in game.ts.
   pp.onWaterPbrChange?.(() => {
-    syncUI({ persist: true, updateUrl: true });
+    syncUI({ updateUrl: true });
   });
 
   // ---- Toolbar handlers ---------------------------------------------------
 
   screenSel?.addEventListener('change', () => {
     pp.setScreenEffect(screenSel.value);
-    syncUI({ persist: true, updateUrl: true, notifyEditor: true });
+    syncUI({ persistFilters: true, updateUrl: true, notifyEditor: true });
     canvas.focus();
   });
 
   surfaceSel.addEventListener('change', () => {
     if (surfaceSel.value === CUSTOM_EFFECT) return;
     pp.setAllObjectEffects(surfaceSel.value);
-    syncUI({ persist: true, updateUrl: true, notifyEditor: true });
+    syncUI({ persistFilters: true, updateUrl: true, notifyEditor: true });
     canvas.focus();
   });
 
@@ -435,20 +404,22 @@ export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProces
     panel.resetBtn.addEventListener('click', () => {
       pp.resetFilters();
       pp.setWaterPbrEnabled(false);
-      syncUI({ persist: true, updateUrl: true, notifyEditor: true });
+      // Reset is an explicit choice: persist the defaults so a refresh does not
+      // resurrect the old filters or a saved Water PBR ON.
+      syncUI({ persistFilters: true, persistWaterPbr: true, updateUrl: true, notifyEditor: true });
       canvas.focus();
     });
 
     panel.screenSelect.addEventListener('change', () => {
       pp.setScreenEffect(panel.screenSelect.value);
-      syncUI({ persist: true, updateUrl: true, notifyEditor: true });
+      syncUI({ persistFilters: true, updateUrl: true, notifyEditor: true });
       canvas.focus();
     });
 
     panel.allSelect.addEventListener('change', () => {
       if (panel.allSelect.value === CUSTOM_EFFECT) return;
       pp.setAllObjectEffects(panel.allSelect.value);
-      syncUI({ persist: true, updateUrl: true, notifyEditor: true });
+      syncUI({ persistFilters: true, updateUrl: true, notifyEditor: true });
       canvas.focus();
     });
 
@@ -456,14 +427,14 @@ export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProces
       const sel = panel.catSelects.get(cat.id)!;
       sel.addEventListener('change', () => {
         pp.setObjectEffect(cat.id, sel.value);
-        syncUI({ persist: true, updateUrl: true, notifyEditor: true });
+        syncUI({ persistFilters: true, updateUrl: true, notifyEditor: true });
         canvas.focus();
       });
     }
 
     panel.waterPbrCheckbox.addEventListener('change', () => {
       pp.setWaterPbrEnabled(panel.waterPbrCheckbox.checked);
-      syncUI({ persist: true, updateUrl: true });
+      syncUI({ persistWaterPbr: true, updateUrl: true });
     });
 
     // Keep dropdown keyboard navigation isolated from DOOM gameplay controls;

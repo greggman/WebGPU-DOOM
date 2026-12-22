@@ -225,6 +225,10 @@ export interface AutomapCore {
   stop(): void;
   /** AM_LevelInit + AM_Stop: close automap and reset level-scoped state (marks, bounds, zoom, iddt). */
   resetLevel(): void;
+  /** Restore a persisted Follow Mode preference silently (no HUD message, no sound). */
+  setFollowMode(on: boolean): void;
+  /** Restore a persisted Grid preference silently (no HUD message, no sound). */
+  setGrid(on: boolean): void;
   /** iddt cheat cycle (only active while automap is open). Returns true if applied. */
   cheatCycle(): boolean;
   /** Handle keydown (down=true) or keyup (down=false). Returns true if consumed. */
@@ -379,6 +383,15 @@ export function createAutomapCore(bufferBytes = 1 << 18): AutomapCore {
     stop,
     resetLevel,
     clearHeldKeys,
+
+    setFollowMode(on: boolean): void {
+      followMode = Boolean(on);
+      if (followMode) clearPanKeys();
+    },
+
+    setGrid(on: boolean): void {
+      grid = Boolean(on);
+    },
 
     cheatCycle(): boolean {
       // Vanilla am_map.c AM_Responder: iddt only triggers when automap is open.

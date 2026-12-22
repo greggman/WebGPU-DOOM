@@ -15,6 +15,11 @@ import { CRT_DISPLAY_ASPECT, computePaletteRow, computeViewportLayout, computePs
 import { createIntermission, parTimeForMap, nextMapName, intermissionPercent } from './wi_stuff.js';
 import { createFinale } from './f_finale.js';
 import { loadOptions, saveOptions } from './options.js';
+import {
+  loadAutomapPrefs, loadControlsPrefs, saveAutomapPrefs, saveControlsPrefs, saveRenderPackPref,
+  DEFAULT_CONTROLS_PREFS, type AutomapPrefs, type ControlsPrefs,
+} from './preferences.js';
+import { saveWaterPbrPreference } from './water-pbr.js';
 import { computeViewRect, buildViewBorder } from './viewborder.js';
 import { attractStep, isBrowserChord, isModifierOnlyKey } from './attract.js';
 import { showEndoomOverlay } from './endoom.js';
@@ -26,7 +31,7 @@ import {
 } from './sound.js';
 import { createStatusBar, pspriteLump, drawText } from './st_stuff.js';
 import { Menu } from './m_menu.js';
-import { MouseControls, MOUSE_SENS_DEFAULT, clampPitch } from './mouse_controls.js';
+import { MouseControls, clampPitch } from './mouse_controls.js';
 import { wireControlsUI, type ControlsUIHandle } from './controls-ui.js';
 import { buildCrosshairQuad, shouldDrawCrosshair } from './crosshair.js';
 import { PauseController, TICRATE, MS_PER_TIC, type GameMode } from './pause.js';
@@ -355,6 +360,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
         }
         if (requested === 'next' || requested === 'cycle') {
           void renderPacks.cycle().then((ok) => {
+            if (ok) persistRenderPackSelection();
             consoleLog.push(ok ? `render pack: ${renderPacks.activePack.label}` : (renderPacks.error ?? 'render pack failed'));
             while (consoleLog.length > 6) consoleLog.shift();
           });
@@ -368,6 +374,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
           break;
         }
         void renderPacks.select(match.id).then((ok) => {
+          if (ok) persistRenderPackSelection();
           consoleLog.push(ok ? `render pack: ${renderPacks.activePack.label}` : (renderPacks.error ?? 'render pack failed'));
           while (consoleLog.length > 6) consoleLog.shift();
         });
@@ -403,6 +410,62 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   let statusBarVisible = true;
   const input = new InputState();
   let controlsUi: ControlsUIHandle | null = null;
+
+  // --- persisted user preferences (preferences.ts) --------------------------
+  // Controls (mouse, mouselook, auto-aim, crosshair, Always Run) are restored
+  // into the engine BEFORE the menu and the Controls panel are built, so the
+  // live state, the in-game Options slider and every DOM control agree from the
+  // first frame. Nothing is written back until the user touches a control
+  // (`prefsReady` gates the writes so the construction-time hook pushes below
+  // never echo the just-loaded values into storage).
+  let prefsReady = false;
+  const currentControlsPrefs = (): ControlsPrefs => ({
+    alwaysRun: input.alwaysRun,
+    mouseSens: mouse.sensitivity,
+    mouseMove: mouse.mouseMove,
+    verticalLook: mouse.verticalLook,
+    invertMouseY: mouse.invertY,
+    autoAim: autoAimEnabled,
+    crosshair: crosshairEnabled,
+  });
+  function applyControlsPrefs(p: ControlsPrefs): void {
+    input.setAlwaysRun(p.alwaysRun);
+    mouse.setSensitivity(p.mouseSens);
+    // Vertical look and mouse forward/back are mutually exclusive in MouseControls.
+    if (p.verticalLook) mouse.setVerticalLook(true);
+    else mouse.setMouseMove(p.mouseMove);
+    mouse.setInvertY(p.invertMouseY);
+    autoAimEnabled = p.autoAim;
+    crosshairEnabled = p.crosshair;
+    // Attract demos always run with vanilla auto-aim (see playDemo); live play follows the preference.
+    if (mode !== 'attract') cur.level.player.autoAim = autoAimEnabled;
+    cur.level.player.pitch = 0;
+  }
+  function persistControls(): void {
+    if (prefsReady) saveControlsPrefs(currentControlsPrefs());
+  }
+  const controlsPrefs = loadControlsPrefs();
+  applyControlsPrefs(controlsPrefs);
+
+  // Automap Follow Mode (F) / Grid (G) are display-only toggles; restore them
+  // and persist only when the user flips one.
+  let lastAutomapPrefs: AutomapPrefs = loadAutomapPrefs();
+  renderer.automap.setFollowMode(lastAutomapPrefs.followMode);
+  renderer.automap.setGrid(lastAutomapPrefs.grid);
+  function persistAutomapPrefs(): void {
+    const next: AutomapPrefs = { followMode: renderer.automap.followMode, grid: renderer.automap.grid };
+    if (next.followMode === lastAutomapPrefs.followMode && next.grid === lastAutomapPrefs.grid) return;
+    lastAutomapPrefs = next;
+    saveAutomapPrefs(next);
+  }
+
+  // A user-chosen Render Pack (selector or console) is remembered together with
+  // the Water/Liquid PBR state it resulted in, so a refresh restores exactly what
+  // the user last saw (including a manual Water PBR OFF inside a PBR pack).
+  function persistRenderPackSelection(): void {
+    saveRenderPackPref(renderPacks.activeId);
+    if (renderer.postProcess) saveWaterPbrPreference(renderer.postProcess.isWaterPbrEnabled());
+  }
 
   function saveCurrentGame(slot: number, description: string): boolean {
     if (mode !== 'play' || cur.level.player.state !== PST_LIVE || cur.level.player.health <= 0) {
@@ -495,6 +558,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     setMouseSens: (v) => {
       mouse.setSensitivity(v);
       controlsUi?.sync();
+      persistControls();
     },
     showMessage: (msg, force) => showHudMessage(msg, force),
     onOptionsChange: (opts) => saveOptions(opts),
@@ -506,63 +570,59 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       clearInput();
       releasePointerLock();
     },
-  }, loadOptions());
+  }, { ...loadOptions(), mouseSens: controlsPrefs.mouseSens });
 
   controlsUi = wireControlsUI(canvas, {
-    getState: () => ({
-      alwaysRun: input.alwaysRun,
-      mouseSens: mouse.sensitivity,
-      mouseMove: mouse.mouseMove,
-      verticalLook: mouse.verticalLook,
-      invertMouseY: mouse.invertY,
-      autoAim: autoAimEnabled,
-      crosshair: crosshairEnabled,
-    }),
+    getState: currentControlsPrefs,
     setAlwaysRun: (on) => {
       input.setAlwaysRun(on);
       controlsUi?.sync();
+      persistControls();
     },
     setMouseSens: (v) => {
       mouse.setSensitivity(v);
       menu.syncMouseSens(mouse.sensitivity);
       controlsUi?.sync();
+      persistControls();
     },
     setMouseMove: (on) => {
       mouse.setMouseMove(on);
       if (!mouse.verticalLook) cur.level.player.pitch = 0;
       controlsUi?.sync();
+      persistControls();
     },
     setVerticalLook: (on) => {
       mouse.setVerticalLook(on);
       if (!mouse.verticalLook) cur.level.player.pitch = 0;
       controlsUi?.sync();
+      persistControls();
     },
     setInvertMouseY: (on) => {
       mouse.setInvertY(on);
       controlsUi?.sync();
+      persistControls();
     },
     setAutoAim: (on) => {
       autoAimEnabled = on;
       if (mode !== 'attract') cur.level.player.autoAim = on;
       controlsUi?.sync();
+      persistControls();
     },
     setCrosshair: (on) => {
       crosshairEnabled = on;
       controlsUi?.sync();
+      persistControls();
     },
     resetDefaults: () => {
-      input.setAlwaysRun(false);
-      mouse.setSensitivity(MOUSE_SENS_DEFAULT);
-      mouse.setInvertY(false);
-      mouse.setMouseMove(true);
-      autoAimEnabled = true;
-      crosshairEnabled = false;
-      cur.level.player.pitch = 0;
-      if (mode !== 'attract') cur.level.player.autoAim = true;
+      applyControlsPrefs({ ...DEFAULT_CONTROLS_PREFS });
       menu.syncMouseSens(mouse.sensitivity);
       controlsUi?.sync();
+      // Reset is an explicit choice: persist the defaults so a refresh does not
+      // resurrect the old settings.
+      persistControls();
     },
   });
+  prefsReady = true;
 
   // --- input ---------------------------------------------------------------
   // Latched weapon-slot request (0..6 from Digit1..Digit7), drained on the next
@@ -706,6 +766,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     if (renderer.automap.key(e.code, true, e.repeat)) {
       const msg = renderer.automap.consumeMessage();
       if (msg) cur.level.player.message = msg;
+      persistAutomapPrefs(); // F (Follow Mode) / G (Grid) are user preferences
       e.preventDefault();
       return;
     }
@@ -1317,7 +1378,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   // pausing or switching visual Render Packs is a normal user action.
   wireRenderPackSelector(canvas, renderPacks, (msg) => {
     if (messagesEnabled && mode === 'play') { hudMsg = msg; hudMsgTimer = HUD_MSG_MS; }
-  });
+  }, { onUserSelect: () => persistRenderPackSelection() });
 
   (globalThis as Record<string, unknown>).__game = {
     togglePause(): boolean { return pause.toggleToolbarPause(performance.now()); },
@@ -1385,6 +1446,21 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
           menuTyping: menu.isTyping(),
           menuMessage: menu.currentMessage(),
           menuSlots: [...menu.slotLabels()],
+          // Live preference-driven engine state (headless persistence checks).
+          controls: currentControlsPrefs(),
+          options: menu.getOptions(),
+          automap: { active: renderer.automap.active, followMode: renderer.automap.followMode, grid: renderer.automap.grid },
+          renderPack: renderPacks.activeId,
+          renderPackStatus: renderPacks.status,
+          crosshairDrawn: shouldDrawCrosshair({
+            enabled: crosshairEnabled,
+            mode,
+            menuActive: menu.active,
+            automapActive: renderer.automap.active,
+            consoleOpen,
+            freeCamActive: freeCam.active,
+            playerDead: p.state === PST_DEAD,
+          }),
         };
       },
     };

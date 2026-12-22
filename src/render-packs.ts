@@ -17,6 +17,7 @@ import {
   DEFAULT_PBR_UPSCALED_MANIFEST_URL,
 } from './pbr.js';
 import { resolveWaterPbrForPackTransition } from './water-pbr.js';
+import { RENDER_PACK_ID_PATTERN } from './preferences.js';
 
 export const RETRO_PACK_ID = 'retro';
 export const RETRO_UPSCALE_PACK_ID = 'retro-upscale';
@@ -190,7 +191,7 @@ export const DEFAULT_RENDER_PACKS: readonly RenderPack[] = [
   RETRO_UPSCALED_PBR_PACK,
 ];
 
-const VALID_PACK_ID = /^[a-z0-9][a-z0-9_-]*$/;
+const VALID_PACK_ID = RENDER_PACK_ID_PATTERN;
 
 interface RegisteredPack {
   pack: RenderPack;
@@ -253,8 +254,16 @@ export class RenderPackRegistry {
       .map(({ pack }) => pack);
   }
 
-  /** Resolve startup render pack ID from URL query string (?pack=<id>, with legacy ?hd=1 fallback). */
-  resolveInitialPackId(search: string, fallbackId: string = RETRO_PACK_ID): string {
+  /** Resolve the startup Render Pack id. Precedence: explicit `?pack=<id|label>`
+   *  (or legacy `?hd=1` / `?upscaled=1`) > `savedId` (the persisted preference,
+   *  honoured only when that id is registered in this build — an id from a
+   *  newer/older build or an unregistered extension pack silently falls back) >
+   *  `fallbackId` ("retro") > the first registered pack. Never throws. */
+  resolveInitialPackId(
+    search: string,
+    fallbackId: string = RETRO_PACK_ID,
+    savedId: string | null | undefined = null,
+  ): string {
     const params = new URLSearchParams(search);
     const requested = params.get('pack');
     if (requested !== null) {
@@ -268,6 +277,7 @@ export class RenderPackRegistry {
         return RETRO_UPSCALE_PACK_ID;
       }
     }
+    if (typeof savedId === 'string' && this.has(savedId)) return savedId;
     if (this.has(fallbackId)) return fallbackId;
     return this.list({ includeHidden: true })[0]?.id ?? fallbackId;
   }

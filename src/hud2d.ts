@@ -429,20 +429,25 @@ export function createHud2D(
   // Per-frame cursor: each draw() batch occupies its own region so multiple
   // batches in one frame don't clobber each other's instance data.
   let cursor = 0;
+  let globalsDirty = false;
 
   return {
     layerOf,
     patchNames: patches.map((p) => p.name),
     patchOf,
     setGlobals(scaleX, scaleY, fuzzTick) {
+      const tick = fuzzTick >>> 0;
+      if (hudGlobalsF32[0] === scaleX && hudGlobalsF32[1] === scaleY && hudGlobalsU32[2] === tick) return;
       hudGlobalsF32[0] = scaleX;
       hudGlobalsF32[1] = scaleY;
-      hudGlobalsU32[2] = fuzzTick >>> 0;
-      device.queue.writeBuffer(hudGlobalsBuf, 0, hudGlobalsScratch);
+      hudGlobalsU32[2] = tick;
+      globalsDirty = true;
     },
     setUpscaled(on: boolean) {
-      hudGlobalsU32[3] = on ? 1 : 0;
-      device.queue.writeBuffer(hudGlobalsBuf, 0, hudGlobalsScratch);
+      const v = on ? 1 : 0;
+      if (hudGlobalsU32[3] === v) return;
+      hudGlobalsU32[3] = v;
+      globalsDirty = true;
     },
     setHdAtlas(nextTex: GPUTexture, nextInfo: Float32Array<ArrayBuffer>) {
       hdAtlasTex.destroy();
@@ -457,12 +462,17 @@ export function createHud2D(
       bindGroup = makeBindGroup();
     },
     setPbr(on: boolean, yawRad = 0, playerLight = 0.8, extraLight = 0, timeSec = 0) {
-      hudGlobalsU32[4] = on ? 1 : 0;
+      const v = on ? 1 : 0;
+      if (
+        hudGlobalsU32[4] === v &&
+        (!on || (hudGlobalsF32[5] === yawRad && hudGlobalsF32[6] === playerLight && hudGlobalsF32[7] === extraLight && hudGlobalsF32[8] === timeSec))
+      ) return;
+      hudGlobalsU32[4] = v;
       hudGlobalsF32[5] = yawRad;
       hudGlobalsF32[6] = playerLight;
       hudGlobalsF32[7] = extraLight;
       hudGlobalsF32[8] = timeSec;
-      device.queue.writeBuffer(hudGlobalsBuf, 0, hudGlobalsScratch);
+      globalsDirty = true;
     },
     setPbrAtlas(nrmTex: GPUTexture, ormTex: GPUTexture, emiTex: GPUTexture, nextInfo: Float32Array<ArrayBuffer>) {
       pbrInfoBuf.destroy();
@@ -483,6 +493,10 @@ export function createHud2D(
     },
     draw(rp, quads, paletteRow) {
       if (quads.length === 0) return;
+      if (globalsDirty) {
+        device.queue.writeBuffer(hudGlobalsBuf, 0, hudGlobalsScratch);
+        globalsDirty = false;
+      }
       ensureCapacity(cursor + quads.length);
       const start = cursor;
       let n = 0;

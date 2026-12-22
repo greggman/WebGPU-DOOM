@@ -23,6 +23,7 @@ import {
 } from '../filter-config.js';
 import {
   WATER_PBR_DEFAULT, WATER_PBR_INTERNAL_EFFECT, WATER_PBR_EFFECT, planCombinedPasses,
+  type PlannedCombinedPass,
 } from '../water-pbr.js';
 
 const HEADER = /* wgsl */ `
@@ -343,6 +344,8 @@ export function createPostProcess(device: GPUDevice, format: GPUTextureFormat): 
   let customGpu: EffectGPU | null = null;
   let customTarget: CustomShaderTarget | null = null;
   let waterPbrEnabled = WATER_PBR_DEFAULT;
+  let liquidVisible = true;
+  let cachedPasses: PlannedCombinedPass[] | null = null;
   const waterPbrListeners = new Set<(enabled: boolean) => void>();
 
   let time = 0, frame = 0;
@@ -400,9 +403,16 @@ export function createPostProcess(device: GPUDevice, format: GPUTextureFormat): 
   };
 
   const warmPasses = (): void => {
+    cachedPasses = null;
     for (const pass of planCombinedPasses(filterConfig, customTarget, waterPbrEnabled)) {
       getEffect(pass.effect);
     }
+  };
+  const getPlannedPasses = (): PlannedCombinedPass[] => {
+    if (!cachedPasses) {
+      cachedPasses = planCombinedPasses(filterConfig, customTarget, waterPbrEnabled && liquidVisible);
+    }
+    return cachedPasses;
   };
 
   return {
@@ -467,6 +477,13 @@ export function createPostProcess(device: GPUDevice, format: GPUTextureFormat): 
     onWaterPbrChange(listener: (enabled: boolean) => void): () => void {
       waterPbrListeners.add(listener);
       return () => { waterPbrListeners.delete(listener); };
+    },
+    setLiquidVisible(visible: boolean): void {
+      const next = Boolean(visible);
+      if (next !== liquidVisible) {
+        liquidVisible = next;
+        cachedPasses = null;
+      }
     },
     setMouse(x, y, down): void { mouse[0] = x; mouse[1] = y; mouse[2] = down ? 1 : 0; },
     setCamera(pos, right, up, fwd, tanX, tanY, viewOffsetY = 0, viewScaleY = 1): void {
@@ -538,7 +555,7 @@ export function createPostProcess(device: GPUDevice, format: GPUTextureFormat): 
       time += dtMs / 1000;
       frame += 1;
 
-      const passes = planCombinedPasses(filterConfig, customTarget, waterPbrEnabled);
+      const passes = getPlannedPasses();
       if (passes.some((p) => p.target === 'scratch' || p.source === 'scratch')) {
         ensureScratch(width, height);
       }

@@ -52,6 +52,11 @@ export interface WebGL2Wipe {
 
 export function createWebGL2Wipe(gl: WebGL2RenderingContext): WebGL2Wipe {
   const prog = createProgram(gl, VS, FS);
+  const locMelting = gl.getUniformLocation(prog, 'u_melting');
+  gl.useProgram(prog);
+  gl.uniform1i(gl.getUniformLocation(prog, 'u_scene'), 0);
+  gl.uniform1i(gl.getUniformLocation(prog, 'u_old'), 1);
+  gl.uniform1i(gl.getUniformLocation(prog, 'u_meltY'), 2);
   const melt = createMeltColumns();
   const meltNorm = new Float32Array(NCOLS);
   const meltTex = dataTexture2D(gl, gl.R32F, gl.RED, gl.FLOAT, NCOLS, 1, meltNorm);
@@ -125,10 +130,10 @@ export function createWebGL2Wipe(gl: WebGL2RenderingContext): WebGL2Wipe {
       gl.viewport(0, 0, width, height);
       gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
       gl.useProgram(prog);
-      gl.uniform1f(gl.getUniformLocation(prog, 'u_melting'), active ? 1 : 0);
-      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, sceneTex); gl.uniform1i(gl.getUniformLocation(prog, 'u_scene'), 0);
-      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, oldTex); gl.uniform1i(gl.getUniformLocation(prog, 'u_old'), 1);
-      gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, meltTex); gl.uniform1i(gl.getUniformLocation(prog, 'u_meltY'), 2);
+      gl.uniform1f(locMelting, active ? 1 : 0);
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, sceneTex);
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, oldTex);
+      gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, meltTex);
       gl.bindVertexArray(null);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     },

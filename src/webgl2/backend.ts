@@ -39,7 +39,8 @@ import {
 import {
   DEFAULT_PBR_ORIGINAL_MANIFEST_URL,
   GLSL_HUD_PBR_HELPER,
-  GLSL_PBR_SHADE_HELPERS,
+  GLSL_PBR_CORE_HELPERS,
+  GLSL_PBR_LIQUID_HELPERS,
   MAX_PBR_LIGHTS,
   PbrPackLoader,
   type PbrAssetRequest,
@@ -54,38 +55,35 @@ import {
 const gbDecl = (gb: boolean): string =>
   gb ? 'layout(location=0) out vec4 fragColor; layout(location=1) out vec4 o_nd; layout(location=2) out uvec4 o_meta;' : 'out vec4 fragColor;';
 
-const WORLD_VS = (gb: boolean): string => `#version 300 es
+const WORLD_DEPTH_VS = `#version 300 es
+invariant gl_Position;
+layout(location=0) in vec3 a_pos;
+uniform mat4 u_mvp;
+void main(){ gl_Position=u_mvp*vec4(a_pos,1.0); }`;
+
+const WORLD_DEPTH_FS = (gb: boolean): string => `#version 300 es
+precision highp float;
+${gbDecl(gb)}
+void main(){ fragColor=vec4(0.0); ${gb ? 'o_nd=vec4(0.0); o_meta=uvec4(0u);' : ''} }`;
+
+const WORLD_VS = (gb: boolean, needWorldPos: boolean): string => `#version 300 es
+invariant gl_Position;
 layout(location=0) in vec3 a_pos; layout(location=1) in vec2 a_uv;
 layout(location=2) in float a_sector; layout(location=3) in float a_layer;
 layout(location=4) in float a_lightMod;
 ${gb ? 'layout(location=5) in float a_surface;' : ''}   // packed surface kind|flags<<8 (surfaceid.ts)
 uniform mat4 u_mvp;
-out vec2 v_uv; flat out int v_sector; out float v_depth; flat out int v_layer; flat out int v_lightMod; out vec3 v_wpos;
+out vec2 v_uv; flat out int v_sector; out float v_depth; flat out int v_layer; flat out int v_lightMod;
+${needWorldPos ? 'out vec3 v_wpos;' : ''}
 ${gb ? 'flat out int v_surface;' : ''}
-void main(){ vec4 c=u_mvp*vec4(a_pos,1.0); gl_Position=c; v_uv=a_uv; v_sector=int(a_sector); v_depth=c.w; v_layer=int(a_layer); v_lightMod=int(round(a_lightMod)); v_wpos=a_pos; ${gb ? 'v_surface=int(a_surface);' : ''} }`;
+void main(){ vec4 c=u_mvp*vec4(a_pos,1.0); gl_Position=c; v_uv=a_uv; v_sector=int(a_sector); v_depth=c.w; v_layer=int(a_layer); v_lightMod=int(round(a_lightMod)); ${needWorldPos ? 'v_wpos=a_pos;' : ''} ${gb ? 'v_surface=int(a_surface);' : ''} }`;
 
-const WORLD_FS = (gb: boolean): string => `#version 300 es
-precision highp float; precision highp int; precision highp usampler2DArray; precision highp usampler2D; precision highp sampler2DArray;
-uniform highp usampler2DArray u_atlas; uniform sampler2D u_texInfo; uniform highp usampler2D u_texTrans;
-uniform sampler2D u_sectorLight; uniform highp usampler2D u_colormap; uniform sampler2D u_palette;
-uniform sampler2DArray u_hdAtlas; uniform sampler2D u_hdInfo; uniform int u_useUpscaled;
-uniform sampler2DArray u_pbrNormalAtlas; uniform sampler2DArray u_pbrOrmAtlas; uniform sampler2DArray u_pbrEmiAtlas;
-uniform sampler2D u_pbrInfo; uniform int u_usePbr; uniform int u_useWaterPbr;
-uniform int u_fixedMap; uniform int u_paletteRow; uniform float u_extralight;
-in vec2 v_uv; flat in int v_sector; in float v_depth; flat in int v_layer; flat in int v_lightMod; in vec3 v_wpos; ${gbDecl(gb)}
-${gb ? 'flat in int v_surface;' : ''}
-${GLSL_DOOM_SHADE_HELPERS}
-${GLSL_PBR_SHADE_HELPERS}
-void main(){
-  vec3 dPdx = dFdx(v_wpos), dPdy = dFdy(v_wpos);
-  ${gb ? 'vec3 nrm = normalize(cross(dPdx, dPdy));' : ''}
-  vec2 duvdx = dFdx(v_uv), duvdy = dFdy(v_uv);
-  int L=int(texelFetch(u_texTrans,ivec2(v_layer,0),0).r);
+const GLSL_WORLD_ROW = `
+  bool isFlat=v_lightMod==2;
   int row;
   if(u_fixedMap>=0){ row=u_fixedMap; }
   else {
     float light=texelFetch(u_sectorLight,ivec2(v_sector,0),0).r;
-    bool isFlat=v_lightMod==2;
     int contrast=isFlat?0:v_lightMod;
     int lightnum=clamp(int(floor(light/16.0))+contrast+int(round(u_extralight)),0,15);
     int startMap=(15-lightnum)*4;
@@ -99,57 +97,133 @@ void main(){
     }
     row=clamp(startMap-brighten,0,31);
   }
+`;
+
+// Classic + Retro Upscale world fragment shader (zero PBR/liquid register pressure).
+const WORLD_CLASSIC_FS = (gb: boolean, masked: boolean): string => `#version 300 es
+precision highp float; precision highp int; precision highp usampler2DArray; precision highp usampler2D; precision highp sampler2DArray;
+uniform highp usampler2DArray u_atlas; uniform sampler2D u_texInfo; uniform highp usampler2D u_texTrans;
+uniform sampler2D u_sectorLight; uniform highp usampler2D u_colormap; uniform sampler2D u_palette;
+uniform sampler2DArray u_hdAtlas; uniform sampler2D u_hdInfo; uniform int u_useUpscaled;
+uniform int u_fixedMap; uniform int u_paletteRow; uniform float u_extralight;
+in vec2 v_uv; flat in int v_sector; in float v_depth; flat in int v_layer; flat in int v_lightMod; ${gb ? 'in vec3 v_wpos; flat in int v_surface;' : ''} ${gbDecl(gb)}
+${GLSL_DOOM_SHADE_HELPERS}
+void main(){
+  ${gb ? 'vec3 nrm = normalize(cross(dFdx(v_wpos), dFdy(v_wpos)));' : ''}
+  vec2 duvdx = dFdx(v_uv), duvdy = dFdy(v_uv);
+  int L=int(texelFetch(u_texTrans,ivec2(v_layer,0),0).r);
+  ${GLSL_WORLD_ROW}
   vec2 tiled = fract(v_uv);
   vec4 hdRect = texelFetch(u_hdInfo, ivec2(L * 2, 0), 0);
   vec4 hdMeta = texelFetch(u_hdInfo, ivec2(L * 2 + 1, 0), 0);
   bool useHd = (u_useUpscaled != 0 && hdMeta.x >= 0.0);
-  vec3 hdAlbedo = vec3(0.0);
-  uvec2 idx = uvec2(0u);
+  vec3 rgb;
   if(useHd) {
     vec2 sampleUV = hdRect.xy + tiled * hdRect.zw;
     vec4 hdTex = textureGrad(u_hdAtlas, vec3(sampleUV, hdMeta.x), duvdx * hdRect.zw, duvdy * hdRect.zw);
-    if(hdTex.a < 0.5) discard;
-    hdAlbedo = hdTex.rgb;
+    ${masked ? 'if(hdTex.a < 0.5) discard;' : ''}
+    rgb = applyDoomShade(hdTex.rgb, row, u_paletteRow);
   } else {
     vec2 sz=texelFetch(u_texInfo,ivec2(L,0),0).xy;
     ivec2 texel=clamp(ivec2(fract(v_uv)*sz),ivec2(0),ivec2(sz)-ivec2(1));
-    idx=texelFetch(u_atlas,ivec3(texel,L),0).rg;
-    if(idx.g==0u) discard;
-  }
-  ${gb ? 'bool deferLiquid = (u_useWaterPbr != 0 && (v_surface & 8) != 0);' : 'bool deferLiquid = false;'}
-  vec3 rgb;
-  if(u_usePbr != 0 && !deferLiquid) {
-    vec3 baseAlbedo = useHd ? hdAlbedo : texelFetch(u_palette, ivec2(int(idx.r), 0), 0).rgb;
-    vec4 pRect = texelFetch(u_pbrInfo, ivec2(L * 2, 0), 0);
-    vec4 pMeta = texelFetch(u_pbrInfo, ivec2(L * 2 + 1, 0), 0);
-    if(${!gb} && pMeta.x >= 0.0 && (int(pMeta.y + 0.5) & PBR_FLAG_LIQUID) != 0) {
-      rgb = shadeDoomLiquidPbr(baseAlbedo, v_wpos, v_depth, row, u_paletteRow);
-    } else {
-      vec3 nSample = vec3(0.5, 0.5, 1.0);
-      vec3 ormSample = vec3(1.0, 0.72, 0.0);
-      vec3 emiSample = vec3(0.0);
-      if(pMeta.x >= 0.0) {
-        vec2 pUv = pRect.xy + tiled * pRect.zw;
-        vec2 pDx = duvdx * pRect.zw;
-        vec2 pDy = duvdy * pRect.zw;
-        nSample = textureGrad(u_pbrNormalAtlas, vec3(pUv, pMeta.x), pDx, pDy).rgb;
-        ormSample = textureGrad(u_pbrOrmAtlas, vec3(pUv, pMeta.x), pDx, pDy).rgb;
-        if((int(pMeta.y + 0.5) & PBR_FLAG_EMISSIVE) != 0) {
-          emiSample = textureGrad(u_pbrEmiAtlas, vec3(pUv, pMeta.x), pDx, pDy).rgb;
-        }
-      }
-      vec3 V = normalize(u_pbrCamPos - v_wpos);
-      vec3 N = perturbNormalWorld(cross(dPdx, dPdy), V, dPdx, dPdy, duvdx, duvdy, nSample);
-      rgb = shadeDoomPbr(baseAlbedo, N, v_wpos, ormSample, emiSample, row, u_paletteRow, u_fixedMap == 1);
-    }
-  } else if(useHd) {
-    rgb = applyDoomShade(hdAlbedo, row, u_paletteRow);
-  } else {
+    uvec2 idx=texelFetch(u_atlas,ivec3(texel,L),0).rg;
+    ${masked ? 'if(idx.g==0u) discard;' : ''}
     uint remap=texelFetch(u_colormap,ivec2(int(idx.r),row),0).r;
     rgb=texelFetch(u_palette,ivec2(int(remap),u_paletteRow),0).rgb;
   }
   fragColor=vec4(rgb,1.0);
   ${gb ? 'o_nd = vec4(nrm, v_depth); o_meta = uvec4(uvec2(tiled * 65535.0), uint(v_surface), 1u);' : ''}
+}`;
+
+// Realtime PBR world fragment shader (analytical 2.5D TBN, zero liquid-noise registers).
+const WORLD_PBR_FS = (gb: boolean, masked: boolean): string => `#version 300 es
+precision highp float; precision highp int; precision highp usampler2DArray; precision highp usampler2D; precision highp sampler2DArray;
+uniform highp usampler2DArray u_atlas; uniform sampler2D u_texInfo; uniform highp usampler2D u_texTrans;
+uniform sampler2D u_sectorLight; uniform sampler2D u_palette;
+uniform sampler2DArray u_hdAtlas; uniform sampler2D u_hdInfo; uniform int u_useUpscaled;
+uniform sampler2DArray u_pbrNormalAtlas; uniform sampler2DArray u_pbrOrmAtlas; uniform sampler2DArray u_pbrEmiAtlas;
+uniform sampler2D u_pbrInfo;
+uniform int u_fixedMap; uniform int u_paletteRow; uniform float u_extralight;
+in vec2 v_uv; flat in int v_sector; in float v_depth; flat in int v_layer; flat in int v_lightMod; in vec3 v_wpos; ${gbDecl(gb)}
+${gb ? 'flat in int v_surface;' : ''}
+${GLSL_DOOM_SHADE_HELPERS}
+${GLSL_PBR_CORE_HELPERS}
+void main(){
+  vec3 geoN = cross(dFdx(v_wpos), dFdy(v_wpos));
+  ${gb ? 'vec3 nrm = normalize(geoN);' : ''}
+  vec2 duvdx = dFdx(v_uv), duvdy = dFdy(v_uv);
+  int L=int(texelFetch(u_texTrans,ivec2(v_layer,0),0).r);
+  ${GLSL_WORLD_ROW}
+  vec2 tiled = fract(v_uv);
+  vec4 hdRect = texelFetch(u_hdInfo, ivec2(L * 2, 0), 0);
+  vec4 hdMeta = texelFetch(u_hdInfo, ivec2(L * 2 + 1, 0), 0);
+  bool useHd = (u_useUpscaled != 0 && hdMeta.x >= 0.0);
+  vec3 baseAlbedo;
+  if(useHd) {
+    vec2 sampleUV = hdRect.xy + tiled * hdRect.zw;
+    vec4 hdTex = textureGrad(u_hdAtlas, vec3(sampleUV, hdMeta.x), duvdx * hdRect.zw, duvdy * hdRect.zw);
+    ${masked ? 'if(hdTex.a < 0.5) discard;' : ''}
+    baseAlbedo = hdTex.rgb;
+  } else {
+    vec2 sz=texelFetch(u_texInfo,ivec2(L,0),0).xy;
+    ivec2 texel=clamp(ivec2(fract(v_uv)*sz),ivec2(0),ivec2(sz)-ivec2(1));
+    uvec2 idx=texelFetch(u_atlas,ivec3(texel,L),0).rg;
+    ${masked ? 'if(idx.g==0u) discard;' : ''}
+    baseAlbedo = texelFetch(u_palette, ivec2(int(idx.r), 0), 0).rgb;
+  }
+  vec4 pRect = texelFetch(u_pbrInfo, ivec2(L * 2, 0), 0);
+  vec4 pMeta = texelFetch(u_pbrInfo, ivec2(L * 2 + 1, 0), 0);
+  vec3 nSample = vec3(0.5, 0.5, 1.0);
+  vec3 ormSample = vec3(1.0, 0.72, 0.0);
+  vec3 emiSample = vec3(0.0);
+  if(pMeta.x >= 0.0) {
+    vec2 pUv = pRect.xy + tiled * pRect.zw;
+    vec2 pDx = duvdx * pRect.zw;
+    vec2 pDy = duvdy * pRect.zw;
+    nSample = textureGrad(u_pbrNormalAtlas, vec3(pUv, pMeta.x), pDx, pDy).rgb;
+    ormSample = textureGrad(u_pbrOrmAtlas, vec3(pUv, pMeta.x), pDx, pDy).rgb;
+    if((int(pMeta.y + 0.5) & PBR_FLAG_EMISSIVE) != 0) {
+      emiSample = textureGrad(u_pbrEmiAtlas, vec3(pUv, pMeta.x), pDx, pDy).rgb;
+    }
+  }
+  vec3 N = perturbNormalDoom25D(isFlat, geoN, u_pbrCamPos - v_wpos, nSample);
+  vec3 rgb = shadeDoomPbr(baseAlbedo, N, v_wpos, ormSample, emiSample, row, u_paletteRow, u_fixedMap == 1);
+  fragColor=vec4(rgb,1.0);
+  ${gb ? 'o_nd = vec4(nrm, v_depth); o_meta = uvec4(uvec2(tiled * 65535.0), uint(v_surface), 1u);' : ''}
+}`;
+
+// Dedicated opaque liquid PBR fragment shader for non-G-buffer builds.
+const WORLD_PBR_LIQUID_FS = (): string => `#version 300 es
+precision highp float; precision highp int; precision highp usampler2DArray; precision highp usampler2D; precision highp sampler2DArray;
+uniform highp usampler2DArray u_atlas; uniform sampler2D u_texInfo; uniform highp usampler2D u_texTrans;
+uniform sampler2D u_sectorLight; uniform sampler2D u_palette;
+uniform sampler2DArray u_hdAtlas; uniform sampler2D u_hdInfo; uniform int u_useUpscaled;
+uniform int u_fixedMap; uniform int u_paletteRow; uniform float u_extralight;
+in vec2 v_uv; flat in int v_sector; in float v_depth; flat in int v_layer; flat in int v_lightMod; in vec3 v_wpos;
+out vec4 fragColor;
+${GLSL_DOOM_SHADE_HELPERS}
+${GLSL_PBR_CORE_HELPERS}
+${GLSL_PBR_LIQUID_HELPERS}
+void main(){
+  vec2 duvdx = dFdx(v_uv), duvdy = dFdy(v_uv);
+  int L=int(texelFetch(u_texTrans,ivec2(v_layer,0),0).r);
+  ${GLSL_WORLD_ROW}
+  vec2 tiled = fract(v_uv);
+  vec4 hdRect = texelFetch(u_hdInfo, ivec2(L * 2, 0), 0);
+  vec4 hdMeta = texelFetch(u_hdInfo, ivec2(L * 2 + 1, 0), 0);
+  bool useHd = (u_useUpscaled != 0 && hdMeta.x >= 0.0);
+  vec3 baseAlbedo;
+  if(useHd) {
+    vec2 sampleUV = hdRect.xy + tiled * hdRect.zw;
+    baseAlbedo = textureGrad(u_hdAtlas, vec3(sampleUV, hdMeta.x), duvdx * hdRect.zw, duvdy * hdRect.zw).rgb;
+  } else {
+    vec2 sz=texelFetch(u_texInfo,ivec2(L,0),0).xy;
+    ivec2 texel=clamp(ivec2(fract(v_uv)*sz),ivec2(0),ivec2(sz)-ivec2(1));
+    uvec2 idx=texelFetch(u_atlas,ivec3(texel,L),0).rg;
+    baseAlbedo = texelFetch(u_palette, ivec2(int(idx.r), 0), 0).rgb;
+  }
+  vec3 rgb = shadeDoomLiquidPbr(baseAlbedo, v_wpos, v_depth, row, u_paletteRow);
+  fragColor=vec4(rgb,1.0);
 }`;
 
 const SKY_POLY_VS = `#version 300 es
@@ -228,19 +302,14 @@ void main(){
   ${gb ? 'v_nrm=normalize(cross(u_camRight, vec3(0.0,1.0,0.0))); v_meta=((flags>>2)&7) | ((flags&1)<<3) | (((flags>>5)&7)<<4); v_type=(flags>>8)&255;' : ''}  // unit normal; category/type/flip -> rgba16uint meta
 }`;
 
-const SPRITE_FS = (gb: boolean): string => `#version 300 es
+const SPRITE_CLASSIC_FS = (gb: boolean): string => `#version 300 es
 precision highp float; precision highp int; precision highp usampler2DArray; precision highp usampler2D; precision highp sampler2DArray;
 uniform highp usampler2DArray u_atlas; uniform sampler2D u_texInfo; uniform highp usampler2D u_colormap;
 uniform sampler2D u_palette; uniform int u_fixedMap; uniform int u_paletteRow; uniform float u_extralight;
-uniform vec3 u_camRight;
 uniform sampler2DArray u_hdAtlas; uniform sampler2D u_hdInfo; uniform int u_useUpscaled;
-uniform sampler2DArray u_pbrNormalAtlas; uniform sampler2DArray u_pbrOrmAtlas; uniform sampler2DArray u_pbrEmiAtlas;
-uniform sampler2D u_pbrInfo; uniform int u_usePbr;
-in vec2 v_uv; flat in float v_light; in float v_depth; flat in int v_layer;
-in vec3 v_wpos; flat in int v_mirror; flat in int v_fullbright; ${gbDecl(gb)}
+in vec2 v_uv; flat in float v_light; in float v_depth; flat in int v_layer; ${gbDecl(gb)}
 ${gb ? 'flat in vec3 v_nrm; flat in int v_meta; flat in int v_type;' : ''}
 ${GLSL_DOOM_SHADE_HELPERS}
-${GLSL_PBR_SHADE_HELPERS}
 void main(){
   vec2 duvdx = dFdx(v_uv), duvdy = dFdy(v_uv);
   int row;
@@ -254,56 +323,84 @@ void main(){
   vec4 hdRect = texelFetch(u_hdInfo, ivec2(v_layer * 2, 0), 0);
   vec4 hdMeta = texelFetch(u_hdInfo, ivec2(v_layer * 2 + 1, 0), 0);
   bool useHd = (u_useUpscaled != 0 && hdMeta.x >= 0.0);
-  vec3 hdAlbedo = vec3(0.0);
-  uvec2 idx = uvec2(0u);
+  vec3 rgb;
   if(useHd) {
     vec2 halfTexel = vec2(0.5) / max(hdMeta.zw, vec2(1.0));
     vec2 sampleUV = hdRect.xy + clamp(v_uv, halfTexel, vec2(1.0) - halfTexel) * hdRect.zw;
     vec4 hdTex = textureGrad(u_hdAtlas, vec3(sampleUV, hdMeta.x), duvdx * hdRect.zw, duvdy * hdRect.zw);
     if(hdTex.a < 0.5) discard;
-    hdAlbedo = hdTex.rgb;
+    rgb = applyDoomShade(hdTex.rgb, row, u_paletteRow);
   } else {
     vec2 size=texelFetch(u_texInfo,ivec2(v_layer,0),0).xy;
     ivec2 texel=ivec2(clamp(v_uv*size,vec2(0.0),size-vec2(1.0)));
-    idx=texelFetch(u_atlas,ivec3(texel,v_layer),0).rg;
+    uvec2 idx=texelFetch(u_atlas,ivec3(texel,v_layer),0).rg;
     if(idx.g==0u) discard;
-  }
-
-  // Realtime PBR Render Packs: palette/HD albedo + per-sprite normal, ORM and
-  // emissive maps, lit by the dynamic point lights (billboard-space normal).
-  bool pbrActive = (u_usePbr != 0);
-  vec3 pbrN = vec3(0.0, 0.0, 1.0);
-  vec3 pbrOrm = vec3(1.0, 0.72, 0.0);
-  vec3 pbrEmi = vec3(0.0);
-  vec3 baseAlbedo = vec3(0.0);
-  if(pbrActive) {
-    baseAlbedo = useHd ? hdAlbedo : texelFetch(u_palette, ivec2(int(idx.r), 0), 0).rgb;
-    vec4 pRect = texelFetch(u_pbrInfo, ivec2(v_layer * 2, 0), 0);
-    vec4 pMeta = texelFetch(u_pbrInfo, ivec2(v_layer * 2 + 1, 0), 0);
-    vec3 nSample = vec3(0.5, 0.5, 1.0);
-    if(pMeta.x >= 0.0) {
-      vec2 halfTexel = vec2(0.5) / max(pMeta.zw, vec2(1.0));
-      vec2 pUv = pRect.xy + clamp(v_uv, halfTexel, vec2(1.0) - halfTexel) * pRect.zw;
-      vec2 pDx = duvdx * pRect.zw;
-      vec2 pDy = duvdy * pRect.zw;
-      nSample = textureGrad(u_pbrNormalAtlas, vec3(pUv, pMeta.x), pDx, pDy).rgb;
-      pbrOrm = textureGrad(u_pbrOrmAtlas, vec3(pUv, pMeta.x), pDx, pDy).rgb;
-      if((int(pMeta.y + 0.5) & PBR_FLAG_EMISSIVE) != 0) {
-        pbrEmi = textureGrad(u_pbrEmiAtlas, vec3(pUv, pMeta.x), pDx, pDy).rgb;
-      }
-    }
-    vec3 V = normalize(u_pbrCamPos - v_wpos);
-    pbrN = perturbNormalSprite(u_camRight, V, v_mirror, nSample);
-  }
-  bool isFb = (v_fullbright != 0) || (u_fixedMap == 1);
-
-  vec3 rgb;
-  if(pbrActive) { rgb = shadeDoomPbr(baseAlbedo, pbrN, v_wpos, pbrOrm, pbrEmi, row, u_paletteRow, isFb); }
-  else if(useHd) { rgb = applyDoomShade(hdAlbedo, row, u_paletteRow); }
-  else {
     uint remap=texelFetch(u_colormap,ivec2(int(idx.r),row),0).r;
     rgb=texelFetch(u_palette,ivec2(int(remap),u_paletteRow),0).rgb;
   }
+  fragColor=vec4(rgb,1.0);
+  ${gb ? 'o_nd=vec4(v_nrm, v_depth); o_meta=uvec4(uvec2(clamp(v_uv,0.0,1.0)*65535.0), uint(v_type), uint(v_meta));' : ''}
+}`;
+
+const SPRITE_PBR_FS = (gb: boolean): string => `#version 300 es
+precision highp float; precision highp int; precision highp usampler2DArray; precision highp usampler2D; precision highp sampler2DArray;
+uniform highp usampler2DArray u_atlas; uniform sampler2D u_texInfo;
+uniform sampler2D u_palette; uniform int u_fixedMap; uniform int u_paletteRow; uniform float u_extralight;
+uniform vec3 u_camRight;
+uniform sampler2DArray u_hdAtlas; uniform sampler2D u_hdInfo; uniform int u_useUpscaled;
+uniform sampler2DArray u_pbrNormalAtlas; uniform sampler2DArray u_pbrOrmAtlas; uniform sampler2DArray u_pbrEmiAtlas;
+uniform sampler2D u_pbrInfo;
+in vec2 v_uv; flat in float v_light; in float v_depth; flat in int v_layer;
+in vec3 v_wpos; flat in int v_mirror; flat in int v_fullbright; ${gbDecl(gb)}
+${gb ? 'flat in vec3 v_nrm; flat in int v_meta; flat in int v_type;' : ''}
+${GLSL_DOOM_SHADE_HELPERS}
+${GLSL_PBR_CORE_HELPERS}
+void main(){
+  vec2 duvdx = dFdx(v_uv), duvdy = dFdy(v_uv);
+  int row;
+  if(u_fixedMap>=0) row=u_fixedMap;
+  else if(v_light<0.0) row=0;
+  else {
+    int lightnum=clamp(int(round(v_light))+int(round(u_extralight)),0,15);
+    int j=int(clamp(floor(2560.0/max(v_depth,1.0)),0.0,47.0));
+    row=clamp((15-lightnum)*4-(j/2),0,31);
+  }
+  vec4 hdRect = texelFetch(u_hdInfo, ivec2(v_layer * 2, 0), 0);
+  vec4 hdMeta = texelFetch(u_hdInfo, ivec2(v_layer * 2 + 1, 0), 0);
+  bool useHd = (u_useUpscaled != 0 && hdMeta.x >= 0.0);
+  vec3 baseAlbedo;
+  if(useHd) {
+    vec2 halfTexel = vec2(0.5) / max(hdMeta.zw, vec2(1.0));
+    vec2 sampleUV = hdRect.xy + clamp(v_uv, halfTexel, vec2(1.0) - halfTexel) * hdRect.zw;
+    vec4 hdTex = textureGrad(u_hdAtlas, vec3(sampleUV, hdMeta.x), duvdx * hdRect.zw, duvdy * hdRect.zw);
+    if(hdTex.a < 0.5) discard;
+    baseAlbedo = hdTex.rgb;
+  } else {
+    vec2 size=texelFetch(u_texInfo,ivec2(v_layer,0),0).xy;
+    ivec2 texel=ivec2(clamp(v_uv*size,vec2(0.0),size-vec2(1.0)));
+    uvec2 idx=texelFetch(u_atlas,ivec3(texel,v_layer),0).rg;
+    if(idx.g==0u) discard;
+    baseAlbedo = texelFetch(u_palette, ivec2(int(idx.r), 0), 0).rgb;
+  }
+  vec4 pRect = texelFetch(u_pbrInfo, ivec2(v_layer * 2, 0), 0);
+  vec4 pMeta = texelFetch(u_pbrInfo, ivec2(v_layer * 2 + 1, 0), 0);
+  vec3 nSample = vec3(0.5, 0.5, 1.0);
+  vec3 pbrOrm = vec3(1.0, 0.72, 0.0);
+  vec3 pbrEmi = vec3(0.0);
+  if(pMeta.x >= 0.0) {
+    vec2 halfTexel = vec2(0.5) / max(pMeta.zw, vec2(1.0));
+    vec2 pUv = pRect.xy + clamp(v_uv, halfTexel, vec2(1.0) - halfTexel) * pRect.zw;
+    vec2 pDx = duvdx * pRect.zw;
+    vec2 pDy = duvdy * pRect.zw;
+    nSample = textureGrad(u_pbrNormalAtlas, vec3(pUv, pMeta.x), pDx, pDy).rgb;
+    pbrOrm = textureGrad(u_pbrOrmAtlas, vec3(pUv, pMeta.x), pDx, pDy).rgb;
+    if((int(pMeta.y + 0.5) & PBR_FLAG_EMISSIVE) != 0) {
+      pbrEmi = textureGrad(u_pbrEmiAtlas, vec3(pUv, pMeta.x), pDx, pDy).rgb;
+    }
+  }
+  vec3 pbrN = perturbNormalSprite(u_camRight, u_pbrCamPos - v_wpos, v_mirror, nSample);
+  bool isFb = (v_fullbright != 0) || (u_fixedMap == 1);
+  vec3 rgb = shadeDoomPbr(baseAlbedo, pbrN, v_wpos, pbrOrm, pbrEmi, row, u_paletteRow, isFb);
   fragColor=vec4(rgb,1.0);
   ${gb ? 'o_nd=vec4(v_nrm, v_depth); o_meta=uvec4(uvec2(clamp(v_uv,0.0,1.0)*65535.0), uint(v_type), uint(v_meta));' : ''}
 }`;
@@ -480,13 +577,98 @@ export function createWebGL2Backend(
   const cmapRows = Math.floor(colormap.length / 256);
   const cmapTex = dataTexture2D(gl, gl.R8UI, gl.RED_INTEGER, gl.UNSIGNED_BYTE, 256, cmapRows, colormap.subarray(0, 256 * cmapRows));
 
-  const worldProg = createProgram(gl, WORLD_VS(gb), WORLD_FS(gb));
-  const skyPolyProg = createProgram(gl, SKY_POLY_VS, SKY_FS(gb));
-  const skyBgProg = createProgram(gl, SKY_BG_VS, SKY_FS(gb));
-  const spriteProg = createProgram(gl, SPRITE_VS(gb), SPRITE_FS(gb));
-  const spriteFuzzProg = createProgram(gl, SPRITE_VS(gb), SPRITE_FUZZ_FS(gb));
-  const hudProg = createProgram(gl, HUD_VS, HUD_FS(gb));
-  const U = (p: WebGLProgram, n: string): WebGLUniformLocation | null => gl.getUniformLocation(p, n);
+  // Pre-cache all uniform locations and bind static sampler units once on init
+  // (zero gl.getUniformLocation calls per frame).
+  interface CachedProg {
+    prog: WebGLProgram;
+    mvp: WebGLUniformLocation | null;
+    fixedMap: WebGLUniformLocation | null;
+    paletteRow: WebGLUniformLocation | null;
+    extralight: WebGLUniformLocation | null;
+    useUpscaled: WebGLUniformLocation | null;
+    usePbr: WebGLUniformLocation | null;
+    pbrCamPos: WebGLUniformLocation | null;
+    pbrParams: WebGLUniformLocation | null;
+    pbrLightPosRad: WebGLUniformLocation | null;
+    pbrLightColInt: WebGLUniformLocation | null;
+    camRight: WebGLUniformLocation | null;
+    fuzzTick: WebGLUniformLocation | null;
+    right: WebGLUniformLocation | null;
+    forward: WebGLUniformLocation | null;
+    tanHalfX: WebGLUniformLocation | null;
+    tanHalfY: WebGLUniformLocation | null;
+    vpRect: WebGLUniformLocation | null;
+    skyLayer: WebGLUniformLocation | null;
+    hudScale: WebGLUniformLocation | null;
+    hudYaw: WebGLUniformLocation | null;
+    hudPlayerLight: WebGLUniformLocation | null;
+    hudExtraLight: WebGLUniformLocation | null;
+  }
+
+  const SAMPLER_UNITS: ReadonlyArray<[string, number]> = [
+    ['u_atlas', 0],
+    ['u_texInfo', 1],
+    ['u_sizes', 1],
+    ['u_texTrans', 2],
+    ['u_sectorLight', 3],
+    ['u_colormap', 4],
+    ['u_palette', 5],
+    ['u_hdAtlas', 6],
+    ['u_fuzzBg', 6],
+    ['u_hdInfo', 7],
+    ['u_pbrNormalAtlas', 8],
+    ['u_pbrOrmAtlas', 9],
+    ['u_pbrEmiAtlas', 10],
+    ['u_pbrInfo', 11],
+  ];
+
+  const makeCachedProg = (vs: string, fs: string): CachedProg => {
+    const prog = createProgram(gl, vs, fs);
+    gl.useProgram(prog);
+    for (const [name, unit] of SAMPLER_UNITS) {
+      const loc = gl.getUniformLocation(prog, name);
+      if (loc !== null) gl.uniform1i(loc, unit);
+    }
+    return {
+      prog,
+      mvp: gl.getUniformLocation(prog, 'u_mvp'),
+      fixedMap: gl.getUniformLocation(prog, 'u_fixedMap'),
+      paletteRow: gl.getUniformLocation(prog, 'u_paletteRow'),
+      extralight: gl.getUniformLocation(prog, 'u_extralight'),
+      useUpscaled: gl.getUniformLocation(prog, 'u_useUpscaled'),
+      usePbr: gl.getUniformLocation(prog, 'u_usePbr'),
+      pbrCamPos: gl.getUniformLocation(prog, 'u_pbrCamPos'),
+      pbrParams: gl.getUniformLocation(prog, 'u_pbrParams'),
+      pbrLightPosRad: gl.getUniformLocation(prog, 'u_pbrLightPosRad[0]'),
+      pbrLightColInt: gl.getUniformLocation(prog, 'u_pbrLightColInt[0]'),
+      camRight: gl.getUniformLocation(prog, 'u_camRight'),
+      fuzzTick: gl.getUniformLocation(prog, 'u_fuzzTick'),
+      right: gl.getUniformLocation(prog, 'u_right'),
+      forward: gl.getUniformLocation(prog, 'u_forward'),
+      tanHalfX: gl.getUniformLocation(prog, 'u_tanHalfX'),
+      tanHalfY: gl.getUniformLocation(prog, 'u_tanHalfY'),
+      vpRect: gl.getUniformLocation(prog, 'u_vpRect'),
+      skyLayer: gl.getUniformLocation(prog, 'u_skyLayer'),
+      hudScale: gl.getUniformLocation(prog, 'u_hudScale'),
+      hudYaw: gl.getUniformLocation(prog, 'u_hudYaw'),
+      hudPlayerLight: gl.getUniformLocation(prog, 'u_hudPlayerLight'),
+      hudExtraLight: gl.getUniformLocation(prog, 'u_hudExtraLight'),
+    };
+  };
+
+  const worldDepthProg = makeCachedProg(WORLD_DEPTH_VS, WORLD_DEPTH_FS(gb));
+  const worldClassicOpaqueProg = makeCachedProg(WORLD_VS(gb, gb), WORLD_CLASSIC_FS(gb, false));
+  const worldClassicMaskedProg = makeCachedProg(WORLD_VS(gb, gb), WORLD_CLASSIC_FS(gb, true));
+  const worldPbrOpaqueProg = makeCachedProg(WORLD_VS(gb, true), WORLD_PBR_FS(gb, false));
+  const worldPbrMaskedProg = makeCachedProg(WORLD_VS(gb, true), WORLD_PBR_FS(gb, true));
+  const worldPbrLiquidProg = !gb ? makeCachedProg(WORLD_VS(false, true), WORLD_PBR_LIQUID_FS()) : null;
+  const skyPolyProg = makeCachedProg(SKY_POLY_VS, SKY_FS(gb));
+  const skyBgProg = makeCachedProg(SKY_BG_VS, SKY_FS(gb));
+  const spriteClassicProg = makeCachedProg(SPRITE_VS(gb), SPRITE_CLASSIC_FS(gb));
+  const spritePbrProg = makeCachedProg(SPRITE_VS(gb), SPRITE_PBR_FS(gb));
+  const spriteFuzzProg = makeCachedProg(SPRITE_VS(gb), SPRITE_FUZZ_FS(gb));
+  const hudProg = makeCachedProg(HUD_VS, HUD_FS(gb));
+  const useDepthPrepass = true;
 
   const wipe = createWebGL2Wipe(gl);
   const automapCtl = createAutomap(gl, gb);
@@ -497,7 +679,7 @@ export function createWebGL2Backend(
   for (let i = 0; i < sprTex.length; i++) sprIndex.set(sprTex[i].name, i);
   const weaponSet = new Set(weaponSpriteLumps());
   const anisoExt = gl.getExtension('EXT_texture_filter_anisotropic');
-  const maxAniso = anisoExt ? Math.min(8, gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT) as number) : 1;
+  const maxAniso = anisoExt ? Math.min(4, gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT) as number) : 1;
 
   const hdLoader = new UpscaledPackLoader();
   const makeSolidArrayTex = (r: number, g: number, b: number, a: number): WebGLTexture => {
@@ -512,10 +694,13 @@ export function createWebGL2Backend(
   const makeInfoTex = (infoData: Float32Array<ArrayBuffer>): WebGLTexture =>
     dataTexture2D(gl, gl.RGBA32F, gl.RGBA, gl.FLOAT, infoData.length / 4, 1, infoData);
 
+  // Upload pre-rendered atlas mip levels 0..3 (avoids slow ANGLE Metal
+  // gl.generateMipmap stalls on 2048x2048 TEXTURE_2D_ARRAY layers).
   const uploadPackedAtlasTexture = (
     layout: PackedAtlasLayout,
     bitmaps: Map<number, ImageBitmap>,
     clearColor?: string,
+    useAniso = true,
   ): WebGLTexture => {
     const pages = renderAtlasPages(layout, bitmaps, ATLAS_MIP_LEVELS, clearColor);
     const t = gl.createTexture()!;
@@ -532,7 +717,7 @@ export function createWebGL2Backend(
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAX_LEVEL, ATLAS_MIP_LEVELS - 1);
-    if (anisoExt && maxAniso > 1) {
+    if (useAniso && anisoExt && maxAniso > 1) {
       gl.texParameterf(gl.TEXTURE_2D_ARRAY, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, maxAniso);
     }
     return t;
@@ -581,6 +766,7 @@ export function createWebGL2Backend(
   const pbrParamsScratch = new Float32Array(4);
   const pbrLightPosRadScratch = new Float32Array(MAX_PBR_LIGHTS * 4);
   const pbrLightColIntScratch = new Float32Array(MAX_PBR_LIGHTS * 4);
+  let pbrActiveLightCount = 0;
   let hudYaw = 0;
   let hudPlayerLight = 0.8;
   let hudExtraLight = 0;
@@ -600,22 +786,26 @@ export function createWebGL2Backend(
     return out;
   };
 
-  const bindHd = (prog: WebGLProgram, hdTex: WebGLTexture | null, hdInfo: WebGLTexture): void => {
-    gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D_ARRAY, hdTex ?? dummyHdTex); gl.uniform1i(U(prog, 'u_hdAtlas'), 6);
-    gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, hdInfo); gl.uniform1i(U(prog, 'u_hdInfo'), 7);
-    gl.uniform1i(U(prog, 'u_useUpscaled'), upscaledEnabled ? 1 : 0);
+  const bindHd = (cp: CachedProg, hdTex: WebGLTexture | null, hdInfo: WebGLTexture): void => {
+    gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D_ARRAY, hdTex ?? dummyHdTex);
+    gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, hdInfo);
+    if (cp.useUpscaled !== null) gl.uniform1i(cp.useUpscaled, upscaledEnabled ? 1 : 0);
   };
 
-  const bindPbr = (prog: WebGLProgram, pbrSet: PbrGlSet | null, pbrInfo: WebGLTexture): void => {
-    gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D_ARRAY, pbrSet?.normalTex ?? dummyPbrNrmTex); gl.uniform1i(U(prog, 'u_pbrNormalAtlas'), 8);
-    gl.activeTexture(gl.TEXTURE9); gl.bindTexture(gl.TEXTURE_2D_ARRAY, pbrSet?.ormTex ?? dummyPbrOrmTex); gl.uniform1i(U(prog, 'u_pbrOrmAtlas'), 9);
-    gl.activeTexture(gl.TEXTURE10); gl.bindTexture(gl.TEXTURE_2D_ARRAY, pbrSet?.emiTex ?? dummyPbrEmiTex); gl.uniform1i(U(prog, 'u_pbrEmiAtlas'), 10);
-    gl.activeTexture(gl.TEXTURE11); gl.bindTexture(gl.TEXTURE_2D, pbrInfo); gl.uniform1i(U(prog, 'u_pbrInfo'), 11);
-    gl.uniform1i(U(prog, 'u_usePbr'), pbrEnabled ? 1 : 0);
-    gl.uniform3fv(U(prog, 'u_pbrCamPos'), pbrCamScratch);
-    gl.uniform4fv(U(prog, 'u_pbrParams'), pbrParamsScratch);
-    gl.uniform4fv(U(prog, 'u_pbrLightPosRad[0]'), pbrLightPosRadScratch);
-    gl.uniform4fv(U(prog, 'u_pbrLightColInt[0]'), pbrLightColIntScratch);
+  const bindPbrUniforms = (cp: CachedProg): void => {
+    if (cp.pbrCamPos !== null) gl.uniform3fv(cp.pbrCamPos, pbrCamScratch);
+    if (cp.pbrParams !== null) gl.uniform4fv(cp.pbrParams, pbrParamsScratch);
+    if (pbrActiveLightCount > 0) {
+      if (cp.pbrLightPosRad !== null) gl.uniform4fv(cp.pbrLightPosRad, pbrLightPosRadScratch.subarray(0, pbrActiveLightCount * 4));
+      if (cp.pbrLightColInt !== null) gl.uniform4fv(cp.pbrLightColInt, pbrLightColIntScratch.subarray(0, pbrActiveLightCount * 4));
+    }
+  };
+
+  const bindPbrTextures = (pbrSet: PbrGlSet | null, pbrInfo: WebGLTexture): void => {
+    gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D_ARRAY, pbrSet?.normalTex ?? dummyPbrNrmTex);
+    gl.activeTexture(gl.TEXTURE9); gl.bindTexture(gl.TEXTURE_2D_ARRAY, pbrSet?.ormTex ?? dummyPbrOrmTex);
+    gl.activeTexture(gl.TEXTURE10); gl.bindTexture(gl.TEXTURE_2D_ARRAY, pbrSet?.emiTex ?? dummyPbrEmiTex);
+    gl.activeTexture(gl.TEXTURE11); gl.bindTexture(gl.TEXTURE_2D, pbrInfo);
   };
 
   let lastMvp: Float32Array = new Float32Array(16);
@@ -729,12 +919,17 @@ export function createWebGL2Backend(
         const manifest = await cache.loader.loadManifest();
         if (!manifest) return false;
         const sprReqs: PbrAssetRequest[] = sprTex.map((t, i) => ({ layer: i, category: 'sprites', name: t.name }));
-        const hudPbrReqs: PbrAssetRequest[] = hudReqs.map((r) => ({
-          layer: r.layer,
-          category: r.category,
-          name: r.name,
-          hudShade: weaponSet.has(r.name) || METALLIC_HUD_PANELS.has(r.name),
-        }));
+        // Only decode & pack HUD patches that actually receive PBR shading (weapons + metallic panels).
+        const hudPbrReqs: PbrAssetRequest[] = [];
+        for (const r of hudReqs) {
+          if (!weaponSet.has(r.name) && !METALLIC_HUD_PANELS.has(r.name)) continue;
+          hudPbrReqs.push({
+            layer: r.layer,
+            category: r.category,
+            name: r.name,
+            hudShade: true,
+          });
+        }
         const [sprPacked, hudPacked] = await Promise.all([
           cache.loader.loadAndPack(sprTex.length, sprReqs),
           cache.loader.loadAndPack(hudReqs.length, hudPbrReqs),
@@ -743,19 +938,19 @@ export function createWebGL2Backend(
 
         cache.spriteSet = {
           manifestUrl,
-          normalTex: uploadPackedAtlasTexture(sprPacked.layout, sprPacked.normalBitmaps, '#8080ff'),
-          ormTex: uploadPackedAtlasTexture(sprPacked.layout, sprPacked.ormBitmaps, '#ffc000'),
+          normalTex: uploadPackedAtlasTexture(sprPacked.layout, sprPacked.normalBitmaps, '#8080ff', true),
+          ormTex: uploadPackedAtlasTexture(sprPacked.layout, sprPacked.ormBitmaps, '#ffc000', false),
           emiTex: sprPacked.emissiveCount > 0
-            ? uploadPackedAtlasTexture(sprPacked.layout, sprPacked.emissiveBitmaps, '#000000')
+            ? uploadPackedAtlasTexture(sprPacked.layout, sprPacked.emissiveBitmaps, '#000000', false)
             : makeSolidArrayTex(0, 0, 0, 255),
           infoData: sprPacked.layout.infoData,
         };
         cache.hudSet = {
           manifestUrl,
-          normalTex: uploadPackedAtlasTexture(hudPacked.layout, hudPacked.normalBitmaps, '#8080ff'),
-          ormTex: uploadPackedAtlasTexture(hudPacked.layout, hudPacked.ormBitmaps, '#ffc000'),
+          normalTex: uploadPackedAtlasTexture(hudPacked.layout, hudPacked.normalBitmaps, '#8080ff', false),
+          ormTex: uploadPackedAtlasTexture(hudPacked.layout, hudPacked.ormBitmaps, '#ffc000', false),
           emiTex: hudPacked.emissiveCount > 0
-            ? uploadPackedAtlasTexture(hudPacked.layout, hudPacked.emissiveBitmaps, '#000000')
+            ? uploadPackedAtlasTexture(hudPacked.layout, hudPacked.emissiveBitmaps, '#000000', false)
             : makeSolidArrayTex(0, 0, 0, 255),
           infoData: hudPacked.layout.infoData,
         };
@@ -780,10 +975,10 @@ export function createWebGL2Backend(
     const packed = await cache.loader.loadAndPack(currentWorldTextures.length, reqs);
     if (!packed || packed.loadedCount === 0 || gen !== levelGen) return false;
 
-    const normalTex = uploadPackedAtlasTexture(packed.layout, packed.normalBitmaps, '#8080ff');
-    const ormTex = uploadPackedAtlasTexture(packed.layout, packed.ormBitmaps, '#ffc000');
+    const normalTex = uploadPackedAtlasTexture(packed.layout, packed.normalBitmaps, '#8080ff', true);
+    const ormTex = uploadPackedAtlasTexture(packed.layout, packed.ormBitmaps, '#ffc000', false);
     const emiTex = packed.emissiveCount > 0
-      ? uploadPackedAtlasTexture(packed.layout, packed.emissiveBitmaps, '#000000')
+      ? uploadPackedAtlasTexture(packed.layout, packed.emissiveBitmaps, '#000000', false)
       : makeSolidArrayTex(0, 0, 0, 255);
     if (gen !== levelGen) {
       gl.deleteTexture(normalTex);
@@ -917,7 +1112,8 @@ export function createWebGL2Backend(
   let sectorLightTex: WebGLTexture | null = null, texTransTex: WebGLTexture | null = null;
   let worldVao: WebGLVertexArrayObject | null = null, worldVbo: WebGLBuffer | null = null;
   let skyVao: WebGLVertexArrayObject | null = null, skyVbo: WebGLBuffer | null = null;
-  let vertexCount = 0, skyVertexCount = 0, layerCount = 0, sectorCount = 0, spriteLayerOffset = 0;
+  let vertexCount = 0, opaqueVertexCount = 0, liquidVertexCount = 0, maskedVertexCount = 0;
+  let skyVertexCount = 0, layerCount = 0, sectorCount = 0, spriteLayerOffset = 0;
   let width = 0, height = 0;
   let vpX = 0, vpY = 0, vpW = 1, vpH = 1;
   let baseVpX = 0, baseVpY = 0, baseVpW = 1, baseVpH = 1;
@@ -931,8 +1127,24 @@ export function createWebGL2Backend(
   const emptyVao = gl.createVertexArray()!;
   const spriteVao = gl.createVertexArray()!;
   const spriteVbo = gl.createBuffer()!;
+  let spriteVboCapBytes = 0;
   const hudVao = gl.createVertexArray()!;
   const hudVbo = gl.createBuffer()!;
+  let hudVboCapBytes = 0;
+  let hudScratch = new Float32Array(512 * 8);
+
+  // Configure static VAO divisors/attribs once for HUD.
+  gl.bindVertexArray(hudVao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, hudVbo);
+  gl.enableVertexAttribArray(0); gl.vertexAttribDivisor(0, 1); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 32, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribDivisor(1, 1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 16);
+  gl.bindVertexArray(null);
+
+  // Configure static VAO divisors for sprites.
+  gl.bindVertexArray(spriteVao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, spriteVbo);
+  for (let i = 0; i < 4; i++) { gl.enableVertexAttribArray(i); gl.vertexAttribDivisor(i, 1); }
+  gl.bindVertexArray(null);
 
   function makeColorTex(internal: number, format: number, type: number, filter: number = gl.LINEAR): WebGLTexture {
     const t = gl.createTexture()!;
@@ -992,11 +1204,11 @@ export function createWebGL2Backend(
     texInfo = dataTexture2D(gl, gl.RGBA32F, gl.RGBA, gl.FLOAT, textures.length, 1, info);
   }
 
-  function bindWorldTextures(prog: WebGLProgram): void {
-    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas); gl.uniform1i(U(prog, 'u_atlas'), 0);
-    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texInfo); gl.uniform1i(U(prog, 'u_texInfo'), 1);
-    gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, cmapTex); gl.uniform1i(U(prog, 'u_colormap'), 4);
-    gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, palTex); gl.uniform1i(U(prog, 'u_palette'), 5);
+  function bindWorldTextures(): void {
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texInfo);
+    gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, cmapTex);
+    gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, palTex);
   }
 
   resize();
@@ -1011,21 +1223,33 @@ export function createWebGL2Backend(
     upscaled,
     pbr,
     setPbrLighting(camPos, lightPosRad, lightColInt, lightCount, timeSec, yawRad = 0, playerLight = 0.8, extraLight = 0) {
+      hudYaw = yawRad;
+      hudPlayerLight = playerLight;
+      hudExtraLight = extraLight;
+      if (!pbrEnabled) {
+        pbrActiveLightCount = 0;
+        return;
+      }
       pbrCamScratch[0] = camPos[0];
       pbrCamScratch[1] = camPos[1];
       pbrCamScratch[2] = camPos[2];
       const n = Math.min(lightCount, MAX_PBR_LIGHTS);
+      pbrActiveLightCount = n;
       pbrParamsScratch[0] = n;
       pbrParamsScratch[1] = timeSec;
-      pbrParamsScratch[2] = pbrEnabled ? 1 : 0;
+      pbrParamsScratch[2] = 1;
       pbrParamsScratch[3] = 0;
+      for (let i = 0; i < n; i++) {
+        const o = i * 4;
+        pbrLightPosRadScratch[o] = lightPosRad[o];
+        pbrLightPosRadScratch[o + 1] = lightPosRad[o + 1];
+        pbrLightPosRadScratch[o + 2] = lightPosRad[o + 2];
+        const rad = Math.max(lightPosRad[o + 3], 1);
+        pbrLightPosRadScratch[o + 3] = 1 / (rad * rad);
+      }
       if (n > 0) {
-        pbrLightPosRadScratch.set(lightPosRad.subarray(0, n * 4), 0);
         pbrLightColIntScratch.set(lightColInt.subarray(0, n * 4), 0);
       }
-      hudYaw = yawRad;
-      hudPlayerLight = playerLight;
-      hudExtraLight = extraLight;
     },
     spriteLayerOf(name) { const i = sprIndex.get(name); return i === undefined ? undefined : spriteLayerOffset + i; },
     resize,
@@ -1033,6 +1257,9 @@ export function createWebGL2Backend(
       levelGen++;
       sectorCount = sectors; layerCount = geo.textures.length; spriteLayerOffset = geo.textures.length;
       vertexCount = geo.count;
+      opaqueVertexCount = geo.opaqueCount;
+      liquidVertexCount = geo.liquidCount;
+      maskedVertexCount = geo.maskedCount;
       skyVertexCount = geo.skyCount;
       currentWorldTextures = geo.textures;
       currentSkyLayer = geo.skyLayer;
@@ -1093,6 +1320,9 @@ export function createWebGL2Backend(
     },
     updateGeometry(geo) {
       vertexCount = geo.count;
+      opaqueVertexCount = geo.opaqueCount;
+      liquidVertexCount = geo.liquidCount;
+      maskedVertexCount = geo.maskedCount;
       skyVertexCount = geo.skyCount;
       gl.bindVertexArray(worldVao); gl.bindBuffer(gl.ARRAY_BUFFER, worldVbo);
       gl.bufferData(gl.ARRAY_BUFFER, geo.vertices, gl.STATIC_DRAW);
@@ -1162,49 +1392,129 @@ export function createWebGL2Backend(
       gl.viewport(vpX, glVpY, vpW, vpH);
       gl.disable(gl.BLEND);
       gl.enable(gl.DEPTH_TEST);
-      const setSkyUniforms = (prog: WebGLProgram): void => {
-        gl.uniform3fv(U(prog, 'u_right'), right);
-        gl.uniform3fv(U(prog, 'u_forward'), forward);
-        gl.uniform1f(U(prog, 'u_tanHalfX'), tanHalfX);
-        gl.uniform1f(U(prog, 'u_tanHalfY'), tanHalfY);
-        gl.uniform4f(U(prog, 'u_vpRect'), vpX, glVpY, vpW, vpH);
-        gl.uniform1i(U(prog, 'u_skyLayer'), skyLayer);
-        gl.uniform1i(U(prog, 'u_paletteRow'), paletteRow);
-        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas); gl.uniform1i(U(prog, 'u_atlas'), 0);
-        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texInfo); gl.uniform1i(U(prog, 'u_texInfo'), 1);
-        gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, palTex); gl.uniform1i(U(prog, 'u_palette'), 5);
-        bindHd(prog, worldHdTex, worldHdInfoTex);
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas);
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texInfo);
+      gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, palTex);
+      gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D_ARRAY, worldHdTex ?? dummyHdTex);
+      gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, worldHdInfoTex);
+      const setSkyUniforms = (cp: CachedProg): void => {
+        gl.uniform3fv(cp.right, right);
+        gl.uniform3fv(cp.forward, forward);
+        gl.uniform1f(cp.tanHalfX, tanHalfX);
+        gl.uniform1f(cp.tanHalfY, tanHalfY);
+        gl.uniform4f(cp.vpRect, vpX, glVpY, vpW, vpH);
+        gl.uniform1i(cp.skyLayer, skyLayer);
+        gl.uniform1i(cp.paletteRow, paletteRow);
+        gl.uniform1i(cp.useUpscaled, upscaledEnabled ? 1 : 0);
       };
       if (skyVertexCount > 0) {
         gl.depthFunc(gl.LESS); gl.depthMask(true);
         gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CCW);
-        gl.useProgram(skyPolyProg);
-        gl.uniformMatrix4fv(U(skyPolyProg, 'u_mvp'), false, mvp);
+        gl.useProgram(skyPolyProg.prog);
+        gl.uniformMatrix4fv(skyPolyProg.mvp, false, mvp);
         setSkyUniforms(skyPolyProg);
         gl.bindVertexArray(skyVao); gl.drawArrays(gl.TRIANGLES, 0, skyVertexCount);
         gl.disable(gl.CULL_FACE);
       }
       gl.depthFunc(gl.LEQUAL); gl.depthMask(false);
-      gl.useProgram(skyBgProg);
+      gl.useProgram(skyBgProg.prog);
       setSkyUniforms(skyBgProg);
       gl.bindVertexArray(emptyVao); gl.drawArrays(gl.TRIANGLES, 0, 3);
       gl.depthMask(true); gl.depthFunc(gl.LESS);
     },
     drawWorld(mvp, paletteRow, fixedMap, extralight, sectorLight, texTrans) {
       gl.viewport(vpX, height - vpY - vpH, vpW, vpH);
-      gl.bindTexture(gl.TEXTURE_2D, sectorLightTex); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, sectorCount, 1, gl.RED, gl.FLOAT, sectorLight);
-      gl.bindTexture(gl.TEXTURE_2D, texTransTex); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, layerCount, 1, gl.RED_INTEGER, gl.UNSIGNED_INT, texTrans);
-      gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(true); gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE);
-      gl.useProgram(worldProg);
-      gl.uniformMatrix4fv(U(worldProg, 'u_mvp'), false, mvp);
-      gl.uniform1i(U(worldProg, 'u_fixedMap'), fixedMap); gl.uniform1i(U(worldProg, 'u_paletteRow'), paletteRow); gl.uniform1f(U(worldProg, 'u_extralight'), extralight);
-      bindWorldTextures(worldProg);
-      gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, texTransTex); gl.uniform1i(U(worldProg, 'u_texTrans'), 2);
-      gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, sectorLightTex); gl.uniform1i(U(worldProg, 'u_sectorLight'), 3);
-      bindHd(worldProg, worldHdTex, worldHdInfoTex);
-      bindPbr(worldProg, worldPbrSet, worldPbrInfoTex);
-      gl.uniform1i(U(worldProg, 'u_useWaterPbr'), postprocess?.isWaterPbrEnabled() ? 1 : 0);
-      gl.bindVertexArray(worldVao); gl.drawArrays(gl.TRIANGLES, 0, vertexCount);
+      gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, texTransTex);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, layerCount, 1, gl.RED_INTEGER, gl.UNSIGNED_INT, texTrans);
+      gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, sectorLightTex);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, sectorCount, 1, gl.RED, gl.FLOAT, sectorLight);
+      bindWorldTextures();
+      gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D_ARRAY, worldHdTex ?? dummyHdTex);
+      gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, worldHdInfoTex);
+
+      gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(true); gl.disable(gl.BLEND);
+      gl.bindVertexArray(worldVao);
+
+      const setCommon = (cp: CachedProg): void => {
+        gl.useProgram(cp.prog);
+        gl.uniformMatrix4fv(cp.mvp, false, mvp);
+        gl.uniform1i(cp.fixedMap, fixedMap);
+        gl.uniform1i(cp.paletteRow, paletteRow);
+        gl.uniform1f(cp.extralight, extralight);
+        gl.uniform1i(cp.useUpscaled, upscaledEnabled ? 1 : 0);
+      };
+
+      const solidAndLiquid = opaqueVertexCount + liquidVertexCount;
+      if (!pbrEnabled) {
+        if (solidAndLiquid > 0) {
+          gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CCW);
+          setCommon(worldClassicOpaqueProg);
+          gl.drawArrays(gl.TRIANGLES, 0, solidAndLiquid);
+        }
+        if (maskedVertexCount > 0) {
+          gl.disable(gl.CULL_FACE);
+          setCommon(worldClassicMaskedProg);
+          gl.drawArrays(gl.TRIANGLES, solidAndLiquid, maskedVertexCount);
+        }
+      } else {
+        bindPbrTextures(worldPbrSet, worldPbrInfoTex);
+        const waterPbrOn = Boolean(postprocess?.isWaterPbrEnabled());
+        const prepass = useDepthPrepass && solidAndLiquid > 0;
+        if (prepass) {
+          gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CCW);
+          gl.colorMask(false, false, false, false);
+          gl.enable(gl.POLYGON_OFFSET_FILL);
+          gl.polygonOffset(0.0, 2.0);
+          gl.useProgram(worldDepthProg.prog);
+          gl.uniformMatrix4fv(worldDepthProg.mvp, false, mvp);
+          gl.drawArrays(gl.TRIANGLES, 0, solidAndLiquid);
+          gl.disable(gl.POLYGON_OFFSET_FILL);
+          gl.colorMask(true, true, true, true);
+          gl.depthFunc(gl.LEQUAL);
+          gl.depthMask(false);
+        }
+        gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CCW);
+        if (postprocess) {
+          if (waterPbrOn) {
+            if (opaqueVertexCount > 0) {
+              setCommon(worldPbrOpaqueProg);
+              bindPbrUniforms(worldPbrOpaqueProg);
+              gl.drawArrays(gl.TRIANGLES, 0, opaqueVertexCount);
+            }
+            if (liquidVertexCount > 0) {
+              setCommon(worldClassicOpaqueProg);
+              gl.drawArrays(gl.TRIANGLES, opaqueVertexCount, liquidVertexCount);
+            }
+          } else if (solidAndLiquid > 0) {
+            setCommon(worldPbrOpaqueProg);
+            bindPbrUniforms(worldPbrOpaqueProg);
+            gl.drawArrays(gl.TRIANGLES, 0, solidAndLiquid);
+          }
+        } else {
+          if (opaqueVertexCount > 0) {
+            setCommon(worldPbrOpaqueProg);
+            bindPbrUniforms(worldPbrOpaqueProg);
+            gl.drawArrays(gl.TRIANGLES, 0, opaqueVertexCount);
+          }
+          if (liquidVertexCount > 0 && worldPbrLiquidProg) {
+            setCommon(worldPbrLiquidProg);
+            bindPbrUniforms(worldPbrLiquidProg);
+            gl.drawArrays(gl.TRIANGLES, opaqueVertexCount, liquidVertexCount);
+          }
+        }
+        if (prepass) {
+          gl.depthFunc(gl.LESS);
+          gl.depthMask(true);
+        }
+        if (maskedVertexCount > 0) {
+          gl.disable(gl.CULL_FACE);
+          setCommon(worldPbrMaskedProg);
+          bindPbrUniforms(worldPbrMaskedProg);
+          gl.drawArrays(gl.TRIANGLES, solidAndLiquid, maskedVertexCount);
+        }
+      }
+      gl.disable(gl.CULL_FACE);
+      void vertexCount;
       lastMvp = mvp; lastPalRow = paletteRow; lastFixed = fixedMap; lastExtra = extralight;
     },
     drawSprites(inst, opaqueCount, fuzzCount, cameraRight, fuzzTick) {
@@ -1212,26 +1522,31 @@ export function createWebGL2Backend(
       if (total <= 0) return;
       gl.viewport(vpX, height - vpY - vpH, vpW, vpH);
       gl.bindVertexArray(spriteVao); gl.bindBuffer(gl.ARRAY_BUFFER, spriteVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, inst.subarray(0, total * 6), gl.DYNAMIC_DRAW);
-      for (let i = 0; i < 4; i++) { gl.enableVertexAttribArray(i); gl.vertexAttribDivisor(i, 1); }
+      const byteLen = total * 24;
+      if (byteLen > spriteVboCapBytes) {
+        spriteVboCapBytes = Math.max(byteLen, spriteVboCapBytes * 2 || 4096);
+        gl.bufferData(gl.ARRAY_BUFFER, spriteVboCapBytes, gl.DYNAMIC_DRAW);
+      }
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, inst.subarray(0, total * 6));
 
       if (opaqueCount > 0) {
         gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
         gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 24, 12);
         gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 24, 16);
         gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 24, 20);
-        gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(true); gl.disable(gl.BLEND);
-        gl.useProgram(spriteProg);
-        gl.uniformMatrix4fv(U(spriteProg, 'u_mvp'), false, lastMvp);
-        gl.uniform3fv(U(spriteProg, 'u_camRight'), cameraRight);
-        gl.uniform1i(U(spriteProg, 'u_fixedMap'), lastFixed); gl.uniform1i(U(spriteProg, 'u_paletteRow'), lastPalRow); gl.uniform1f(U(spriteProg, 'u_extralight'), lastExtra);
-        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas); gl.uniform1i(U(spriteProg, 'u_atlas'), 0);
-        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texInfo); gl.uniform1i(U(spriteProg, 'u_texInfo'), 1);
-        gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, cmapTex); gl.uniform1i(U(spriteProg, 'u_colormap'), 4);
-        gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, palTex); gl.uniform1i(U(spriteProg, 'u_palette'), 5);
-        bindHd(spriteProg, spriteHdTex, spriteHdInfoTex);
-        const activeSpritePbr = pbrManifestUrl ? getPbrCache(pbrManifestUrl).spriteSet : null;
-        bindPbr(spriteProg, activeSpritePbr, spritePbrInfoTex);
+        gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(true); gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE);
+        const cp = pbrEnabled ? spritePbrProg : spriteClassicProg;
+        gl.useProgram(cp.prog);
+        gl.uniformMatrix4fv(cp.mvp, false, lastMvp);
+        gl.uniform3fv(cp.camRight, cameraRight);
+        gl.uniform1i(cp.fixedMap, lastFixed); gl.uniform1i(cp.paletteRow, lastPalRow); gl.uniform1f(cp.extralight, lastExtra);
+        bindWorldTextures();
+        bindHd(cp, spriteHdTex, spriteHdInfoTex);
+        if (pbrEnabled) {
+          const activeSpritePbr = pbrManifestUrl ? getPbrCache(pbrManifestUrl).spriteSet : null;
+          bindPbrTextures(activeSpritePbr, spritePbrInfoTex);
+          bindPbrUniforms(cp);
+        }
         gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, opaqueCount);
       }
 
@@ -1250,18 +1565,17 @@ export function createWebGL2Backend(
         gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 24, base + 16);
         gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 24, base + 20);
         gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.depthMask(false); gl.disable(gl.BLEND);
-        gl.useProgram(spriteFuzzProg);
-        gl.uniformMatrix4fv(U(spriteFuzzProg, 'u_mvp'), false, lastMvp);
-        gl.uniform3fv(U(spriteFuzzProg, 'u_camRight'), cameraRight);
-        gl.uniform1i(U(spriteFuzzProg, 'u_fuzzTick'), fuzzTick | 0);
-        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas); gl.uniform1i(U(spriteFuzzProg, 'u_atlas'), 0);
-        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texInfo); gl.uniform1i(U(spriteFuzzProg, 'u_texInfo'), 1);
-        gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D, fuzzBgTex); gl.uniform1i(U(spriteFuzzProg, 'u_fuzzBg'), 6);
+        gl.useProgram(spriteFuzzProg.prog);
+        gl.uniformMatrix4fv(spriteFuzzProg.mvp, false, lastMvp);
+        gl.uniform3fv(spriteFuzzProg.camRight, cameraRight);
+        gl.uniform1i(spriteFuzzProg.fuzzTick, fuzzTick | 0);
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas);
+        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texInfo);
+        gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D, fuzzBgTex);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, fuzzCount);
         gl.depthMask(true);
       }
 
-      for (let i = 0; i < 4; i++) gl.vertexAttribDivisor(i, 0);
       gl.bindVertexArray(null);
     },
     drawAutomap() {
@@ -1269,8 +1583,15 @@ export function createWebGL2Backend(
       automapCtl.draw();
     },
     drawHud(quads, paletteRow) {
+      if (quads.length === 0) return;
+      const neededFloats = quads.length * 8;
+      if (neededFloats > hudScratch.length) {
+        let len = hudScratch.length;
+        while (len < neededFloats) len *= 2;
+        hudScratch = new Float32Array(len);
+      }
       let n = 0;
-      const data = new Float32Array(quads.length * 8);
+      const data = hudScratch;
       for (const q of quads) {
         const layer = hudLayerOf.get(q.name); const img = patchOf.get(q.name);
         if (layer === undefined || !img) continue;
@@ -1295,9 +1616,12 @@ export function createWebGL2Backend(
       if (n === 0) return;
       gl.viewport(0, 0, width, height);
       gl.bindVertexArray(hudVao); gl.bindBuffer(gl.ARRAY_BUFFER, hudVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, data.subarray(0, n * 8), gl.DYNAMIC_DRAW);
-      gl.enableVertexAttribArray(0); gl.vertexAttribDivisor(0, 1); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 32, 0);
-      gl.enableVertexAttribArray(1); gl.vertexAttribDivisor(1, 1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 16);
+      const byteLen = n * 32;
+      if (byteLen > hudVboCapBytes) {
+        hudVboCapBytes = Math.max(byteLen, hudVboCapBytes * 2 || 4096);
+        gl.bufferData(gl.ARRAY_BUFFER, hudVboCapBytes, gl.DYNAMIC_DRAW);
+      }
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, data.subarray(0, n * 8));
       gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
       if (drawBuffersIndexed) {
         drawBuffersIndexed.enableiOES(gl.BLEND, 0);
@@ -1309,25 +1633,23 @@ export function createWebGL2Backend(
       } else {
         gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       }
-      gl.useProgram(hudProg);
-      gl.uniform2f(U(hudProg, 'u_hudScale'), hudScaleX, hudScaleY);
-      gl.uniform1ui(U(hudProg, 'u_fuzzTick'), fuzzTick);
-      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, hudAtlasTex); gl.uniform1i(U(hudProg, 'u_atlas'), 0);
-      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, hudSizesTex); gl.uniform1i(U(hudProg, 'u_sizes'), 1);
-      gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, cmapTex); gl.uniform1i(U(hudProg, 'u_colormap'), 4);
-      gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, palTex); gl.uniform1i(U(hudProg, 'u_palette'), 5);
+      gl.useProgram(hudProg.prog);
+      gl.uniform2f(hudProg.hudScale, hudScaleX, hudScaleY);
+      gl.uniform1ui(hudProg.fuzzTick, fuzzTick);
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, hudAtlasTex);
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, hudSizesTex);
+      gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, cmapTex);
+      gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, palTex);
       bindHd(hudProg, hudHdTex, hudHdInfoTex);
-      const activeHudPbr = pbrManifestUrl ? getPbrCache(pbrManifestUrl).hudSet : null;
-      gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D_ARRAY, activeHudPbr?.normalTex ?? dummyPbrNrmTex); gl.uniform1i(U(hudProg, 'u_pbrNormalAtlas'), 8);
-      gl.activeTexture(gl.TEXTURE9); gl.bindTexture(gl.TEXTURE_2D_ARRAY, activeHudPbr?.ormTex ?? dummyPbrOrmTex); gl.uniform1i(U(hudProg, 'u_pbrOrmAtlas'), 9);
-      gl.activeTexture(gl.TEXTURE10); gl.bindTexture(gl.TEXTURE_2D_ARRAY, activeHudPbr?.emiTex ?? dummyPbrEmiTex); gl.uniform1i(U(hudProg, 'u_pbrEmiAtlas'), 10);
-      gl.activeTexture(gl.TEXTURE11); gl.bindTexture(gl.TEXTURE_2D, hudPbrInfoTex); gl.uniform1i(U(hudProg, 'u_pbrInfo'), 11);
-      gl.uniform1i(U(hudProg, 'u_usePbr'), pbrEnabled ? 1 : 0);
-      gl.uniform1f(U(hudProg, 'u_hudYaw'), hudYaw);
-      gl.uniform1f(U(hudProg, 'u_hudPlayerLight'), hudPlayerLight);
-      gl.uniform1f(U(hudProg, 'u_hudExtraLight'), hudExtraLight);
+      gl.uniform1i(hudProg.usePbr, pbrEnabled ? 1 : 0);
+      if (pbrEnabled) {
+        const activeHudPbr = pbrManifestUrl ? getPbrCache(pbrManifestUrl).hudSet : null;
+        bindPbrTextures(activeHudPbr, hudPbrInfoTex);
+        gl.uniform1f(hudProg.hudYaw, hudYaw);
+        gl.uniform1f(hudProg.hudPlayerLight, hudPlayerLight);
+        gl.uniform1f(hudProg.hudExtraLight, hudExtraLight);
+      }
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, n);
-      for (let i = 0; i < 2; i++) gl.vertexAttribDivisor(i, 0);
       gl.bindVertexArray(null);
       gl.disable(gl.BLEND);
     },

@@ -74,11 +74,13 @@ export function createWipe(device: GPUDevice, format: GPUTextureFormat): Wipe {
   const flagData = new Float32Array(1);
 
   let scene: GPUTexture | null = null;
+  let sceneViewCached: GPUTextureView | null = null;
   let old: GPUTexture | null = null;
   let bind: GPUBindGroup | null = null;
   let pending = false;
   let active = false;
   let acc = 0;
+  let lastFlagVal = -1;
 
   function resize(w: number, h: number): void {
     scene?.destroy();
@@ -87,6 +89,7 @@ export function createWipe(device: GPUDevice, format: GPUTextureFormat): Wipe {
       size: [w, h], format,
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
     });
+    sceneViewCached = scene.createView();
     old = device.createTexture({
       size: [w, h], format,
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
@@ -95,7 +98,7 @@ export function createWipe(device: GPUDevice, format: GPUTextureFormat): Wipe {
       layout: pipeline.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: sampler },
-        { binding: 1, resource: scene.createView() },
+        { binding: 1, resource: sceneViewCached },
         { binding: 2, resource: old.createView() },
         { binding: 3, resource: { buffer: meltBuf } },
         { binding: 4, resource: { buffer: flagBuf } },
@@ -107,7 +110,7 @@ export function createWipe(device: GPUDevice, format: GPUTextureFormat): Wipe {
 
   return {
     melting: () => active,
-    sceneView: () => scene!.createView(),
+    sceneView: () => sceneViewCached!,
     sceneTexture: () => scene!,
     resize,
     request(): void { if (!active) { pending = true; melt.init(); } },
@@ -128,8 +131,12 @@ export function createWipe(device: GPUDevice, format: GPUTextureFormat): Wipe {
         device.queue.writeBuffer(meltBuf, 0, meltNorm);
         if (done) active = false;
       }
-      flagData[0] = active ? 1 : 0;
-      device.queue.writeBuffer(flagBuf, 0, flagData);
+      const nextFlag = active ? 1 : 0;
+      if (nextFlag !== lastFlagVal) {
+        lastFlagVal = nextFlag;
+        flagData[0] = nextFlag;
+        device.queue.writeBuffer(flagBuf, 0, flagData);
+      }
 
       const rp = enc.beginRenderPass({
         colorAttachments: [{ view: swapView, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],

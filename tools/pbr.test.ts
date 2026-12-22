@@ -43,6 +43,8 @@ import {
   DEFAULT_PBR_ORIGINAL_MANIFEST_URL,
   DEFAULT_PBR_UPSCALED_MANIFEST_URL,
   GLSL_HUD_PBR_HELPER,
+  GLSL_PBR_CORE_HELPERS,
+  GLSL_PBR_LIQUID_HELPERS,
   GLSL_PBR_SHADE_HELPERS,
   MAX_PBR_LIGHTS,
   PBR_FLAG_EMISSIVE,
@@ -51,13 +53,22 @@ import {
   PBR_UNIFORM_BYTES,
   PbrPackLoader,
   WGSL_HUD_PBR_HELPER,
+  WGSL_PBR_CORE_HELPERS,
+  WGSL_PBR_LIQUID_HELPERS,
   WGSL_PBR_SHADE_HELPERS,
   parsePbrManifest,
   type PbrConfig,
   type PbrControl,
   type PbrStatus,
 } from '../src/pbr.js';
-import { collectPbrLights } from '../src/pbr-lights.js';
+import {
+  buildCameraFrustum,
+  collectPbrLights,
+  isAabbInFrustum,
+  isAnyLiquidVisible,
+  isSectorRejected,
+  isSphereInFrustum,
+} from '../src/pbr-lights.js';
 import {
   RETRO_PACK_ID,
   RETRO_PBR_PACK_ID,
@@ -70,7 +81,13 @@ import {
 } from '../src/render-packs.js';
 import type { PostProcessControl, Renderer } from '../src/renderer.js';
 import { isLiquidFlat } from '../src/surfaceid.js';
-import { resolveWaterPbrForPackTransition } from '../src/water-pbr.js';
+import {
+  WATER_PBR_EFFECT,
+  WATER_PBR_INTERNAL_EFFECT,
+  planCombinedPasses,
+  resolveWaterPbrForPackTransition,
+} from '../src/water-pbr.js';
+import { createDefaultFilterConfig, NONE_EFFECT } from '../src/filter-config.js';
 import { AssetFetchGate } from '../src/asset-fetch.js';
 import { parseTextureBundle } from '../src/texture-bundle.js';
 import { DEFAULT_TEXTURE_MANIFESTS, encodeTextureBundle, generateTextureBundles } from '../tools/gen-texture-bundles.js';
@@ -818,4 +835,204 @@ test('PbrPackLoader loads normal/ORM/emissive maps from one bundle per category,
     (globalThis as Record<string, unknown>).createImageBitmap = origCreateBitmap;
     console.warn = origWarn;
   }
+});
+
+// ---------------------------------------------------------------------------
+// 9. Realtime PBR Performance Invariants (Early-Z/HSR, Frustum+REJECT culling,
+//    Analytical 2.5D TBN parity, Zero-copy WGSL uniforms, Water PBR early-out)
+// ---------------------------------------------------------------------------
+
+test('buildLevelGeometry partitions opaque/liquid/masked slices cleanly with CCW winding and per-sector liquidBounds', () => {
+  const wadBuf = readFileSync('doom1.wad');
+  const wad = new Wad(wadBuf.buffer.slice(wadBuf.byteOffset, wadBuf.byteOffset + wadBuf.byteLength));
+  const wallTex = loadTextures(wad);
+
+  for (const mapName of ['E1M1', 'E1M2', 'E1M3']) {
+    const level = G_LoadLevel(wad, mapName, 2);
+    const geo = buildLevelGeometry(wad, level.map, wallTex, false);
+    assert.equal(geo.opaqueCount + geo.liquidCount + geo.maskedCount, geo.count, `${mapName}: slice counts must sum to total`);
+    assert.equal(geo.opaqueCount % 3, 0);
+    assert.equal(geo.liquidCount % 3, 0);
+    assert.equal(geo.maskedCount % 3, 0);
+    assert.ok(geo.opaqueCount / geo.count > 0.90, `${mapName}: >90% of world vertices should be opaque for Early-Z/HSR`);
+    assert.ok(geo.liquidBounds.length > 0, `${mapName}: should record per-sector liquidBounds`);
+
+    // Verify every liquid vertex lies inside its sector's recorded liquidBounds AABB.
+    const bySec = new Map(geo.liquidBounds.map((b) => [b.sectorIndex, b]));
+    const F = 8;
+    for (let v = geo.opaqueCount; v < geo.opaqueCount + geo.liquidCount; v++) {
+      const o = v * F;
+      const x = geo.vertices[o], y = geo.vertices[o + 1], z = geo.vertices[o + 2];
+      const sec = Math.round(geo.vertices[o + 5]);
+      const b = bySec.get(sec);
+      assert.ok(b, `${mapName}: liquid sector ${sec} missing from liquidBounds`);
+      assert.ok(x >= b.minX - 1e-4 && x <= b.maxX + 1e-4);
+      assert.ok(y >= b.minY - 1e-4 && y <= b.maxY + 1e-4);
+      assert.ok(z >= b.minZ - 1e-4 && z <= b.maxZ + 1e-4);
+    }
+
+    // Verify all opaque wall triangles (lightMod !== 2) have outward CCW horizontal normals
+    // (non-degenerate vertical faces with |ny| < 1e-4).
+    let wallTris = 0;
+    for (let v = 0; v < geo.opaqueCount; v += 3) {
+      const o0 = v * F, o1 = (v + 1) * F, o2 = (v + 2) * F;
+      if (geo.vertices[o0 + 7] === 2) continue; // flat
+      const e1x = geo.vertices[o1] - geo.vertices[o0];
+      const e1y = geo.vertices[o1 + 1] - geo.vertices[o0 + 1];
+      const e1z = geo.vertices[o1 + 2] - geo.vertices[o0 + 2];
+      const e2x = geo.vertices[o2] - geo.vertices[o0];
+      const e2y = geo.vertices[o2 + 1] - geo.vertices[o0 + 1];
+      const e2z = geo.vertices[o2 + 2] - geo.vertices[o0 + 2];
+      const nx = e1y * e2z - e1z * e2y;
+      const ny = e1z * e2x - e1x * e2z;
+      const nz = e1x * e2y - e1y * e2x;
+      const len = Math.hypot(nx, ny, nz);
+      if (len > 1e-3) {
+        assert.ok(Math.abs(ny) / len < 1e-3, `${mapName}: wall tri must be strictly vertical`);
+        wallTris++;
+      }
+    }
+    assert.ok(wallTris > 200, `${mapName}: expected hundreds of vertical opaque wall triangles`);
+  }
+});
+
+test('frustum + REJECT PVS culling trims offscreen/occluded PBR lights and skips Water PBR when no liquid is visible', () => {
+  const wadBuf = readFileSync('doom1.wad');
+  const wad = new Wad(wadBuf.buffer.slice(wadBuf.byteOffset, wadBuf.byteOffset + wadBuf.byteLength));
+  const wallTex = loadTextures(wad);
+
+  // Unit frustum checks: camera at origin looking along -Z.
+  const unitFr = buildCameraFrustum([0, 0, 0], [0, 0, -1], [1, 0, 0], [0, 1, 0], 1.0, 0.75, 1000);
+  assert.equal(isSphereInFrustum(unitFr, 0, 0, -100, 10), true, 'in-front sphere inside frustum');
+  assert.equal(isSphereInFrustum(unitFr, 0, 0, 150, 50), false, 'behind-camera sphere culled');
+  assert.equal(isSphereInFrustum(unitFr, 500, 0, -100, 50), false, 'far-right sphere culled');
+  assert.equal(isSphereInFrustum(unitFr, 0, 400, -100, 50), false, 'far-above sphere culled');
+  assert.equal(isAabbInFrustum(unitFr, { minX: -10, minY: -10, minZ: -200, maxX: 10, maxY: 10, maxZ: -150 }), true);
+  assert.equal(isAabbInFrustum(unitFr, { minX: -10, minY: -10, minZ: 50, maxX: 10, maxY: 10, maxZ: 100 }), false);
+
+  // E1M2 start: all 5 liquid sectors are REJECT-occluded from the start sector -> Water PBR skipped!
+  const e1m2 = G_LoadLevel(wad, 'E1M2', 2);
+  const e1m2Geo = buildLevelGeometry(wad, e1m2.map, wallTex, false);
+  const startSec = e1m2.player.mo!.sector!.index;
+  const e1m2Eye = [e1m2.player.mo!.x / FRACUNIT, e1m2.player.viewZ / FRACUNIT, -(e1m2.player.mo!.y / FRACUNIT)];
+  const e1m2Fr = buildCameraFrustum(e1m2Eye, [0, 0, -1], [1, 0, 0], [0, 1, 0], 1.33, 0.75);
+  assert.equal(
+    isAnyLiquidVisible(e1m2Fr, e1m2Geo.liquidBounds, e1m2.sim.source.reject, e1m2.sim.sectors.length, startSec),
+    false,
+    'E1M2 start has zero REJECT-visible liquid sectors -> post-process Water PBR pass can be skipped',
+  );
+  // Confirm REJECT helper rejects those liquid sectors cleanly.
+  assert.ok(
+    e1m2Geo.liquidBounds.every((b) => isSectorRejected(e1m2.sim.source.reject, e1m2.sim.sectors.length, startSec, b.sectorIndex)),
+  );
+
+  // E1M1 nukage room: looking East straight at the nukage pool -> liquid IS visible!
+  const e1m1 = G_LoadLevel(wad, 'E1M1', 2);
+  const e1m1Geo = buildLevelGeometry(wad, e1m1.map, wallTex, false);
+  const nukFr = buildCameraFrustum([1520, 41, 3250], [1, 0, 0], [0, 0, 1], [0, 1, 0], 1.33, 0.75);
+  assert.equal(isAnyLiquidVisible(nukFr, e1m1Geo.liquidBounds), true, 'E1M1 nukage view must keep Water PBR active');
+
+  // Frustum + REJECT culling reduces E1M1 active light count vs unculled collection and never mutates RNG.
+  M_ClearRandom();
+  const rngBefore = P_Random();
+  M_ClearRandom();
+  const posRad = new Float32Array(MAX_PBR_LIGHTS * 4);
+  const colInt = new Float32Array(MAX_PBR_LIGHTS * 4);
+  const e1m1Eye = [1056, 41, 3616];
+  const e1m1Fr = buildCameraFrustum(e1m1Eye, [0, 0, -1], [1, 0, 0], [0, 1, 0], 1.33, 0.75);
+  const unculled = collectPbrLights(e1m1.sim, e1m1.player, e1m1Geo.staticLights, e1m1Eye, [0, 0, -1], 0, posRad, colInt);
+  const culled = collectPbrLights(
+    e1m1.sim, e1m1.player, e1m1Geo.staticLights, e1m1Eye, [0, 0, -1], 0, posRad, colInt, e1m1Fr, e1m1.player.mo!.sector!.index,
+  );
+  assert.ok(culled > 0 && culled < unculled, `expected frustum culling to reduce active lights (${culled} < ${unculled})`);
+  assert.equal(P_Random(), rngBefore, 'frustum-culled collectPbrLights must never mutate prndindex');
+});
+
+test('analytical 2.5D TBN (perturbNormalDoom25D) matches general cotangent frame across flats and walls', () => {
+  type Vec3 = [number, number, number];
+  const dot = (a: Vec3, b: Vec3): number => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const norm = (a: Vec3): Vec3 => {
+    const l = Math.hypot(a[0], a[1], a[2]) || 1;
+    return [a[0] / l, a[1] / l, a[2] / l];
+  };
+  const analytical25D = (isFlat: boolean, nGeo: Vec3, V: Vec3, nSample: Vec3): Vec3 => {
+    const nx = nSample[0] * 2 - 1, ny = nSample[1] * 2 - 1, nz = Math.max(nSample[2] * 2 - 1, 0.05);
+    if (isFlat) {
+      const sgn = V[1] >= 0 ? 1 : -1;
+      return norm([nx, sgn * nz, ny]);
+    }
+    let gx = nGeo[0], gz = nGeo[2];
+    const l = Math.hypot(gx, gz);
+    gx /= l; gz /= l;
+    if (gx * V[0] + gz * V[2] < 0) { gx = -gx; gz = -gz; }
+    return norm([gz * nx + gx * nz, -ny, -gx * nx + gz * nz]);
+  };
+  const generalTbn = (Ngeo: Vec3, T: Vec3, B: Vec3, V: Vec3, nSample: Vec3): Vec3 => {
+    let N = norm(Ngeo);
+    if (dot(N, V) < 0) N = [-N[0], -N[1], -N[2]];
+    const nx = nSample[0] * 2 - 1, ny = nSample[1] * 2 - 1, nz = Math.max(nSample[2] * 2 - 1, 0.05);
+    return norm([
+      T[0] * nx + B[0] * ny + N[0] * nz,
+      T[1] * nx + B[1] * ny + N[1] * nz,
+      T[2] * nx + B[2] * ny + N[2] * nz,
+    ]);
+  };
+
+  const sample: Vec3 = [0.73, 0.28, 0.89];
+  const cases: Array<{ name: string; isFlat: boolean; N: Vec3; T: Vec3; B: Vec3; V: Vec3 }> = [
+    { name: 'floor',     isFlat: true,  N: [0, 1, 0],  T: [1, 0, 0], B: [0, 0, 1],  V: [0.1, 0.9, 0.2] },
+    { name: 'ceiling',   isFlat: true,  N: [0, -1, 0], T: [1, 0, 0], B: [0, 0, 1],  V: [0.1, -0.9, 0.2] },
+    { name: 'northWall', isFlat: false, N: [0, 0, 1],  T: [1, 0, 0], B: [0, -1, 0], V: [0.1, 0.0, 0.9] },
+    { name: 'southWall', isFlat: false, N: [0, 0, -1], T: [-1, 0, 0], B: [0, -1, 0], V: [0.0, 0.0, -1.0] },
+    { name: 'eastWall',  isFlat: false, N: [-1, 0, 0], T: [0, 0, 1], B: [0, -1, 0], V: [-0.8, 0.1, 0.2] },
+    { name: 'diagWall',  isFlat: false, N: [Math.SQRT1_2, 0, Math.SQRT1_2], T: [Math.SQRT1_2, 0, -Math.SQRT1_2], B: [0, -1, 0], V: [0.5, 0.1, 0.8] },
+  ];
+  for (const c of cases) {
+    const a = analytical25D(c.isFlat, c.N, c.V, sample);
+    const b = generalTbn(c.N, c.T, c.B, c.V, sample);
+    assert.ok(
+      Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) < 1e-6,
+      `${c.name}: analytical 2.5D TBN must match exact TBN (${a} vs ${b})`,
+    );
+  }
+});
+
+test('shader & post-process perf invariants: zero-copy WGSL uniforms, pow-free PBR core, and Water PBR early-out/pass skipping', () => {
+  // 1. WGSL shadeDoomPbr / shadeDoomLiquidPbr must NOT pass 800-byte PbrUniforms by value (avoids stack spill).
+  assert.ok(!/fn\s+shadeDoomPbr\s*\([^)]*PbrUniforms/.test(WGSL_PBR_CORE_HELPERS), 'WGSL shadeDoomPbr must read module-scope pbr directly');
+  assert.ok(!/fn\s+shadeDoomLiquidPbr\s*\([^)]*PbrUniforms/.test(WGSL_PBR_LIQUID_HELPERS), 'WGSL shadeDoomLiquidPbr must read module-scope pbr directly');
+
+  // 2. Core + Liquid PBR helpers expose perturbNormalDoom25D and avoid pow() / trig-heavy hash noise.
+  for (const src of [WGSL_PBR_CORE_HELPERS, GLSL_PBR_CORE_HELPERS]) {
+    assert.ok(src.includes('perturbNormalDoom25D'), 'core helpers must expose perturbNormalDoom25D');
+    assert.ok(!/\bpow\s*\(/.test(src), 'core PBR shader must avoid expensive pow() calls');
+  }
+  for (const src of [WGSL_PBR_LIQUID_HELPERS, GLSL_PBR_LIQUID_HELPERS]) {
+    assert.ok(!/\bsin\s*\(/.test(src), 'liquid PBR value-noise hash must be trig-free');
+    assert.ok(!/\bpow\s*\(/.test(src), 'liquid PBR shader must avoid expensive pow() calls');
+  }
+
+  // 3. WATER_PBR_EFFECT must check iSurfaceIsLiquid BEFORE sampling iDepth0 (skips RGBA16F depth fetch on non-liquid pixels).
+  for (const [label, src] of [['WGSL', WATER_PBR_EFFECT.wgsl], ['GLSL', WATER_PBR_EFFECT.glsl]] as const) {
+    const body = src.slice(src.indexOf('mainImage'));
+    const liqIdx = body.indexOf('iSurfaceIsLiquid(');
+    const depthIdx = body.indexOf('iDepth0(');
+    assert.ok(liqIdx > 0 && depthIdx > liqIdx, `${label} WATER_PBR_EFFECT must early-out on iSurfaceIsLiquid before iDepth0`);
+  }
+
+  // 4. Passing effectiveWaterPbr=false (when no liquid is visible) skips the Water PBR shader pass completely.
+  const defaultCfg = createDefaultFilterConfig();
+  const visiblePasses = planCombinedPasses(defaultCfg, null, true);
+  const skippedPasses = planCombinedPasses(defaultCfg, null, false);
+  assert.equal(visiblePasses[0].effect, WATER_PBR_INTERNAL_EFFECT);
+  assert.equal(skippedPasses.length, 1);
+  assert.equal(skippedPasses[0].effect, NONE_EFFECT);
+
+  // 5. Opaque WebGPU/WebGL2 world pipelines omit discard (preserving Early-Z/HSR) and separate ORM/emissive sampler.
+  const renderSrc = readFileSync('src/render.ts', 'utf8');
+  assert.ok(renderSrc.includes('pbrAttrSampler'), 'WebGPU world shader must bind dedicated trilinear pbrAttrSampler');
+  assert.ok(renderSrc.includes('depthPrepassPipeline'), 'WebGPU pass must provide opaque depth pre-pass pipeline');
+  const glSrc = readFileSync('src/webgl2/backend.ts', 'utf8');
+  assert.ok(glSrc.includes('WORLD_DEPTH_VS'), 'WebGL2 backend must provide opaque depth pre-pass program');
+  assert.ok(glSrc.includes('makeCachedProg'), 'WebGL2 backend must pre-cache all uniform locations');
 });

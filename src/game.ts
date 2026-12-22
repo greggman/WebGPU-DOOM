@@ -73,7 +73,7 @@ import { SID_WEAPON } from './spriteid.js';
 import { createRenderPackController, renderPackRegistry, type RenderPack } from './render-packs.js';
 import { wireRenderPackSelector } from './render-pack-ui.js';
 import { MAX_PBR_LIGHTS } from './pbr.js';
-import { collectPbrLights } from './pbr-lights.js';
+import { buildCameraFrustum, collectPbrLights, isAnyLiquidVisible } from './pbr-lights.js';
 
 declare let Stats: any;
 const stats = new Stats();
@@ -1185,12 +1185,19 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
 
     const right = norm(cross(fwd, [0, 1, 0]));
     const up = cross(right, fwd);
+    const frustum = buildCameraFrustum(eye, fwd, right, up, layout.tanHalfX, layout.tanHalfY);
     // Feed the camera + viewport Y slice to the post-process pass so effects
-    // reconstruct exact world positions from depth (iWorldPos).
+    // reconstruct exact world positions from depth (iWorldPos), and tell it
+    // whether any liquid surface intersects the view frustum.
     renderer.postProcess?.setCamera(
       eye, right, up, fwd, layout.tanHalfX, layout.tanHalfY, layout.viewOffsetY, layout.viewScaleY,
     );
-    // Realtime PBR Render Packs: gather the nearest dynamic point lights (muzzle
+    const viewerSector = freeCam.active ? -1 : (mo.sector?.index ?? -1);
+    const liquidVisible = (mode === 'play' || mode === 'attract')
+      && !renderer.automap.active
+      && isAnyLiquidVisible(frustum, cur.geo.liquidBounds, sim.source.reject, sim.sectors.length, viewerSector);
+    renderer.postProcess?.setLiquidVisible?.(liquidVisible);
+    // Realtime PBR Render Packs: gather frustum- and REJECT-culled dynamic point lights (muzzle
     // flashes, projectiles, glowing props, sector light) for Cook-Torrance shading.
     if (renderer.pbr?.enabled && renderer.setPbrLighting && (mode === 'play' || mode === 'attract')) {
       const lightCount = collectPbrLights(
@@ -1202,6 +1209,8 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
         now * 0.001,
         pbrLightPosRad,
         pbrLightColInt,
+        frustum,
+        viewerSector,
       );
       renderer.setPbrLighting(
         eye,

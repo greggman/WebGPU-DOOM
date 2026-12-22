@@ -8,9 +8,18 @@ import {
   NONE_EFFECT, CATEGORY_MASK_ALL, planFilterPasses,
   type FilterConfig, type CustomShaderTarget, type PlannedFilterPass,
 } from './filter-config.js';
+import {
+  WATER_PBR_STORAGE_KEY,
+  getDefaultPreferenceStorage,
+  readPreferenceItem,
+  writePreferenceJson,
+  type PreferenceReader,
+  type PreferenceStorage,
+} from './preferences.js';
+
+export { WATER_PBR_STORAGE_KEY };
 
 export const WATER_PBR_DEFAULT = false;
-export const WATER_PBR_STORAGE_KEY = 'webgpu-doom:water-pbr:v1';
 export const WATER_PBR_QUERY_PARAM = 'waterPbr';
 export const WATER_PBR_INTERNAL_EFFECT = '__water_pbr__';
 
@@ -71,6 +80,46 @@ export function resolveInitialWaterPbr(
   const fromSaved = parseWaterPbrFromJson(savedJson);
   if (fromSaved !== null) return fromSaved;
   return WATER_PBR_DEFAULT;
+}
+
+// ---- localStorage persistence (WATER_PBR_STORAGE_KEY) ---------------------
+
+/** The saved Water/Liquid PBR state the user last saw (true/false), or null
+ *  when nothing valid is stored (-> follow the Render Pack's default). */
+export function loadWaterPbrPreference(
+  storage: PreferenceReader | null = getDefaultPreferenceStorage(),
+): boolean | null {
+  return parseWaterPbrFromJson(readPreferenceItem(WATER_PBR_STORAGE_KEY, storage));
+}
+
+/** Persist the effective Water/Liquid PBR state explicitly (OFF is stored as
+ *  `false`, not removed, so a manual OFF inside a PBR Render Pack survives a
+ *  refresh). Never throws; returns false when storage is unavailable. */
+export function saveWaterPbrPreference(
+  enabled: boolean,
+  storage: Pick<PreferenceStorage, 'setItem'> | null = getDefaultPreferenceStorage(),
+): boolean {
+  return writePreferenceJson(WATER_PBR_STORAGE_KEY, { v: 1, enabled: Boolean(enabled) }, storage);
+}
+
+/** Water/Liquid PBR state to restore alongside a saved/URL Render Pack:
+ *  explicit ?waterPbr= beats the saved state; null means "use the pack's default". */
+export function resolveWaterPbrOverride(
+  search: string,
+  savedEnabled: boolean | null,
+): boolean | null {
+  const fromUrl = parseWaterPbrFromSearch(search);
+  if (fromUrl !== null) return fromUrl;
+  return savedEnabled;
+}
+
+/** Startup Water/Liquid PBR state for the post-process toolbar: explicit
+ *  ?waterPbr= > saved preference > default (OFF). Pure; nothing is written back. */
+export function resolveInitialWaterPbrPreference(
+  search: string,
+  storage: PreferenceReader | null = getDefaultPreferenceStorage(),
+): boolean {
+  return resolveWaterPbrOverride(search, loadWaterPbrPreference(storage)) ?? WATER_PBR_DEFAULT;
 }
 
 /** Resolve next Water/Liquid PBR state on a Render Pack transition:

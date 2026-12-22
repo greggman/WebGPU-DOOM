@@ -94,9 +94,13 @@ export interface PostProcessControl {
 export interface AutomapControl {
   readonly active: boolean;
   readonly followMode: boolean;
+  readonly grid: boolean;
   toggle(): void;
   stop(): void;
   resetLevel(): void;
+  /** Restore persisted Follow Mode / Grid preferences silently (no HUD message). */
+  setFollowMode(on: boolean): void;
+  setGrid(on: boolean): void;
   key(code: string, down?: boolean, repeat?: boolean): boolean;
   clearHeldKeys(): void;
   tick(): void;

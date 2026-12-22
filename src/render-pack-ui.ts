@@ -12,6 +12,9 @@
 //   self-styled floating HUD box (like controls-ui.ts' `.ctrl-floating`).
 // - Dynamically updates options whenever new Render Packs are registered in
 //   `packs.registry` (e.g. Retro PBR, Retro Upscaled PBR, Detailed Mesh Pack).
+// - Restores the persisted Render Pack on load (explicit ?pack= still wins for
+//   that page load) and persists the selection whenever the user picks a pack,
+//   so it survives refreshes and return visits (see preferences.ts).
 // - Never steals pointer lock or keyboard focus from gameplay.
 
 import {
@@ -20,14 +23,26 @@ import {
   type RenderPackControl,
   type RenderPackState,
 } from './render-packs.js';
-import { parseWaterPbrFromSearch } from './water-pbr.js';
+import { loadWaterPbrPreference, resolveWaterPbrOverride } from './water-pbr.js';
 import { AssetFetchGate, defaultAssetFetchGate } from './asset-fetch.js';
+import {
+  getDefaultPreferenceStorage,
+  loadRenderPackPref,
+  saveRenderPackPref,
+  type PreferenceStorage,
+} from './preferences.js';
 
 /** Optional DOM injection for tests (defaults to the page's `document`). */
 export interface RenderPackUIEnv {
   document?: Document;
   /** Asset-fetch gate consulted for the "rate limited" status (defaults to the page-wide gate). */
   assetGate?: AssetFetchGate;
+  /** Preference storage for the saved Render Pack / Water PBR (defaults to the page's
+   *  localStorage; pass null to disable persistence, e.g. in tests). */
+  storage?: PreferenceStorage | null;
+  /** Fired after the user picks a pack from the selector and it activated
+   *  successfully (not for the startup restore or programmatic switches). */
+  onUserSelect?: (packId: string) => void;
 }
 
 export const RATE_LIMITED_HINT = 'The server is rate limiting this visitor (HTTP 429); please try again in a minute.';
@@ -40,6 +55,7 @@ export function wireRenderPackSelector(
 ): HTMLSelectElement {
   const doc = env?.document ?? document;
   const assetGate = env?.assetGate ?? defaultAssetFetchGate;
+  const storage = env?.storage === undefined ? getDefaultPreferenceStorage() : env.storage;
   let sel = doc.querySelector<HTMLSelectElement>('#render-pack');
   let statusEl = doc.querySelector<HTMLElement>('#render-pack-status');
   let container: HTMLElement | null = sel?.closest('.c-pack') ?? null;
@@ -199,6 +215,9 @@ export function wireRenderPackSelector(
     void packs.select(chosen).then((ok) => {
       if (ok) {
         onStatusMessage?.(`RENDER PACK: ${packs.activePack.label.toUpperCase()}`);
+        // An explicit choice is a preference: remember it for the next visit.
+        saveRenderPackPref(packs.activeId, storage);
+        env?.onUserSelect?.(packs.activeId);
         const q = new URLSearchParams(location.search);
         q.delete('hd');
         q.delete('upscaled');
@@ -212,10 +231,15 @@ export function wireRenderPackSelector(
     });
   });
 
-  const initialId = packs.registry.resolveInitialPackId(location.search);
+  // Startup: explicit ?pack= (or legacy ?hd=) > saved preference > Retro. A saved
+  // id that this build does not register falls back to Retro without an error,
+  // and nothing is written back here — only a user pick persists.
+  const initialId = packs.registry.resolveInitialPackId(location.search, RETRO_PACK_ID, loadRenderPackPref(storage));
   if (initialId !== packs.activeId) {
-    const waterOverride = parseWaterPbrFromSearch(location.search);
-    void packs.select(initialId, waterOverride === false ? { waterPbrOverride: false } : undefined);
+    // Water/Liquid PBR follows the same precedence (?waterPbr= > saved state >
+    // the pack's default), so a manual OFF inside a PBR pack is restored as-is.
+    const waterOverride = resolveWaterPbrOverride(location.search, loadWaterPbrPreference(storage));
+    void packs.select(initialId, waterOverride !== null ? { waterPbrOverride: waterOverride } : undefined);
   }
 
   return sel;

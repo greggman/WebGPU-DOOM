@@ -5,10 +5,19 @@
 // source of truth and unit tests can run directly under Node.
 
 import type { PostEffectInfo } from './renderer.js';
+import {
+  FILTER_STORAGE_KEY,
+  getDefaultPreferenceStorage,
+  readPreferenceItem,
+  writePreferenceJson,
+  type PreferenceReader,
+  type PreferenceStorage,
+} from './preferences.js';
+
+export { FILTER_STORAGE_KEY };
 
 export const NONE_EFFECT = 'none';
 export const CUSTOM_EFFECT = 'custom';
-export const FILTER_STORAGE_KEY = 'webgpu-doom:filter-config:v1';
 
 /** Unmasked category mask (all pixels pass, skips per-pixel category lookup). */
 export const CATEGORY_MASK_ALL = 0xffffffff;
@@ -394,6 +403,39 @@ export function parseFilterConfigFromJson(
   } catch {
     return null;
   }
+}
+
+// ---- localStorage persistence (FILTER_STORAGE_KEY) ------------------------
+
+/** Saved filter preferences, validated against the live effect registry, or
+ *  null when nothing (or nothing parseable) is stored. Never throws. */
+export function loadFilterConfigPreference(
+  effects: readonly PostEffectInfo[],
+  storage: PreferenceReader | null = getDefaultPreferenceStorage(),
+): FilterConfig | null {
+  return parseFilterConfigFromJson(readPreferenceItem(FILTER_STORAGE_KEY, storage), effects);
+}
+
+/** Persist the full screen + per-object filter configuration (always written
+ *  explicitly, including the all-'none' default, so a Reset survives a refresh).
+ *  Never throws; returns false when storage is unavailable. */
+export function saveFilterConfigPreference(
+  cfg: FilterConfig,
+  storage: Pick<PreferenceStorage, 'setItem'> | null = getDefaultPreferenceStorage(),
+): boolean {
+  return writePreferenceJson(FILTER_STORAGE_KEY, { v: 1, screen: cfg.screen, objects: cfg.objects }, storage);
+}
+
+/** Startup filter configuration: explicit URL params (?pp= / ?screen= / ?obj=)
+ *  win for this page load, else the saved preference, else vanilla (all 'none').
+ *  Pure: nothing is written back, so a URL never clobbers a saved preference. */
+export function resolveInitialFilterConfig(
+  search: string,
+  effects: readonly PostEffectInfo[],
+  storage: PreferenceReader | null = getDefaultPreferenceStorage(),
+): FilterConfig {
+  if (hasFilterUrlParams(search)) return parseFilterConfigFromSearch(search, effects);
+  return loadFilterConfigPreference(effects, storage) ?? createDefaultFilterConfig();
 }
 
 // ---- Render pass planner (shared by WebGPU & WebGL2 backends) --------------

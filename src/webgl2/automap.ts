@@ -49,9 +49,12 @@ export function createAutomap(gl: WebGL2RenderingContext, gb = false): WebGL2Aut
   return {
     get active() { return core.active; },
     get followMode() { return core.followMode; },
+    get grid() { return core.grid; },
     toggle: () => core.toggle(),
     stop: () => core.stop(),
     resetLevel: () => core.resetLevel(),
+    setFollowMode: (on) => core.setFollowMode(on),
+    setGrid: (on) => core.setGrid(on),
     key: (code, down, repeat) => core.key(code, down, repeat),
     clearHeldKeys: () => core.clearHeldKeys(),
     tick: () => core.tick(),

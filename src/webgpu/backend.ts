@@ -791,9 +791,12 @@ export async function createWebGPUBackend(
   const automap: AutomapControl = {
     get active() { return automapCtl.active; },
     get followMode() { return automapCtl.followMode; },
+    get grid() { return automapCtl.grid; },
     toggle: () => automapCtl.toggle(),
     stop: () => automapCtl.stop(),
     resetLevel: () => automapCtl.resetLevel(),
+    setFollowMode: (on) => automapCtl.setFollowMode(on),
+    setGrid: (on) => automapCtl.setGrid(on),
     key: (c, down, repeat) => automapCtl.key(c, down, repeat),
     clearHeldKeys: () => automapCtl.clearHeldKeys(),
     tick: () => automapCtl.tick(),

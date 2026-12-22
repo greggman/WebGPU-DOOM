@@ -243,7 +243,10 @@ export class Menu {
   private readonly readDef1: MenuDef;
   private readonly readDef2: MenuDef;
 
-  constructor(private hooks: MenuHooks, initialOptions?: Partial<DoomOptions>) {
+  /** `initialOptions` restores the persisted DoomOptions; `mouseSens` (the
+   *  persisted Controls preference, 0..20) seeds the Options slider so the
+   *  engine, the menu and the Controls panel agree from the first frame. */
+  constructor(private hooks: MenuHooks, initialOptions?: Partial<DoomOptions> & { mouseSens?: number }) {
     const opts = sanitizeOptions({ ...DEFAULT_OPTIONS, ...initialOptions });
     this.sfxVol = opts.sfxVol;
     this.musVol = opts.musVol;
@@ -251,6 +254,8 @@ export class Menu {
     this.messagesOn = opts.messagesOn;
     this.detail = opts.detail;
     this.gamma = opts.gamma;
+    const sens = initialOptions?.mouseSens;
+    if (typeof sens === 'number' && Number.isFinite(sens)) this.mouseSens = clampMouseSens(sens);
 
     const hasLump = (name: string): boolean => hooks.hasLump ? hooks.hasLump(name) : true;
     const readLump1 = hasLump('HELP1') ? 'HELP1' : hasLump('HELP') ? 'HELP' : 'CREDIT';
@@ -440,7 +445,8 @@ export class Menu {
   currentMessage(): string | null { return this.modal?.text ?? null; }
   slotLabels(): readonly string[] { return this.saveStrings; }
 
-  /** Mouse sensitivity slider value (0..20); owned by the top web UI, not persisted DoomOptions. */
+  /** Mouse sensitivity slider value (0..20). Persisted with the Controls panel
+   *  preferences (preferences.ts), not DoomOptions; both UIs share this value. */
   get mouseSensitivity(): number { return this.mouseSens; }
 
   /** Sync mouse sensitivity from external UI (e.g. top toolbar) without re-triggering hooks.setMouseSens. */

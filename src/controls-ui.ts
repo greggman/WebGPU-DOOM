@@ -5,6 +5,10 @@
 // Keeps DOOM's 320×200 in-game Options menu clean and vanilla while exposing
 // new options in a scrollable top-bar web UI popover with bidirectional
 // sensitivity sync and zero focus/pointer-lock interference during gameplay.
+// The panel is a pure view over the engine state the bindings expose; the
+// state itself is restored from / persisted to localStorage by game.ts via
+// preferences.ts (ControlsPrefs), so `sync()` after wiring already reflects
+// the user's saved settings.
 
 import {
   MOUSE_SENS_DEFAULT,
@@ -13,16 +17,10 @@ import {
   clampMouseSens,
   mouseSensitivityDisplay,
 } from './mouse_controls.js';
+import { isDefaultControlsPrefs, type ControlsPrefs } from './preferences.js';
 
-export interface ControlsState {
-  alwaysRun: boolean;
-  mouseSens: number;
-  mouseMove: boolean;
-  verticalLook: boolean;
-  invertMouseY: boolean;
-  autoAim: boolean;
-  crosshair: boolean;
-}
+/** The live Controls state the panel renders; identical to the persisted ControlsPrefs. */
+export type ControlsState = ControlsPrefs;
 
 export interface ControlsBindings {
   getState(): ControlsState;
@@ -67,17 +65,7 @@ const PANEL_KEY_GUARD = new Set([
 const HINT_ALWAYS_RUN_OFF = 'Walk by default; hold Shift to run (original DOOM)';
 const HINT_ALWAYS_RUN_ON = 'Run by default; hold Shift to walk';
 
-function isDefaultState(s: ControlsState): boolean {
-  return (
-    !s.alwaysRun &&
-    s.mouseSens === MOUSE_SENS_DEFAULT &&
-    s.mouseMove === true &&
-    s.verticalLook === false &&
-    s.invertMouseY === false &&
-    s.autoAim === true &&
-    s.crosshair === false
-  );
-}
+const isDefaultState = isDefaultControlsPrefs;
 
 export function wireControlsUI(
   canvas: HTMLCanvasElement,

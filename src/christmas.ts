@@ -685,7 +685,7 @@ fn vs(in : Inst) -> VsOut {
 fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
   var p = in.uv;
   if (u.params.y > 0.5) {
-    // Crisp retro pixel-art snowflake quantization in Christmas Retro PBR
+    // Crisp retro pixel-art snowflake quantization in retro Christmas packs
     p = floor(p * 4.5 + 0.5) / 4.5;
   }
   let cs = cos(in.spin);

@@ -5,6 +5,8 @@
 //   - "retro-upscale"          ("Retro Upscale")          — 4x AI-upscaled WebP textures, classic shading
 //   - "retro-pbr"              ("Retro PBR")              — original WAD textures + PBR maps & realtime PBR
 //   - "retro-upscaled-pbr"     ("Retro Upscaled PBR")     — 4x AI-upscaled textures + PBR maps & realtime PBR
+//   - "christmas-retro"        ("Christmas Retro")        — holiday retro monsters + wall lights + snow (classic shading, no PBR)
+//   - "christmas-upscaled"     ("Christmas Upscaled")     — holiday 4x monsters + wall lights + snow (classic shading, no PBR)
 //   - "christmas-retro-pbr"    ("Christmas Retro PBR")    — holiday retro monsters + wall lights + snow + PBR
 //   - "christmas-upscaled-pbr" ("Christmas Upscaled PBR") — holiday 4x monsters + wall lights + snow + PBR
 //
@@ -30,6 +32,8 @@ export const RETRO_PACK_ID = 'retro';
 export const RETRO_UPSCALE_PACK_ID = 'retro-upscale';
 export const RETRO_PBR_PACK_ID = 'retro-pbr';
 export const RETRO_UPSCALED_PBR_PACK_ID = 'retro-upscaled-pbr';
+export const CHRISTMAS_RETRO_PACK_ID = 'christmas-retro';
+export const CHRISTMAS_UPSCALED_PACK_ID = 'christmas-upscaled';
 export const CHRISTMAS_RETRO_PBR_PACK_ID = 'christmas-retro-pbr';
 export const CHRISTMAS_UPSCALED_PBR_PACK_ID = 'christmas-upscaled-pbr';
 
@@ -210,12 +214,59 @@ export const RETRO_UPSCALED_PBR_PACK: RenderPack = {
   geometry: { mode: 'classic' },
 };
 
+/** Built-in holiday pack: classic Retro with crisp 1x holiday monsters, wall lights, snow & menu greeting (no PBR). */
+export const CHRISTMAS_RETRO_PACK: RenderPack = {
+  id: CHRISTMAS_RETRO_PACK_ID,
+  label: 'Christmas Retro',
+  description: 'Holiday edition of Retro with festive 1x monsters, twinkling wall lights, outdoor snow & greeting banner (classic shading, no PBR)',
+  order: 40,
+  textures: {
+    mode: 'wad',
+    overlayManifestUrl: DEFAULT_CHRISTMAS_RETRO_MANIFEST_URL,
+    nearestFilter: true,
+    scale: 1,
+  },
+  materials: { mode: 'classic', liquidPbr: false },
+  geometry: { mode: 'classic' },
+  holiday: {
+    theme: 'christmas',
+    wallLights: true,
+    outdoorSnow: true,
+    menuGreeting: true,
+    retroStyle: true,
+  },
+};
+
+/** Built-in holiday pack: Retro Upscale with 4x holiday monsters, wall lights, snow & menu greeting (no PBR). */
+export const CHRISTMAS_UPSCALED_PACK: RenderPack = {
+  id: CHRISTMAS_UPSCALED_PACK_ID,
+  label: 'Christmas Upscaled',
+  description: 'Holiday edition of Retro Upscale with 4x festive monsters, twinkling wall lights, outdoor snow & greeting banner (classic shading, no PBR)',
+  order: 45,
+  textures: {
+    mode: 'upscaled',
+    manifestUrl: DEFAULT_MANIFEST_URL,
+    overlayManifestUrl: DEFAULT_CHRISTMAS_UPSCALED_MANIFEST_URL,
+    nearestFilter: false,
+    scale: 4,
+  },
+  materials: { mode: 'classic', liquidPbr: false },
+  geometry: { mode: 'classic' },
+  holiday: {
+    theme: 'christmas',
+    wallLights: true,
+    outdoorSnow: true,
+    menuGreeting: true,
+    retroStyle: false,
+  },
+};
+
 /** Built-in holiday pack: forks Retro PBR with crisp 1x holiday monsters, wall lights, snow & menu greeting. */
 export const CHRISTMAS_RETRO_PBR_PACK: RenderPack = {
   id: CHRISTMAS_RETRO_PBR_PACK_ID,
   label: 'Christmas Retro PBR',
   description: 'Holiday edition of Retro PBR with festive 1x monsters, twinkling wall lights, outdoor snow & greeting banner',
-  order: 40,
+  order: 50,
   textures: {
     mode: 'wad',
     overlayManifestUrl: DEFAULT_CHRISTMAS_RETRO_MANIFEST_URL,
@@ -249,7 +300,7 @@ export const CHRISTMAS_UPSCALED_PBR_PACK: RenderPack = {
   id: CHRISTMAS_UPSCALED_PBR_PACK_ID,
   label: 'Christmas Upscaled PBR',
   description: 'Holiday edition of Retro Upscaled PBR with 4x festive monsters, twinkling wall lights, outdoor snow & greeting banner',
-  order: 50,
+  order: 55,
   textures: {
     mode: 'upscaled',
     manifestUrl: DEFAULT_MANIFEST_URL,
@@ -284,6 +335,8 @@ export const DEFAULT_RENDER_PACKS: readonly RenderPack[] = [
   RETRO_UPSCALE_PACK,
   RETRO_PBR_PACK,
   RETRO_UPSCALED_PBR_PACK,
+  CHRISTMAS_RETRO_PACK,
+  CHRISTMAS_UPSCALED_PACK,
   CHRISTMAS_RETRO_PBR_PACK,
   CHRISTMAS_UPSCALED_PBR_PACK,
 ];

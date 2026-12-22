@@ -599,7 +599,7 @@ export async function createWebGPUBackend(
     if (!cur) return true;
     const shared = cache.sharedSet;
     if (!shared?.hasWorldAssets) {
-      // Delta overlay with sprites only (e.g. Christmas Retro PBR): keep 1x WAD walls/flats!
+      // Delta overlay with sprites only (e.g. Christmas Retro / Christmas Retro PBR): keep 1x WAD walls/flats!
       cur.worldHdTex?.destroy();
       cur.worldHdTex = null;
       cur.worldHdKey = cache.key;

@@ -1393,6 +1393,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       return customHolidayGreeting;
     },
     isHolidayBannerActive(): boolean { return holidayBannerActive; },
+    isPbrEnabled(): boolean { return Boolean(renderer.pbr?.enabled); },
     isWaterPbrEnabled(): boolean {
       return renderer.postProcess
         ? renderer.postProcess.isWaterPbrEnabled()

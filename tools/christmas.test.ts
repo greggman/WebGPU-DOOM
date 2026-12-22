@@ -1,5 +1,5 @@
-// Automated test suite for Christmas Render Packs (Step 24/24):
-//   1. Registry registration, ordering (40/50), URL ?pack= resolution, and controller overlay/rollback lifecycle
+// Automated test suite for Christmas Render Packs (Step 24/24 + non-PBR follow-up):
+//   1. Registry registration, ordering (40/45/50/55), URL ?pack= resolution, non-PBR zero-PBR-fetch & liquid PBR auto-OFF lifecycle
 //   2. Full binary WebP + DTXB bundle integrity across all 4 Christmas delta packs (294 monster/prop/projectile sprites)
 //   3. Layered overlay loaders (loadAndPackUpscaledLayered + loadAndPackPbrLayered) with base bundle reuse
 //   4. Outdoor F_SKY1 sector snowflake emitter bounds (strictly zero indoor spawns across Episode 1 maps)
@@ -23,11 +23,16 @@ import { spriteTextures } from '../src/things.js';
 import { M_ClearRandom, P_Random } from '../src/m_random.js';
 import { Menu } from '../src/m_menu.js';
 import {
+  CHRISTMAS_RETRO_PACK,
+  CHRISTMAS_RETRO_PACK_ID,
+  CHRISTMAS_UPSCALED_PACK,
+  CHRISTMAS_UPSCALED_PACK_ID,
   CHRISTMAS_RETRO_PBR_PACK,
   CHRISTMAS_RETRO_PBR_PACK_ID,
   CHRISTMAS_UPSCALED_PBR_PACK,
   CHRISTMAS_UPSCALED_PBR_PACK_ID,
   RETRO_PACK_ID,
+  RETRO_UPSCALE_PACK_ID,
   RETRO_PBR_PACK_ID,
   RETRO_UPSCALED_PBR_PACK_ID,
   createDefaultRenderPackRegistry,
@@ -88,7 +93,7 @@ import {
   sanitizeHolidayGreeting,
   splitGreetingLines,
 } from '../src/christmas-greeting.js';
-import type { Renderer } from '../src/renderer.js';
+import type { PostProcessControl, Renderer } from '../src/renderer.js';
 import { AssetFetchGate } from '../src/asset-fetch.js';
 import { parseTextureBundle } from '../src/texture-bundle.js';
 import { DEFAULT_TEXTURE_MANIFESTS, encodeTextureBundle, generateTextureBundles } from '../tools/gen-texture-bundles.js';
@@ -136,44 +141,99 @@ function loadWad(): Wad {
 // 1. Registry, ordering, URL resolution, and controller overlay/rollback
 // ---------------------------------------------------------------------------
 
-test('Christmas Render Packs register at orders 40 & 50, fork Retro PBR & Upscaled PBR, and sync overlay configs', async () => {
+test('All 4 Christmas Render Packs register at orders 40/45/50/55, disable PBR & liquid PBR on non-PBR packs, and sync overlay configs', async () => {
   const reg = createDefaultRenderPackRegistry();
   const ids = reg.list().map((p) => p.id);
   assert.deepEqual(ids, [
     RETRO_PACK_ID,
-    'retro-upscale',
+    RETRO_UPSCALE_PACK_ID,
     RETRO_PBR_PACK_ID,
     RETRO_UPSCALED_PBR_PACK_ID,
+    CHRISTMAS_RETRO_PACK_ID,
+    CHRISTMAS_UPSCALED_PACK_ID,
     CHRISTMAS_RETRO_PBR_PACK_ID,
     CHRISTMAS_UPSCALED_PBR_PACK_ID,
   ]);
 
-  assert.equal(CHRISTMAS_RETRO_PBR_PACK.order, 40);
-  assert.equal(CHRISTMAS_UPSCALED_PBR_PACK.order, 50);
+  assert.equal(CHRISTMAS_RETRO_PACK.order, 40);
+  assert.equal(CHRISTMAS_UPSCALED_PACK.order, 45);
+  assert.equal(CHRISTMAS_RETRO_PBR_PACK.order, 50);
+  assert.equal(CHRISTMAS_UPSCALED_PBR_PACK.order, 55);
+
+  assert.equal(isChristmasRenderPack(CHRISTMAS_RETRO_PACK), true);
+  assert.equal(isChristmasRenderPack(CHRISTMAS_UPSCALED_PACK), true);
   assert.equal(isChristmasRenderPack(CHRISTMAS_RETRO_PBR_PACK), true);
   assert.equal(isChristmasRenderPack(CHRISTMAS_UPSCALED_PBR_PACK), true);
+  assert.equal(isChristmasRenderPack(reg.get(RETRO_PACK_ID)), false);
+  assert.equal(isChristmasRenderPack(reg.get(RETRO_UPSCALE_PACK_ID)), false);
   assert.equal(isChristmasRenderPack(reg.get(RETRO_PBR_PACK_ID)), false);
   assert.equal(isChristmasRenderPack(reg.get(RETRO_UPSCALED_PBR_PACK_ID)), false);
 
+  // Non-PBR Christmas Retro: classic WAD base + 1x Christmas sprite overlay, NO PBR, liquid PBR OFF, all festive effects ON
+  assert.equal(CHRISTMAS_RETRO_PACK.textures?.mode, 'wad');
+  assert.equal(CHRISTMAS_RETRO_PACK.textures?.manifestUrl, undefined);
+  assert.equal(CHRISTMAS_RETRO_PACK.textures?.overlayManifestUrl, DEFAULT_CHRISTMAS_RETRO_MANIFEST_URL);
+  assert.equal(CHRISTMAS_RETRO_PACK.textures?.nearestFilter, true);
+  assert.equal(CHRISTMAS_RETRO_PACK.materials?.mode, 'classic');
+  assert.equal(CHRISTMAS_RETRO_PACK.materials?.liquidPbr, false);
+  assert.equal(CHRISTMAS_RETRO_PACK.materials?.manifestUrl, undefined);
+  assert.equal(CHRISTMAS_RETRO_PACK.materials?.overlayManifestUrl, undefined);
+  assert.deepEqual(CHRISTMAS_RETRO_PACK.holiday, {
+    theme: 'christmas',
+    wallLights: true,
+    outdoorSnow: true,
+    menuGreeting: true,
+    retroStyle: true,
+  });
+
+  // Non-PBR Christmas Upscaled: 4x Retro Upscale base + 4x Christmas sprite overlay, NO PBR, liquid PBR OFF, all festive effects ON
+  assert.equal(CHRISTMAS_UPSCALED_PACK.textures?.mode, 'upscaled');
+  assert.equal(CHRISTMAS_UPSCALED_PACK.textures?.manifestUrl, DEFAULT_MANIFEST_URL);
+  assert.equal(CHRISTMAS_UPSCALED_PACK.textures?.overlayManifestUrl, DEFAULT_CHRISTMAS_UPSCALED_MANIFEST_URL);
+  assert.equal(CHRISTMAS_UPSCALED_PACK.textures?.nearestFilter, false);
+  assert.equal(CHRISTMAS_UPSCALED_PACK.materials?.mode, 'classic');
+  assert.equal(CHRISTMAS_UPSCALED_PACK.materials?.liquidPbr, false);
+  assert.equal(CHRISTMAS_UPSCALED_PACK.materials?.manifestUrl, undefined);
+  assert.equal(CHRISTMAS_UPSCALED_PACK.materials?.overlayManifestUrl, undefined);
+  assert.deepEqual(CHRISTMAS_UPSCALED_PACK.holiday, {
+    theme: 'christmas',
+    wallLights: true,
+    outdoorSnow: true,
+    menuGreeting: true,
+    retroStyle: false,
+  });
+
+  // PBR Christmas packs reuse the exact same albedo overlay manifests + add PBR overlay manifests
   assert.equal(CHRISTMAS_RETRO_PBR_PACK.textures?.overlayManifestUrl, DEFAULT_CHRISTMAS_RETRO_MANIFEST_URL);
   assert.equal(CHRISTMAS_RETRO_PBR_PACK.textures?.nearestFilter, true);
+  assert.equal(CHRISTMAS_RETRO_PBR_PACK.materials?.mode, 'pbr');
+  assert.equal(CHRISTMAS_RETRO_PBR_PACK.materials?.liquidPbr, true);
   assert.equal(CHRISTMAS_RETRO_PBR_PACK.materials?.manifestUrl, DEFAULT_PBR_ORIGINAL_MANIFEST_URL);
   assert.equal(CHRISTMAS_RETRO_PBR_PACK.materials?.overlayManifestUrl, DEFAULT_CHRISTMAS_PBR_ORIGINAL_MANIFEST_URL);
 
   assert.equal(CHRISTMAS_UPSCALED_PBR_PACK.textures?.manifestUrl, DEFAULT_MANIFEST_URL);
   assert.equal(CHRISTMAS_UPSCALED_PBR_PACK.textures?.overlayManifestUrl, DEFAULT_CHRISTMAS_UPSCALED_MANIFEST_URL);
+  assert.equal(CHRISTMAS_UPSCALED_PBR_PACK.materials?.mode, 'pbr');
+  assert.equal(CHRISTMAS_UPSCALED_PBR_PACK.materials?.liquidPbr, true);
   assert.equal(CHRISTMAS_UPSCALED_PBR_PACK.materials?.manifestUrl, DEFAULT_PBR_UPSCALED_MANIFEST_URL);
   assert.equal(CHRISTMAS_UPSCALED_PBR_PACK.materials?.overlayManifestUrl, DEFAULT_CHRISTMAS_PBR_UPSCALED_MANIFEST_URL);
 
-  // URL ?pack= resolution (id & display label)
+  // URL ?pack= resolution (id & display label for all 4 Christmas packs)
+  assert.equal(reg.resolveInitialPackId('?pack=christmas-retro'), CHRISTMAS_RETRO_PACK_ID);
+  assert.equal(reg.resolveInitialPackId('?pack=christmas-upscaled'), CHRISTMAS_UPSCALED_PACK_ID);
+  assert.equal(reg.resolveInitialPackId('?pack=Christmas%20Retro'), CHRISTMAS_RETRO_PACK_ID);
+  assert.equal(reg.resolveInitialPackId('?pack=Christmas%20Upscaled'), CHRISTMAS_UPSCALED_PACK_ID);
   assert.equal(reg.resolveInitialPackId('?pack=christmas-retro-pbr'), CHRISTMAS_RETRO_PBR_PACK_ID);
   assert.equal(reg.resolveInitialPackId('?pack=christmas-upscaled-pbr'), CHRISTMAS_UPSCALED_PBR_PACK_ID);
   assert.equal(reg.resolveInitialPackId('?pack=Christmas%20Retro%20PBR'), CHRISTMAS_RETRO_PBR_PACK_ID);
   assert.equal(reg.resolveInitialPackId('?pack=Christmas%20Upscaled%20PBR'), CHRISTMAS_UPSCALED_PBR_PACK_ID);
 
-  // Controller syncs overlay texture & PBR configs and rolls back cleanly on failure
+  // Controller syncs overlay texture & PBR configs, never fetches PBR maps for non-PBR Christmas packs,
+  // auto-toggles liquid PBR OFF when entering non-PBR packs, and rolls back cleanly on failure.
   let lastTexCfg: UpscaledConfig | null = null;
   let lastPbrCfg: PbrConfig | null = null;
+  let pbrFetchAttempts = 0;
+  let waterPbrEnabled = false;
   let failTex = false;
 
   const mockUpscaled: UpscaledControl = {
@@ -192,39 +252,104 @@ test('Christmas Render Packs register at orders 40 & 50, fork Retro PBR & Upscal
   const mockPbr: PbrControl = {
     get enabled() { return Boolean(lastPbrCfg?.enabled); },
     get status(): PbrStatus { return lastPbrCfg?.enabled ? 'on' : 'off'; },
-    get activeManifestUrl() { return lastPbrCfg?.manifestUrl ?? null; },
+    get activeManifestUrl() { return lastPbrCfg?.enabled ? (lastPbrCfg.manifestUrl ?? null) : null; },
     get manifest() { return null; },
-    async setConfig(cfg: PbrConfig) { lastPbrCfg = cfg; return true; },
+    async setConfig(cfg: PbrConfig) {
+      lastPbrCfg = cfg;
+      if (cfg.enabled) pbrFetchAttempts++;
+      return true;
+    },
     onChange() { return () => {}; },
   };
+  const mockPost = {
+    isWaterPbrEnabled: () => waterPbrEnabled,
+    setWaterPbrEnabled(on: boolean) { waterPbrEnabled = on; },
+  } as unknown as PostProcessControl;
 
-  const ctrl = createRenderPackController({ upscaled: mockUpscaled, pbr: mockPbr } as unknown as Renderer, reg);
+  const ctrl = createRenderPackController(
+    { upscaled: mockUpscaled, pbr: mockPbr, postProcess: mockPost } as unknown as Renderer,
+    reg,
+  );
 
+  // 1. Retro -> Christmas Retro (NO PBR activation, ZERO PBR fetches, liquid PBR stays OFF)
+  assert.equal(await ctrl.select(CHRISTMAS_RETRO_PACK_ID), true);
+  assert.equal(ctrl.activeId, CHRISTMAS_RETRO_PACK_ID);
+  assert.equal(lastTexCfg?.enabled, true);
+  assert.equal(lastTexCfg?.manifestUrl, undefined);
+  assert.equal(lastTexCfg?.overlayManifestUrl, DEFAULT_CHRISTMAS_RETRO_MANIFEST_URL);
+  assert.equal(lastTexCfg?.nearestFilter, true);
+  assert.equal(lastPbrCfg?.enabled, false);
+  assert.equal(lastPbrCfg?.manifestUrl, undefined);
+  assert.equal(lastPbrCfg?.overlayManifestUrl, undefined);
+  assert.equal(pbrFetchAttempts, 0, 'Christmas Retro must trigger zero PBR loads');
+  assert.equal(waterPbrEnabled, false, 'Christmas Retro keeps liquid PBR OFF');
+
+  // 2. Christmas Retro -> Christmas Upscaled (still ZERO PBR loads, liquid PBR stays OFF)
+  assert.equal(await ctrl.select(CHRISTMAS_UPSCALED_PACK_ID), true);
+  assert.equal(ctrl.activeId, CHRISTMAS_UPSCALED_PACK_ID);
+  assert.equal(lastTexCfg?.enabled, true);
+  assert.equal(lastTexCfg?.manifestUrl, DEFAULT_MANIFEST_URL);
+  assert.equal(lastTexCfg?.overlayManifestUrl, DEFAULT_CHRISTMAS_UPSCALED_MANIFEST_URL);
+  assert.equal(lastTexCfg?.nearestFilter, false);
+  assert.equal(lastPbrCfg?.enabled, false);
+  assert.equal(pbrFetchAttempts, 0, 'Christmas Upscaled must trigger zero PBR loads');
+  assert.equal(waterPbrEnabled, false, 'Christmas Upscaled keeps liquid PBR OFF');
+
+  // 3. Christmas Upscaled -> Christmas Retro PBR (enables PBR + liquid PBR ON)
   assert.equal(await ctrl.select(CHRISTMAS_RETRO_PBR_PACK_ID), true);
   assert.equal(lastTexCfg?.enabled, true);
   assert.equal(lastTexCfg?.manifestUrl, undefined);
   assert.equal(lastTexCfg?.overlayManifestUrl, DEFAULT_CHRISTMAS_RETRO_MANIFEST_URL);
   assert.equal(lastTexCfg?.nearestFilter, true);
+  assert.equal(lastPbrCfg?.enabled, true);
   assert.equal(lastPbrCfg?.manifestUrl, DEFAULT_PBR_ORIGINAL_MANIFEST_URL);
   assert.equal(lastPbrCfg?.overlayManifestUrl, DEFAULT_CHRISTMAS_PBR_ORIGINAL_MANIFEST_URL);
+  assert.equal(pbrFetchAttempts, 1);
+  assert.equal(waterPbrEnabled, true, 'Christmas Retro PBR activates liquid PBR');
 
+  // 4. Christmas Retro PBR -> Christmas Retro (disables PBR + auto-turns liquid PBR OFF!)
+  assert.equal(await ctrl.select(CHRISTMAS_RETRO_PACK_ID), true);
+  assert.equal(lastPbrCfg?.enabled, false);
+  assert.equal(pbrFetchAttempts, 1, 'downgrading to non-PBR must not fetch PBR');
+  assert.equal(waterPbrEnabled, false, 'downgrading from Christmas Retro PBR -> Christmas Retro turns liquid PBR OFF');
+
+  // 5. Christmas Retro -> Christmas Upscaled PBR -> Christmas Upscaled (disables PBR + liquid PBR OFF!)
   assert.equal(await ctrl.select(CHRISTMAS_UPSCALED_PBR_PACK_ID), true);
   assert.equal(lastTexCfg?.manifestUrl, DEFAULT_MANIFEST_URL);
   assert.equal(lastTexCfg?.overlayManifestUrl, DEFAULT_CHRISTMAS_UPSCALED_MANIFEST_URL);
   assert.equal(lastTexCfg?.nearestFilter, false);
+  assert.equal(lastPbrCfg?.enabled, true);
   assert.equal(lastPbrCfg?.manifestUrl, DEFAULT_PBR_UPSCALED_MANIFEST_URL);
   assert.equal(lastPbrCfg?.overlayManifestUrl, DEFAULT_CHRISTMAS_PBR_UPSCALED_MANIFEST_URL);
+  assert.equal(waterPbrEnabled, true);
 
-  // Failure rollback restores previous Christmas pack config cleanly
+  assert.equal(await ctrl.select(CHRISTMAS_UPSCALED_PACK_ID), true);
+  assert.equal(lastPbrCfg?.enabled, false);
+  assert.equal(waterPbrEnabled, false, 'downgrading from Christmas Upscaled PBR -> Christmas Upscaled turns liquid PBR OFF');
+
+  // 6. Failure rollback restores previous Christmas PBR pack & liquid PBR state cleanly
+  assert.equal(await ctrl.select(CHRISTMAS_UPSCALED_PBR_PACK_ID), true);
+  assert.equal(waterPbrEnabled, true);
   failTex = true;
-  assert.equal(await ctrl.select(CHRISTMAS_RETRO_PBR_PACK_ID), false);
+  assert.equal(await ctrl.select(CHRISTMAS_RETRO_PACK_ID), false);
   failTex = false;
   assert.equal(ctrl.activeId, CHRISTMAS_UPSCALED_PBR_PACK_ID);
+  assert.equal(waterPbrEnabled, true, 'rollback restores previous liquid PBR state');
 
-  // Switch cleanly back to non-Christmas Retro
+  // 7. Non-PBR Christmas packs work cleanly even on a renderer without PBR support
+  const noPbrCtrl = createRenderPackController({ upscaled: mockUpscaled } as unknown as Renderer, reg);
+  assert.equal(await noPbrCtrl.select(CHRISTMAS_RETRO_PACK_ID), true);
+  assert.equal(noPbrCtrl.activeId, CHRISTMAS_RETRO_PACK_ID);
+  assert.equal(await noPbrCtrl.select(CHRISTMAS_UPSCALED_PACK_ID), true);
+  assert.equal(noPbrCtrl.activeId, CHRISTMAS_UPSCALED_PACK_ID);
+  assert.equal(await noPbrCtrl.select(CHRISTMAS_RETRO_PBR_PACK_ID), false);
+  assert.equal(noPbrCtrl.activeId, CHRISTMAS_UPSCALED_PACK_ID);
+
+  // 8. Switch cleanly back to non-Christmas Retro
   assert.equal(await ctrl.select(RETRO_PACK_ID), true);
   assert.equal(lastTexCfg?.enabled, false);
   assert.equal(lastPbrCfg?.enabled, false);
+  assert.equal(waterPbrEnabled, false);
 });
 
 // ---------------------------------------------------------------------------

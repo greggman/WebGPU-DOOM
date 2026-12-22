@@ -11,11 +11,9 @@
 
 import { vertexStride } from './level.js';
 import { WGSL_DOOM_SHADE_HELPERS } from './upscaled.js';
-import { WGSL_PBR_SHADE_HELPERS } from './pbr.js';
+import { WGSL_PBR_CORE_HELPERS, WGSL_PBR_LIQUID_HELPERS } from './pbr.js';
 
-const shader = (gb: boolean): string => /* wgsl */ `
-${WGSL_DOOM_SHADE_HELPERS}
-${WGSL_PBR_SHADE_HELPERS}
+const GLOBALS_STRUCT = /* wgsl */ `
 struct Globals {
   mvp         : mat4x4f,
   paletteRow  : u32,   // PLAYPAL index: damage/pickup/radsuit (vanilla swaps the palette outright)
@@ -27,7 +25,9 @@ struct Globals {
   _p1         : u32,
   _p2         : u32,
 };
+`;
 
+const COMMON_BINDINGS = /* wgsl */ `
 @group(0) @binding(0) var<uniform> g : Globals;
 @group(0) @binding(1) var palette  : texture_2d<f32>;
 @group(0) @binding(2) var colormap : texture_2d<u32>;
@@ -45,12 +45,18 @@ struct Globals {
 @group(0) @binding(7) var hdAtlas   : texture_2d_array<f32>;
 @group(0) @binding(8) var hdSampler : sampler;
 @group(0) @binding(9) var<storage, read> hdInfo : array<HdEntry>;
+`;
+
+const PBR_BINDINGS = /* wgsl */ `
 @group(0) @binding(10) var pbrNormalAtlas : texture_2d_array<f32>;
 @group(0) @binding(11) var pbrOrmAtlas    : texture_2d_array<f32>;
 @group(0) @binding(12) var pbrEmiAtlas    : texture_2d_array<f32>;
 @group(0) @binding(13) var<storage, read> pbrInfo : array<HdEntry>;
 @group(0) @binding(14) var<uniform> pbr : PbrUniforms;
+@group(0) @binding(15) var pbrAttrSampler : sampler;
+`;
 
+const makeVsBlock = (gb: boolean, needWorldPos: boolean): string => /* wgsl */ `
 struct VsIn {
   @location(0) pos      : vec3f,
   @location(1) uv       : vec2f,
@@ -67,7 +73,7 @@ struct VsOut {
   @location(2) viewDepth  : f32,
   @location(3) @interpolate(flat) layer    : u32,
   @location(4) @interpolate(flat) lightMod : i32,
-  @location(5) worldPos   : vec3f,
+  ${needWorldPos ? '@location(5) worldPos : vec3f,' : ''}
   ${gb ? '@location(6) @interpolate(flat) surface : u32,' : ''}
 };
 
@@ -85,26 +91,14 @@ fn vs(in : VsIn) -> VsOut {
   out.viewDepth = clip.w;   // perspective w == view-space depth
   out.layer = u32(in.layer);
   out.lightMod = i32(round(in.lightMod));
-  out.worldPos = in.pos;
+  ${needWorldPos ? 'out.worldPos = in.pos;' : ''}
   ${gb ? 'out.surface = u32(in.surface);' : ''}
   return out;
 }
+`;
 
-@fragment
-fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
-  // Screen-space derivatives of world position and uv, computed before any
-  // discard so they stay in uniform control flow. Geometric normal: WebGPU
-  // framebuffer Y points DOWN (unlike WebGL's Y-up), so cross(dpdy, dpdx)
-  // produces outward wall normals and (0,+1,0) upward floor normals, matching
-  // WebGL2 and billboard.ts (PBR re-orients toward the viewer anyway).
-  let dPdx = dpdx(in.worldPos);
-  let dPdy = dpdy(in.worldPos);
-  let duvdx = dpdx(in.uv);
-  let duvdy = dpdy(in.uv);
-  ${gb ? 'let normal = normalize(cross(dPdy, dPdx));' : ''}
-
-  let layer = texTrans[in.layer];   // resolve the animation frame for this tic
-
+const ROW_COMPUTE = /* wgsl */ `
+  let isFlat = in.lightMod == 2;
   var row : i32;
   if (g.fixedMap >= 0) {
     row = g.fixedMap;
@@ -113,7 +107,6 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
     // 16 buckets (>> LIGHTSEGSHIFT), add wall fake contrast (-1 E/W, +1 N/S,
     // 0 diagonal/flat) and weapon extralight (0..2), then clamp to 0..15 before
     // diminishing-light lookup.
-    let isFlat   = in.lightMod == 2;
     let contrast = select(in.lightMod, 0, isFlat);
     let lightnum = clamp(i32(floor(sectorLight[in.sector] / 16.0)) + contrast + i32(round(g.extralight)), 0, 15);
     let startMap = (15 - lightnum) * 4;
@@ -129,64 +122,155 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
     }
     row = clamp(startMap - brighten, 0, 31);
   }
+`;
+
+// Minimal opaque depth-only pre-pass (writeMask = 0 on all color targets).
+const depthPrepassShader = (gb: boolean): string => /* wgsl */ `
+${GLOBALS_STRUCT}
+@group(0) @binding(0) var<uniform> g : Globals;
+${gb ? 'struct FsOut { @location(0) color : vec4f, @location(1) nd : vec4f, @location(2) mval : vec4u, };' : ''}
+
+@vertex
+fn vsDepth(@location(0) pos : vec3f) -> @builtin(position) vec4f {
+  return g.mvp * vec4f(pos, 1.0);
+}
+
+@fragment
+fn fsDepth() -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
+  ${gb ? 'var o : FsOut; o.color = vec4f(0.0); o.nd = vec4f(0.0); o.mval = vec4u(0u); return o;' : 'return vec4f(0.0);'}
+}
+`;
+
+// Classic + Retro Upscale world shader (zero PBR / liquid register footprint).
+// Opaque variant omits discard so hardware Early-Z and TBDR HSR stay active.
+const classicShader = (gb: boolean, masked: boolean): string => /* wgsl */ `
+${WGSL_DOOM_SHADE_HELPERS}
+${GLOBALS_STRUCT}
+${COMMON_BINDINGS}
+${makeVsBlock(gb, gb)}
+
+@fragment
+fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
+  let duvdx = dpdx(in.uv);
+  let duvdy = dpdy(in.uv);
+  ${gb ? 'let dPdx = dpdx(in.worldPos); let dPdy = dpdy(in.worldPos); let normal = normalize(cross(dPdy, dPdx));' : ''}
+
+  let layer = texTrans[in.layer];
+  ${ROW_COMPUTE}
 
   let tiled = fract(in.uv);
   let hd = hdInfo[layer];
   let useHd = g.useUpscaled != 0u && hd.info.x >= 0.0;
-  var hdAlbedo = vec3f(0.0);
-  var idx = vec4u(0u);
+  var rgb : vec3f;
   if (useHd) {
     let sampleUV = hd.rect.xy + tiled * hd.rect.zw;
     let hdTex = textureSampleGrad(hdAtlas, hdSampler, sampleUV, i32(hd.info.x), duvdx * hd.rect.zw, duvdy * hd.rect.zw);
-    if (hdTex.a < 0.5) { discard; }
-    hdAlbedo = hdTex.rgb;
+    ${masked ? 'if (hdTex.a < 0.5) { discard; }' : ''}
+    rgb = applyDoomShade(hdTex.rgb, row, g.paletteRow);
   } else {
-    // Wrap against the layer's REAL size, not the padded array size.
-    // Clamp to size - 1: in IEEE-754 float32, fract(-1e-8) rounds to 1.0, which
-    // would read padded texel size (coverage 0 -> discarded 1px hairline seam).
     let size = texInfo[layer].xy;
     let texel = clamp(vec2i(fract(in.uv) * size), vec2i(0), vec2i(size) - vec2i(1));
-    idx = textureLoad(atlas, texel, layer, 0);
-    if (idx.g == 0u) { discard; }   // uncovered texel: grates, fences
-  }
-
-  // Liquid flats defer to the post-process Water/Liquid PBR pass when that
-  // toggle is on (G-buffer builds only); otherwise they shade right here.
-  ${gb ? 'let deferLiquid = g.useWaterPbr != 0u && (in.surface & 8u) != 0u;' : 'let deferLiquid = false;'}
-  var rgb : vec3f;
-  if (g.usePbr != 0u && !deferLiquid) {
-    let baseAlbedo = select(textureLoad(palette, vec2i(i32(idx.r), 0), 0).rgb, hdAlbedo, useHd);
-    let pe = pbrInfo[layer];
-    if (${!gb} && (u32(pe.info.y) & PBR_FLAG_LIQUID) != 0u) {
-      rgb = shadeDoomLiquidPbr(baseAlbedo, in.worldPos, in.viewDepth, row, g.paletteRow, pbr);
-    } else {
-      var nSample = vec3f(0.5, 0.5, 1.0);
-      var ormSample = vec3f(1.0, 0.72, 0.0);
-      var emiSample = vec3f(0.0);
-      if (pe.info.x >= 0.0) {
-        let page = i32(pe.info.x);
-        let pUv = pe.rect.xy + tiled * pe.rect.zw;
-        let pDx = duvdx * pe.rect.zw;
-        let pDy = duvdy * pe.rect.zw;
-        nSample = textureSampleGrad(pbrNormalAtlas, hdSampler, pUv, page, pDx, pDy).rgb;
-        ormSample = textureSampleGrad(pbrOrmAtlas, hdSampler, pUv, page, pDx, pDy).rgb;
-        if ((u32(pe.info.y) & PBR_FLAG_EMISSIVE) != 0u) {
-          emiSample = textureSampleGrad(pbrEmiAtlas, hdSampler, pUv, page, pDx, pDy).rgb;
-        }
-      }
-      let V = normalize(pbr.camPos.xyz - in.worldPos);
-      let N = perturbNormalWorld(cross(dPdy, dPdx), V, dPdx, dPdy, duvdx, duvdy, nSample);
-      rgb = shadeDoomPbr(baseAlbedo, N, in.worldPos, ormSample, emiSample, row, g.paletteRow, g.fixedMap == 1, pbr);
-    }
-  } else if (useHd) {
-    rgb = applyDoomShade(hdAlbedo, row, g.paletteRow);
-  } else {
+    let idx = textureLoad(atlas, texel, layer, 0);
+    ${masked ? 'if (idx.g == 0u) { discard; }' : ''}
     let remap = textureLoad(colormap, vec2i(i32(idx.r), row), 0).r;
     rgb = textureLoad(palette, vec2i(i32(remap), i32(g.paletteRow)), 0).rgb;
   }
-  // meta: per-surface uv (wrapped to a tile), the packed surface kind|flags,
-  // category = SID_WORLD (1).
   ${gb ? 'var o : FsOut; o.color = vec4f(rgb, 1.0); o.nd = vec4f(normal, in.viewDepth); o.mval = vec4u(u32(tiled.x * 65535.0), u32(tiled.y * 65535.0), in.surface, 1u); return o;' : 'return vec4f(rgb, 1.0);'}
+}
+`;
+
+// Realtime PBR world shader (analytical 2.5D TBN, trilinear ORM/emissive sampler,
+// zero liquid-noise register footprint). Opaque variant omits discard so Early-Z/HSR stay active.
+const pbrShader = (gb: boolean, masked: boolean): string => /* wgsl */ `
+${WGSL_DOOM_SHADE_HELPERS}
+${WGSL_PBR_CORE_HELPERS}
+${GLOBALS_STRUCT}
+${COMMON_BINDINGS}
+${PBR_BINDINGS}
+${makeVsBlock(gb, true)}
+
+@fragment
+fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
+  let dPdx = dpdx(in.worldPos);
+  let dPdy = dpdy(in.worldPos);
+  let duvdx = dpdx(in.uv);
+  let duvdy = dpdy(in.uv);
+  let geoN = cross(dPdy, dPdx);
+  ${gb ? 'let normal = normalize(geoN);' : ''}
+
+  let layer = texTrans[in.layer];
+  ${ROW_COMPUTE}
+
+  let tiled = fract(in.uv);
+  let hd = hdInfo[layer];
+  let useHd = g.useUpscaled != 0u && hd.info.x >= 0.0;
+  var baseAlbedo : vec3f;
+  if (useHd) {
+    let sampleUV = hd.rect.xy + tiled * hd.rect.zw;
+    let hdTex = textureSampleGrad(hdAtlas, hdSampler, sampleUV, i32(hd.info.x), duvdx * hd.rect.zw, duvdy * hd.rect.zw);
+    ${masked ? 'if (hdTex.a < 0.5) { discard; }' : ''}
+    baseAlbedo = hdTex.rgb;
+  } else {
+    let size = texInfo[layer].xy;
+    let texel = clamp(vec2i(fract(in.uv) * size), vec2i(0), vec2i(size) - vec2i(1));
+    let idx = textureLoad(atlas, texel, layer, 0);
+    ${masked ? 'if (idx.g == 0u) { discard; }' : ''}
+    baseAlbedo = textureLoad(palette, vec2i(i32(idx.r), 0), 0).rgb;
+  }
+
+  let pe = pbrInfo[layer];
+  var nSample = vec3f(0.5, 0.5, 1.0);
+  var ormSample = vec3f(1.0, 0.72, 0.0);
+  var emiSample = vec3f(0.0);
+  if (pe.info.x >= 0.0) {
+    let page = i32(pe.info.x);
+    let pUv = pe.rect.xy + tiled * pe.rect.zw;
+    let pDx = duvdx * pe.rect.zw;
+    let pDy = duvdy * pe.rect.zw;
+    nSample = textureSampleGrad(pbrNormalAtlas, hdSampler, pUv, page, pDx, pDy).rgb;
+    ormSample = textureSampleGrad(pbrOrmAtlas, pbrAttrSampler, pUv, page, pDx, pDy).rgb;
+    if ((u32(pe.info.y) & PBR_FLAG_EMISSIVE) != 0u) {
+      emiSample = textureSampleGrad(pbrEmiAtlas, pbrAttrSampler, pUv, page, pDx, pDy).rgb;
+    }
+  }
+  let N = perturbNormalDoom25D(isFlat, geoN, pbr.camPos.xyz - in.worldPos, nSample);
+  let rgb = shadeDoomPbr(baseAlbedo, N, in.worldPos, ormSample, emiSample, row, g.paletteRow, g.fixedMap == 1);
+  ${gb ? 'var o : FsOut; o.color = vec4f(rgb, 1.0); o.nd = vec4f(normal, in.viewDepth); o.mval = vec4u(u32(tiled.x * 65535.0), u32(tiled.y * 65535.0), in.surface, 1u); return o;' : 'return vec4f(rgb, 1.0);'}
+}
+`;
+
+// Dedicated opaque liquid PBR shader for non-G-buffer builds (no discard, no 24-light loop).
+const pbrLiquidShader = (): string => /* wgsl */ `
+${WGSL_DOOM_SHADE_HELPERS}
+${WGSL_PBR_CORE_HELPERS}
+${WGSL_PBR_LIQUID_HELPERS}
+${GLOBALS_STRUCT}
+${COMMON_BINDINGS}
+@group(0) @binding(14) var<uniform> pbr : PbrUniforms;
+${makeVsBlock(false, true)}
+
+@fragment
+fn fs(in : VsOut) -> @location(0) vec4f {
+  let duvdx = dpdx(in.uv);
+  let duvdy = dpdy(in.uv);
+  let layer = texTrans[in.layer];
+  ${ROW_COMPUTE}
+
+  let tiled = fract(in.uv);
+  let hd = hdInfo[layer];
+  let useHd = g.useUpscaled != 0u && hd.info.x >= 0.0;
+  var baseAlbedo : vec3f;
+  if (useHd) {
+    let sampleUV = hd.rect.xy + tiled * hd.rect.zw;
+    baseAlbedo = textureSampleGrad(hdAtlas, hdSampler, sampleUV, i32(hd.info.x), duvdx * hd.rect.zw, duvdy * hd.rect.zw).rgb;
+  } else {
+    let size = texInfo[layer].xy;
+    let texel = clamp(vec2i(fract(in.uv) * size), vec2i(0), vec2i(size) - vec2i(1));
+    let idx = textureLoad(atlas, texel, layer, 0);
+    baseAlbedo = textureLoad(palette, vec2i(i32(idx.r), 0), 0).rgb;
+  }
+  let rgb = shadeDoomLiquidPbr(baseAlbedo, in.worldPos, in.viewDepth, row, g.paletteRow);
+  return vec4f(rgb, 1.0);
 }
 `;
 
@@ -194,13 +278,21 @@ export const GLOBALS_SIZE = 96;
 
 export interface Pass {
   pipeline: GPURenderPipeline;
+  depthPrepassPipeline: GPURenderPipeline;
+  classicOpaquePipeline: GPURenderPipeline;
+  classicOpaqueEqPipeline: GPURenderPipeline | null;
+  classicMaskedPipeline: GPURenderPipeline;
+  pbrOpaquePipeline: GPURenderPipeline;
+  pbrOpaqueEqPipeline: GPURenderPipeline;
+  pbrLiquidPipeline: GPURenderPipeline | null;
+  pbrLiquidEqPipeline: GPURenderPipeline | null;
+  pbrMaskedPipeline: GPURenderPipeline;
   layout: GPUBindGroupLayout;
   globals: GPUBuffer;
 }
 
 export function createPass(device: GPUDevice, format: GPUTextureFormat, gbufferFormat?: GPUTextureFormat): Pass {
   const gb = !!gbufferFormat;
-  const module = device.createShaderModule({ label: 'doom-indexed', code: shader(gb) });
 
   const layout = device.createBindGroupLayout({
     entries: [
@@ -219,34 +311,80 @@ export function createPass(device: GPUDevice, format: GPUTextureFormat, gbufferF
       { binding: 12, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
       { binding: 13, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
       { binding: 14, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+      { binding: 15, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
     ],
   });
+  const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
 
-  const pipeline = device.createRenderPipeline({
-    label: 'doom-indexed',
-    layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
-    vertex: {
-      module,
-      entryPoint: 'vs',
-      buffers: [{
-        arrayStride: vertexStride(gb),
-        attributes: [
-          { shaderLocation: 0, offset: 0,  format: 'float32x3' },
-          { shaderLocation: 1, offset: 12, format: 'float32x2' },
-          { shaderLocation: 2, offset: 20, format: 'float32'   },
-          { shaderLocation: 3, offset: 24, format: 'float32'   },
-          { shaderLocation: 4, offset: 28, format: 'float32'   },
-          ...(gb ? [{ shaderLocation: 5, offset: 32, format: 'float32' } as const] : []),
-        ],
-      }],
-    },
-    fragment: {
-      module, entryPoint: 'fs',
-      targets: gbufferFormat ? [{ format }, { format: gbufferFormat }, { format: 'rgba16uint' }] : [{ format }],
-    },
-    primitive: { topology: 'triangle-list', cullMode: 'none' },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+  const stride = vertexStride(gb);
+  const fullVertexBuffers: GPUVertexBufferLayout[] = [{
+    arrayStride: stride,
+    attributes: [
+      { shaderLocation: 0, offset: 0,  format: 'float32x3' },
+      { shaderLocation: 1, offset: 12, format: 'float32x2' },
+      { shaderLocation: 2, offset: 20, format: 'float32'   },
+      { shaderLocation: 3, offset: 24, format: 'float32'   },
+      { shaderLocation: 4, offset: 28, format: 'float32'   },
+      ...(gb ? [{ shaderLocation: 5, offset: 32, format: 'float32' } as const] : []),
+    ],
+  }];
+  const posOnlyBuffers: GPUVertexBufferLayout[] = [{
+    arrayStride: stride,
+    attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
+  }];
+  const targets: GPUColorTargetState[] = gbufferFormat
+    ? [{ format }, { format: gbufferFormat }, { format: 'rgba16uint' }]
+    : [{ format }];
+  const depthOnlyTargets: GPUColorTargetState[] = gbufferFormat
+    ? [{ format, writeMask: 0 }, { format: gbufferFormat, writeMask: 0 }, { format: 'rgba16uint', writeMask: 0 }]
+    : [{ format, writeMask: 0 }];
+
+  const makePipeline = (
+    label: string,
+    module: GPUShaderModule,
+    cullMode: GPUCullMode,
+    depthCompare: GPUCompareFunction = 'less',
+    depthWriteEnabled = true,
+  ): GPURenderPipeline => device.createRenderPipeline({
+    label,
+    layout: pipelineLayout,
+    vertex: { module, entryPoint: 'vs', buffers: fullVertexBuffers },
+    fragment: { module, entryPoint: 'fs', targets },
+    primitive: { topology: 'triangle-list', frontFace: 'ccw', cullMode },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled, depthCompare },
   });
+
+  const depthMod = device.createShaderModule({ label: 'doom-depth-prepass', code: depthPrepassShader(gb) });
+  const depthPrepassPipeline = device.createRenderPipeline({
+    label: 'doom-depth-prepass',
+    layout: pipelineLayout,
+    vertex: { module: depthMod, entryPoint: 'vsDepth', buffers: posOnlyBuffers },
+    fragment: { module: depthMod, entryPoint: 'fsDepth', targets: depthOnlyTargets },
+    primitive: { topology: 'triangle-list', frontFace: 'ccw', cullMode: 'back' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2 },
+  });
+
+  const classicOpaqueMod = device.createShaderModule({ label: 'doom-classic-opaque', code: classicShader(gb, false) });
+  const classicMaskedMod = device.createShaderModule({ label: 'doom-classic-masked', code: classicShader(gb, true) });
+  const pbrOpaqueMod = device.createShaderModule({ label: 'doom-pbr-opaque', code: pbrShader(gb, false) });
+  const pbrMaskedMod = device.createShaderModule({ label: 'doom-pbr-masked', code: pbrShader(gb, true) });
+
+  const classicOpaquePipeline = makePipeline('doom-classic-opaque', classicOpaqueMod, 'back');
+  const classicOpaqueEqPipeline = gb
+    ? makePipeline('doom-classic-opaque-eq', classicOpaqueMod, 'back', 'less-equal', false)
+    : null;
+  const classicMaskedPipeline = makePipeline('doom-classic-masked', classicMaskedMod, 'none');
+  const pbrOpaquePipeline = makePipeline('doom-pbr-opaque', pbrOpaqueMod, 'back', 'less', true);
+  const pbrOpaqueEqPipeline = makePipeline('doom-pbr-opaque-eq', pbrOpaqueMod, 'back', 'less-equal', false);
+  const pbrMaskedPipeline = makePipeline('doom-pbr-masked', pbrMaskedMod, 'none');
+
+  let pbrLiquidPipeline: GPURenderPipeline | null = null;
+  let pbrLiquidEqPipeline: GPURenderPipeline | null = null;
+  if (!gb) {
+    const pbrLiquidMod = device.createShaderModule({ label: 'doom-pbr-liquid', code: pbrLiquidShader() });
+    pbrLiquidPipeline = makePipeline('doom-pbr-liquid', pbrLiquidMod, 'back', 'less', true);
+    pbrLiquidEqPipeline = makePipeline('doom-pbr-liquid-eq', pbrLiquidMod, 'back', 'less-equal', false);
+  }
 
   const globals = device.createBuffer({
     label: 'globals',
@@ -254,7 +392,20 @@ export function createPass(device: GPUDevice, format: GPUTextureFormat, gbufferF
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
 
-  return { pipeline, layout, globals };
+  return {
+    pipeline: classicOpaquePipeline,
+    depthPrepassPipeline,
+    classicOpaquePipeline,
+    classicOpaqueEqPipeline,
+    classicMaskedPipeline,
+    pbrOpaquePipeline,
+    pbrOpaqueEqPipeline,
+    pbrLiquidPipeline,
+    pbrLiquidEqPipeline,
+    pbrMaskedPipeline,
+    layout,
+    globals,
+  };
 }
 
 const globalsScratch = new ArrayBuffer(GLOBALS_SIZE);

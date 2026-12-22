@@ -19,11 +19,11 @@
 
 import { FUZZ_DY, FUZZ_DARKEN } from './sprites.js';
 import { WGSL_DOOM_SHADE_HELPERS } from './upscaled.js';
-import { WGSL_PBR_SHADE_HELPERS } from './pbr.js';
+import { WGSL_PBR_CORE_HELPERS } from './pbr.js';
 
-const commonHeader = (gb: boolean): string => /* wgsl */ `
+const commonHeader = (gb: boolean, withPbr: boolean): string => /* wgsl */ `
 ${WGSL_DOOM_SHADE_HELPERS}
-${WGSL_PBR_SHADE_HELPERS}
+${withPbr ? WGSL_PBR_CORE_HELPERS : ''}
 struct Globals {
   mvp         : mat4x4f,
   paletteRow  : u32,
@@ -50,11 +50,14 @@ struct Camera {
 @group(0) @binding(6) var hdAtlas   : texture_2d_array<f32>;
 @group(0) @binding(7) var hdSampler : sampler;
 @group(0) @binding(8) var<storage, read> hdInfo : array<HdEntry>;
+${withPbr ? `
 @group(0) @binding(9) var pbrNormalAtlas : texture_2d_array<f32>;
 @group(0) @binding(10) var pbrOrmAtlas    : texture_2d_array<f32>;
 @group(0) @binding(11) var pbrEmiAtlas    : texture_2d_array<f32>;
 @group(0) @binding(12) var<storage, read> pbrInfo : array<HdEntry>;
 @group(0) @binding(13) var<uniform> pbr : PbrUniforms;
+@group(0) @binding(14) var pbrAttrSampler : sampler;
+` : ''}
 
 struct VsIn {
   @builtin(vertex_index)   vi   : u32,
@@ -70,9 +73,7 @@ struct VsOut {
   @location(1) @interpolate(flat) lightIdx : f32,
   @location(2) viewDepth  : f32,
   @location(3) @interpolate(flat) layer    : u32,
-  @location(4) worldPos   : vec3f,
-  @location(5) @interpolate(flat) mirror   : u32,
-  @location(6) @interpolate(flat) fullbright : u32,
+  ${withPbr ? '@location(4) worldPos : vec3f, @location(5) @interpolate(flat) mirror : u32, @location(6) @interpolate(flat) fullbright : u32,' : ''}
   ${gb ? '@location(7) @interpolate(flat) normal : vec3f, @location(8) @interpolate(flat) flags : u32,' : ''}
 };
 
@@ -117,9 +118,7 @@ fn vs(in : VsIn) -> VsOut {
   out.lightIdx = in.light;
   out.viewDepth = clip.w;
   out.layer = u32(in.layer);
-  out.worldPos = world;
-  out.mirror = flags & 1u;
-  out.fullbright = select(0u, 1u, in.light < 0.0);
+  ${withPbr ? 'out.worldPos = world; out.mirror = flags & 1u; out.fullbright = select(0u, 1u, in.light < 0.0);' : ''}
   ${gb ? 'out.flags = flags;' : ''}
   // Billboard normal: horizontal, perpendicular to the sprite's world X axis
   // (cam.right), unit length. A consistent facing so show-normals / outline treat
@@ -129,8 +128,8 @@ fn vs(in : VsIn) -> VsOut {
 }
 `;
 
-const opaqueShader = (gb: boolean): string => /* wgsl */ `
-${commonHeader(gb)}
+const opaqueClassicShader = (gb: boolean): string => /* wgsl */ `
+${commonHeader(gb, false)}
 
 @fragment
 fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
@@ -152,69 +151,90 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
 
   let hd = hdInfo[in.layer];
   let useHd = g.useUpscaled != 0u && hd.info.x >= 0.0;
-  var hdAlbedo = vec3f(0.0);
-  var idx = vec4u(0u);
+  var rgb : vec3f;
   if (useHd) {
     let halfTexel = vec2f(0.5) / max(hd.info.zw, vec2f(1.0));
     let clampedUV = clamp(in.uv, halfTexel, vec2f(1.0) - halfTexel);
     let sampleUV = hd.rect.xy + clampedUV * hd.rect.zw;
     let hdTex = textureSampleGrad(hdAtlas, hdSampler, sampleUV, i32(hd.info.x), duvdx * hd.rect.zw, duvdy * hd.rect.zw);
     if (hdTex.a < 0.5) { discard; }
-    hdAlbedo = hdTex.rgb;
+    rgb = applyDoomShade(hdTex.rgb, row, g.paletteRow);
   } else {
     let size = texInfo[in.layer].xy;
-    // Clamp rather than wrap: a sprite must not tile across its own quad.
     let texel = vec2i(clamp(in.uv * size, vec2f(0.0), size - vec2f(1.0)));
-    idx = textureLoad(atlas, texel, in.layer, 0);
+    let idx = textureLoad(atlas, texel, in.layer, 0);
     if (idx.g == 0u) { discard; }   // sprite cut-out
-  }
-
-  ${gb ? 'let _meta = vec4u(u32(clamp(in.uv.x, 0.0, 1.0) * 65535.0), u32(clamp(in.uv.y, 0.0, 1.0) * 65535.0), (in.flags >> 8u) & 255u, ((in.flags >> 2u) & 7u) | ((in.flags & 1u) << 3u) | (((in.flags >> 5u) & 7u) << 4u));' : ''}
-
-  // Realtime PBR Render Packs: palette/HD albedo + per-sprite normal, ORM and
-  // emissive maps, lit by the dynamic point lights (billboard-space normal).
-  let pbrActive = g.usePbr != 0u;
-  var pbrN = vec3f(0.0, 0.0, 1.0);
-  var pbrOrm = vec3f(1.0, 0.72, 0.0);
-  var pbrEmi = vec3f(0.0);
-  var baseAlbedo = vec3f(0.0);
-  if (pbrActive) {
-    baseAlbedo = select(textureLoad(palette, vec2i(i32(idx.r), 0), 0).rgb, hdAlbedo, useHd);
-    let pe = pbrInfo[in.layer];
-    var nSample = vec3f(0.5, 0.5, 1.0);
-    if (pe.info.x >= 0.0) {
-      let page = i32(pe.info.x);
-      let halfTexel = vec2f(0.5) / max(pe.info.zw, vec2f(1.0));
-      let clampedPbrUV = clamp(in.uv, halfTexel, vec2f(1.0) - halfTexel);
-      let pUv = pe.rect.xy + clampedPbrUV * pe.rect.zw;
-      let pDx = duvdx * pe.rect.zw;
-      let pDy = duvdy * pe.rect.zw;
-      nSample = textureSampleGrad(pbrNormalAtlas, hdSampler, pUv, page, pDx, pDy).rgb;
-      pbrOrm = textureSampleGrad(pbrOrmAtlas, hdSampler, pUv, page, pDx, pDy).rgb;
-      if ((u32(pe.info.y) & PBR_FLAG_EMISSIVE) != 0u) {
-        pbrEmi = textureSampleGrad(pbrEmiAtlas, hdSampler, pUv, page, pDx, pDy).rgb;
-      }
-    }
-    let V = normalize(pbr.camPos.xyz - in.worldPos);
-    pbrN = perturbNormalSprite(cam.right, V, in.mirror, nSample);
-  }
-  let isFb = in.fullbright != 0u || g.fixedMap == 1;
-
-  var rgb : vec3f;
-  if (pbrActive) {
-    rgb = shadeDoomPbr(baseAlbedo, pbrN, in.worldPos, pbrOrm, pbrEmi, row, g.paletteRow, isFb, pbr);
-  } else if (useHd) {
-    rgb = applyDoomShade(hdAlbedo, row, g.paletteRow);
-  } else {
     let remap = textureLoad(colormap, vec2i(i32(idx.r), row), 0).r;
     rgb = textureLoad(palette, vec2i(i32(remap), i32(g.paletteRow)), 0).rgb;
   }
-  ${gb ? 'var o : FsOut; o.color = vec4f(rgb, 1.0); o.nd = vec4f(in.normal, in.viewDepth); o.mval = _meta; return o;' : 'return vec4f(rgb, 1.0);'}
+  ${gb ? 'let _meta = vec4u(u32(clamp(in.uv.x, 0.0, 1.0) * 65535.0), u32(clamp(in.uv.y, 0.0, 1.0) * 65535.0), (in.flags >> 8u) & 255u, ((in.flags >> 2u) & 7u) | ((in.flags & 1u) << 3u) | (((in.flags >> 5u) & 7u) << 4u)); var o : FsOut; o.color = vec4f(rgb, 1.0); o.nd = vec4f(in.normal, in.viewDepth); o.mval = _meta; return o;' : 'return vec4f(rgb, 1.0);'}
+}
+`;
+
+const opaquePbrShader = (gb: boolean): string => /* wgsl */ `
+${commonHeader(gb, true)}
+
+@fragment
+fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
+  let duvdx = dpdx(in.uv);
+  let duvdy = dpdy(in.uv);
+
+  var row : i32;
+  if (g.fixedMap >= 0) {
+    row = g.fixedMap;
+  } else if (in.lightIdx < 0.0) {
+    row = 0;
+  } else {
+    let lightnum = clamp(i32(round(in.lightIdx)) + i32(round(g.extralight)), 0, 15);
+    let startMap = (15 - lightnum) * 4;
+    let j = i32(clamp(floor(2560.0 / max(in.viewDepth, 1.0)), 0.0, 47.0));
+    row = clamp(startMap - (j / 2), 0, 31);
+  }
+
+  let hd = hdInfo[in.layer];
+  let useHd = g.useUpscaled != 0u && hd.info.x >= 0.0;
+  var baseAlbedo : vec3f;
+  if (useHd) {
+    let halfTexel = vec2f(0.5) / max(hd.info.zw, vec2f(1.0));
+    let clampedUV = clamp(in.uv, halfTexel, vec2f(1.0) - halfTexel);
+    let sampleUV = hd.rect.xy + clampedUV * hd.rect.zw;
+    let hdTex = textureSampleGrad(hdAtlas, hdSampler, sampleUV, i32(hd.info.x), duvdx * hd.rect.zw, duvdy * hd.rect.zw);
+    if (hdTex.a < 0.5) { discard; }
+    baseAlbedo = hdTex.rgb;
+  } else {
+    let size = texInfo[in.layer].xy;
+    let texel = vec2i(clamp(in.uv * size, vec2f(0.0), size - vec2f(1.0)));
+    let idx = textureLoad(atlas, texel, in.layer, 0);
+    if (idx.g == 0u) { discard; }
+    baseAlbedo = textureLoad(palette, vec2i(i32(idx.r), 0), 0).rgb;
+  }
+
+  let pe = pbrInfo[in.layer];
+  var nSample = vec3f(0.5, 0.5, 1.0);
+  var pbrOrm = vec3f(1.0, 0.72, 0.0);
+  var pbrEmi = vec3f(0.0);
+  if (pe.info.x >= 0.0) {
+    let page = i32(pe.info.x);
+    let halfTexel = vec2f(0.5) / max(pe.info.zw, vec2f(1.0));
+    let clampedPbrUV = clamp(in.uv, halfTexel, vec2f(1.0) - halfTexel);
+    let pUv = pe.rect.xy + clampedPbrUV * pe.rect.zw;
+    let pDx = duvdx * pe.rect.zw;
+    let pDy = duvdy * pe.rect.zw;
+    nSample = textureSampleGrad(pbrNormalAtlas, hdSampler, pUv, page, pDx, pDy).rgb;
+    pbrOrm = textureSampleGrad(pbrOrmAtlas, pbrAttrSampler, pUv, page, pDx, pDy).rgb;
+    if ((u32(pe.info.y) & PBR_FLAG_EMISSIVE) != 0u) {
+      pbrEmi = textureSampleGrad(pbrEmiAtlas, pbrAttrSampler, pUv, page, pDx, pDy).rgb;
+    }
+  }
+  let pbrN = perturbNormalSprite(cam.right, pbr.camPos.xyz - in.worldPos, in.mirror, nSample);
+  let isFb = in.fullbright != 0u || g.fixedMap == 1;
+  let rgb = shadeDoomPbr(baseAlbedo, pbrN, in.worldPos, pbrOrm, pbrEmi, row, g.paletteRow, isFb);
+  ${gb ? 'let _meta = vec4u(u32(clamp(in.uv.x, 0.0, 1.0) * 65535.0), u32(clamp(in.uv.y, 0.0, 1.0) * 65535.0), (in.flags >> 8u) & 255u, ((in.flags >> 2u) & 7u) | ((in.flags & 1u) << 3u) | (((in.flags >> 5u) & 7u) << 4u)); var o : FsOut; o.color = vec4f(rgb, 1.0); o.nd = vec4f(in.normal, in.viewDepth); o.mval = _meta; return o;' : 'return vec4f(rgb, 1.0);'}
 }
 `;
 
 const fuzzShader = (gb: boolean): string => /* wgsl */ `
-${commonHeader(gb)}
+${commonHeader(gb, false)}
 
 @group(1) @binding(0) var fuzzBg : texture_2d<f32>;
 
@@ -257,6 +277,7 @@ export const INSTANCE_STRIDE = 24; // pos(12) + layer(4) + flip(4) + light(4)
 
 export interface BillboardPass {
   pipeline: GPURenderPipeline;
+  getPbrPipeline(): GPURenderPipeline;
   fuzzPipeline: GPURenderPipeline;
   layout: GPUBindGroupLayout;
   fuzzLayout: GPUBindGroupLayout;
@@ -264,8 +285,9 @@ export interface BillboardPass {
 }
 
 export function createBillboardPass(device: GPUDevice, format: GPUTextureFormat, gbufferFormat?: GPUTextureFormat): BillboardPass {
-  const opaqueModule = device.createShaderModule({ label: 'doom-sprites', code: opaqueShader(!!gbufferFormat) });
-  const fuzzModule = device.createShaderModule({ label: 'doom-sprites-fuzz', code: fuzzShader(!!gbufferFormat) });
+  const gb = !!gbufferFormat;
+  const opaqueModule = device.createShaderModule({ label: 'doom-sprites', code: opaqueClassicShader(gb) });
+  const fuzzModule = device.createShaderModule({ label: 'doom-sprites-fuzz', code: fuzzShader(gb) });
 
   const layout = device.createBindGroupLayout({
     entries: [
@@ -283,6 +305,7 @@ export function createBillboardPass(device: GPUDevice, format: GPUTextureFormat,
       { binding: 11, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
       { binding: 12, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
       { binding: 13, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+      { binding: 14, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
     ],
   });
 
@@ -307,9 +330,10 @@ export function createBillboardPass(device: GPUDevice, format: GPUTextureFormat,
     ? [{ format }, { format: gbufferFormat }, { format: 'rgba16uint' }]
     : [{ format }];
 
+  const opaquePipeLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
   const pipeline = device.createRenderPipeline({
     label: 'doom-sprites',
-    layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+    layout: opaquePipeLayout,
     vertex: { module: opaqueModule, entryPoint: 'vs', buffers: [vertexBufferLayout] },
     fragment: { module: opaqueModule, entryPoint: 'fs', targets },
     primitive: { topology: 'triangle-list', cullMode: 'none' },
@@ -329,11 +353,27 @@ export function createBillboardPass(device: GPUDevice, format: GPUTextureFormat,
     depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
   });
 
+  let pbrPipelineCached: GPURenderPipeline | null = null;
+  const getPbrPipeline = (): GPURenderPipeline => {
+    if (!pbrPipelineCached) {
+      const pbrModule = device.createShaderModule({ label: 'doom-sprites-pbr', code: opaquePbrShader(gb) });
+      pbrPipelineCached = device.createRenderPipeline({
+        label: 'doom-sprites-pbr',
+        layout: opaquePipeLayout,
+        vertex: { module: pbrModule, entryPoint: 'vs', buffers: [vertexBufferLayout] },
+        fragment: { module: pbrModule, entryPoint: 'fs', targets },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+        depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+      });
+    }
+    return pbrPipelineCached;
+  };
+
   const camera = device.createBuffer({
     label: 'billboard-camera',
     size: 16,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
 
-  return { pipeline, fuzzPipeline, layout, fuzzLayout, camera };
+  return { pipeline, getPbrPipeline, fuzzPipeline, layout, fuzzLayout, camera };
 }

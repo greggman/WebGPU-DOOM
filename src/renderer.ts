@@ -75,6 +75,9 @@ export interface PostProcessControl {
   setWaterPbrEnabled(enabled: boolean): void;
   /** Subscribe to programmatic/UI changes to Water/Liquid Realtime PBR state. */
   onWaterPbrChange?(listener: (enabled: boolean) => void): () => void;
+  /** Update whether any liquid surface is visible in the current camera frustum
+   *  so standalone Water/Liquid PBR can fast-path to passthrough when none is. */
+  setLiquidVisible?(visible: boolean): void;
   /** Cursor for iMouse (device px, button state). */
   setMouse(x: number, y: number, down: boolean): void;
   /** Per-frame camera, for world-position reconstruction (iWorldPos). Basis

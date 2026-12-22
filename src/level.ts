@@ -38,10 +38,32 @@ export const mapYToWorldZ = (y: number): number => -y;
  */
 export const vertexStride = (surfaceMeta: boolean): number => (surfaceMeta ? 36 : 32);
 
+export interface WorldBounds {
+  minX: number;
+  minY: number;
+  minZ: number;
+  maxX: number;
+  maxY: number;
+  maxZ: number;
+}
+
+export interface LiquidSectorBounds extends WorldBounds {
+  sectorIndex: number;
+}
+
 export interface LevelGeometry {
-  /** pos.xyz, uv.xy, sector, layer, lightMod [, surface meta] — vertexStride() bytes. */
+  /** pos.xyz, uv.xy, sector, layer, lightMod [, surface meta] — vertexStride() bytes.
+   *  Partitioned into 3 contiguous slices for Early-Z/HSR & backface culling:
+   *    [0, opaqueCount)                            — opaque non-liquid walls/floors/ceilings (CCW, no discard)
+   *    [opaqueCount, opaqueCount + liquidCount)    — opaque liquid flats (CCW, no discard)
+   *    [opaqueCount + liquidCount, count)          — masked two-sided midtextures / masked walls (double-sided, alpha-tested) */
   vertices: Float32Array<ArrayBuffer>;
   count: number;
+  opaqueCount: number;
+  liquidCount: number;
+  maskedCount: number;
+  /** Per-sector world-space AABBs enclosing each liquid floor sector (empty when none). */
+  liquidBounds: LiquidSectorBounds[];
   /** Depth-tested sky polygons (pos.xyz, 12 bytes/vert) for F_SKY1 ceilings,
    *  floors, and sky-both-sides height steps — prevents tall rooms behind low
    *  outdoor sky ceilings from bleeding through the sky. */
@@ -109,6 +131,8 @@ interface GeoCache {
   skyLayer: number;
   anims: LayerAnim[];
   scratch: Float32Array;
+  liquidScratch: Float32Array;
+  maskedScratch: Float32Array;
   skyScratch: Float32Array;
   /** Per-sector/per-line SPC_* masks. Static for the level (see classifySurfaces),
    *  so a door/lift rebuild reuses them. Null when the build wants no meta. */
@@ -200,6 +224,8 @@ function buildGeoCache(wad: Wad, map: DoomMap, wallTex: Map<string, Texture>, su
   const cache: GeoCache = {
     textures, flatLayerOf, wallLayerOf, cells, skyLayer, anims,
     scratch: new Float32Array(1 << 17),
+    liquidScratch: new Float32Array(1 << 13),
+    maskedScratch: new Float32Array(1 << 13),
     skyScratch: new Float32Array(1 << 14),
     surfaces: surfaceMeta ? classifySurfaces(map) : null,
     switches: surfaceMeta ? switchTextures(wallTex.keys()) : new Set(),
@@ -226,22 +252,70 @@ export function buildLevelGeometry(
   // 8 floats, or 9 with the packed surface meta the G-buffer builds consume.
   const F = vertexStride(surfaceMeta) / 4;
   let scratch = cache.scratch;
-  let n = 0;
+  let liquidScratch = cache.liquidScratch;
+  let maskedScratch = cache.maskedScratch;
+  let nOpaque = 0;
+  let nLiquid = 0;
+  let nMasked = 0;
+  const liquidBySector = new Map<number, LiquidSectorBounds>();
+
+  const growBuf = (buf: Float32Array, needed: number): Float32Array => {
+    let len = buf.length;
+    while (len < needed) len *= 2;
+    const grown = new Float32Array(len);
+    grown.set(buf);
+    return grown;
+  };
+
   const vert = (
     x: number, y: number, z: number,
     u: number, v: number,
     light: number, layer: number, lightMod: number, meta: number,
   ): void => {
-    if (n + F > scratch.length) {
-      const grown = new Float32Array(scratch.length * 2);
-      grown.set(scratch);
-      scratch = cache.scratch = grown;
+    if (nOpaque + F > scratch.length) scratch = cache.scratch = growBuf(scratch, nOpaque + F);
+    scratch[nOpaque] = x; scratch[nOpaque + 1] = y; scratch[nOpaque + 2] = z;
+    scratch[nOpaque + 3] = u; scratch[nOpaque + 4] = v; scratch[nOpaque + 5] = light; scratch[nOpaque + 6] = layer;
+    scratch[nOpaque + 7] = lightMod;
+    if (surfaceMeta) scratch[nOpaque + 8] = meta;
+    nOpaque += F;
+  };
+
+  const liquidVert = (
+    x: number, y: number, z: number,
+    u: number, v: number,
+    light: number, layer: number, lightMod: number, meta: number,
+  ): void => {
+    if (nLiquid + F > liquidScratch.length) liquidScratch = cache.liquidScratch = growBuf(liquidScratch, nLiquid + F);
+    liquidScratch[nLiquid] = x; liquidScratch[nLiquid + 1] = y; liquidScratch[nLiquid + 2] = z;
+    liquidScratch[nLiquid + 3] = u; liquidScratch[nLiquid + 4] = v; liquidScratch[nLiquid + 5] = light; liquidScratch[nLiquid + 6] = layer;
+    liquidScratch[nLiquid + 7] = lightMod;
+    if (surfaceMeta) liquidScratch[nLiquid + 8] = meta;
+    nLiquid += F;
+    let b = liquidBySector.get(light);
+    if (!b) {
+      b = { sectorIndex: light, minX: x, minY: y, minZ: z, maxX: x, maxY: y, maxZ: z };
+      liquidBySector.set(light, b);
+    } else {
+      if (x < b.minX) b.minX = x;
+      if (x > b.maxX) b.maxX = x;
+      if (y < b.minY) b.minY = y;
+      if (y > b.maxY) b.maxY = y;
+      if (z < b.minZ) b.minZ = z;
+      if (z > b.maxZ) b.maxZ = z;
     }
-    scratch[n] = x; scratch[n + 1] = y; scratch[n + 2] = z;
-    scratch[n + 3] = u; scratch[n + 4] = v; scratch[n + 5] = light; scratch[n + 6] = layer;
-    scratch[n + 7] = lightMod;
-    if (surfaceMeta) scratch[n + 8] = meta;
-    n += F;
+  };
+
+  const maskedVert = (
+    x: number, y: number, z: number,
+    u: number, v: number,
+    light: number, layer: number, lightMod: number, meta: number,
+  ): void => {
+    if (nMasked + F > maskedScratch.length) maskedScratch = cache.maskedScratch = growBuf(maskedScratch, nMasked + F);
+    maskedScratch[nMasked] = x; maskedScratch[nMasked + 1] = y; maskedScratch[nMasked + 2] = z;
+    maskedScratch[nMasked + 3] = u; maskedScratch[nMasked + 4] = v; maskedScratch[nMasked + 5] = light; maskedScratch[nMasked + 6] = layer;
+    maskedScratch[nMasked + 7] = lightMod;
+    if (surfaceMeta) maskedScratch[nMasked + 8] = meta;
+    nMasked += F;
   };
 
   let skyScratch = cache.skyScratch;
@@ -285,7 +359,9 @@ export function buildLevelGeometry(
       }
       const layer = flatLayerOf.get(pic); // pre-registered by buildGeoCache
       if (layer === undefined) continue;
-      const meta = packSurface(kind, flags, kind === SURF_FLOOR && isLiquidFlat(pic));
+      const isLiquid = kind === SURF_FLOOR && isLiquidFlat(pic);
+      const meta = packSurface(kind, flags, isLiquid);
+      const emit = isLiquid ? liquidVert : vert;
 
       // The cell is convex by construction, so a fan needs no triangulator.
       for (let k = 1; k < poly.length - 1; k++) {
@@ -295,7 +371,7 @@ export function buildLevelGeometry(
         // right-side up when viewed facing North.
         for (const p of tri) {
           const z = mapYToWorldZ(p.y);
-          vert(p.x, height, z, p.x / 64, z / 64, light, layer, LIGHT_MOD_FLAT, meta);
+          emit(p.x, height, z, p.x / 64, z / 64, light, layer, LIGHT_MOD_FLAT, meta);
         }
       }
     }
@@ -353,12 +429,15 @@ export function buildLevelGeometry(
 
       const az = mapYToWorldZ(a.y);
       const bz = mapYToWorldZ(b.y);
-      vert(a.x, topH, az, uL, vT, light, layer, lightMod, meta);
-      vert(b.x, topH, bz, uR, vT, light, layer, lightMod, meta);
-      vert(b.x, botH, bz, uR, vB, light, layer, lightMod, meta);
-      vert(a.x, topH, az, uL, vT, light, layer, lightMod, meta);
-      vert(b.x, botH, bz, uR, vB, light, layer, lightMod, meta);
-      vert(a.x, botH, az, uL, vB, light, layer, lightMod, meta);
+      const emit = (kind === SURF_WALL_MIDDLE || t.masked) ? maskedVert : vert;
+      // Front-facing CCW winding (matching floors, ceilings, and skyVert) so
+      // opaque geometry runs with hardware back-face culling + Early-Z/HSR.
+      emit(a.x, topH, az, uL, vT, light, layer, lightMod, meta);
+      emit(b.x, botH, bz, uR, vB, light, layer, lightMod, meta);
+      emit(b.x, topH, bz, uR, vT, light, layer, lightMod, meta);
+      emit(a.x, topH, az, uL, vT, light, layer, lightMod, meta);
+      emit(a.x, botH, az, uL, vB, light, layer, lightMod, meta);
+      emit(b.x, botH, bz, uR, vB, light, layer, lightMod, meta);
     };
 
     if (!backSec) {
@@ -443,9 +522,23 @@ export function buildLevelGeometry(
     }
   }
 
+  // Concatenate [opaqueSolid | liquid | masked] into one single vertex buffer.
+  const totalFloats = nOpaque + nLiquid + nMasked;
+  if (totalFloats > scratch.length) {
+    scratch = cache.scratch = growBuf(scratch, totalFloats);
+  }
+  if (nLiquid > 0) scratch.set(liquidScratch.subarray(0, nLiquid), nOpaque);
+  if (nMasked > 0) scratch.set(maskedScratch.subarray(0, nMasked), nOpaque + nLiquid);
+
+  const liquidBounds: LiquidSectorBounds[] = [...liquidBySector.values()];
+
   return {
-    vertices: scratch.subarray(0, n) as Float32Array<ArrayBuffer>,
-    count: n / F,
+    vertices: scratch.subarray(0, totalFloats) as Float32Array<ArrayBuffer>,
+    count: totalFloats / F,
+    opaqueCount: nOpaque / F,
+    liquidCount: nLiquid / F,
+    maskedCount: nMasked / F,
+    liquidBounds,
     skyVertices: skyScratch.subarray(0, sn) as Float32Array<ArrayBuffer>,
     skyCount: sn / 3,
     textures, skyLayer, anims, staticLights,

@@ -88,6 +88,9 @@ interface LevelGpu {
   vbo: GPUBuffer;
   vboCapacity: number;
   count: number;
+  opaqueCount: number;
+  liquidCount: number;
+  maskedCount: number;
   skyVbo: GPUBuffer;
   skyVboCapacity: number;
   skyCount: number;
@@ -152,6 +155,8 @@ export async function createWebGPUBackend(
   const automapCtl = createAutomap(device, format, gbf);
   const paletteRes = createPaletteResources(device, wad);
   const { paletteTex, colormapTex } = paletteRes;
+  const paletteView = paletteTex.createView();
+  const colormapView = colormapTex.createView();
   const pass = createPass(device, format, gbf);
   const skyPass = createSkyPass(device, format, gbf);
   const spritePass = createBillboardPass(device, format, gbf);
@@ -159,7 +164,7 @@ export async function createWebGPUBackend(
   const sprTex = spriteTextures(wad, spriteDefs);
   const weaponSet = new Set(weaponSpriteLumps());
   const hud = createHud2D(
-    device, format, paletteTex.createView(), colormapTex.createView(), wad,
+    device, format, paletteView, colormapView, wad,
     [
       'TITLEPIC', 'CREDIT', 'HELP1', 'HELP2', 'HELP',
       ...statusBarLumps(), ...weaponSpriteLumps(), ...menuLumps(),
@@ -173,13 +178,21 @@ export async function createWebGPUBackend(
     ],
   );
 
-  // ---- Shared sampler & dummy fallback textures ---------------------------
+  // ---- Shared samplers & dummy fallback textures --------------------------
   const hdSampler = device.createSampler({
     label: 'hd-sampler',
     magFilter: 'linear',
     minFilter: 'linear',
     mipmapFilter: 'linear',
-    maxAnisotropy: 8,
+    maxAnisotropy: 4,
+    lodMaxClamp: ATLAS_MIP_LEVELS - 1,
+  });
+  const pbrAttrSampler = device.createSampler({
+    label: 'pbr-attr-sampler',
+    magFilter: 'linear',
+    minFilter: 'linear',
+    mipmapFilter: 'linear',
+    maxAnisotropy: 1,
     lodMaxClamp: ATLAS_MIP_LEVELS - 1,
   });
 
@@ -314,8 +327,8 @@ export async function createWebGPUBackend(
       layout: pass.layout,
       entries: [
         { binding: 0, resource: { buffer: pass.globals } },
-        { binding: 1, resource: paletteTex.createView() },
-        { binding: 2, resource: colormapTex.createView() },
+        { binding: 1, resource: paletteView },
+        { binding: 2, resource: colormapView },
         { binding: 3, resource: cur.atlas.texture.createView() },
         { binding: 4, resource: { buffer: cur.atlas.sizes } },
         { binding: 5, resource: { buffer: cur.sectorLightBuf } },
@@ -328,13 +341,14 @@ export async function createWebGPUBackend(
         { binding: 12, resource: worldPbrEmi },
         { binding: 13, resource: { buffer: cur.worldPbrInfoBuf } },
         { binding: 14, resource: { buffer: pbrUniformBuf } },
+        { binding: 15, resource: pbrAttrSampler },
       ],
     });
     cur.skyBindGroup = device.createBindGroup({
       layout: skyPass.layout,
       entries: [
         { binding: 0, resource: { buffer: skyPass.globals } },
-        { binding: 1, resource: paletteTex.createView() },
+        { binding: 1, resource: paletteView },
         { binding: 2, resource: cur.atlas.texture.createView() },
         { binding: 3, resource: { buffer: cur.atlas.sizes } },
         { binding: 4, resource: worldView },
@@ -346,8 +360,8 @@ export async function createWebGPUBackend(
       layout: spritePass.layout,
       entries: [
         { binding: 0, resource: { buffer: pass.globals } },
-        { binding: 1, resource: paletteTex.createView() },
-        { binding: 2, resource: colormapTex.createView() },
+        { binding: 1, resource: paletteView },
+        { binding: 2, resource: colormapView },
         { binding: 3, resource: cur.atlas.texture.createView() },
         { binding: 4, resource: { buffer: cur.atlas.sizes } },
         { binding: 5, resource: { buffer: spritePass.camera } },
@@ -359,6 +373,7 @@ export async function createWebGPUBackend(
         { binding: 11, resource: sprPbrEmi },
         { binding: 12, resource: { buffer: cur.spritePbrInfoBuf } },
         { binding: 13, resource: { buffer: pbrUniformBuf } },
+        { binding: 14, resource: pbrAttrSampler },
       ],
     });
   }
@@ -439,12 +454,19 @@ export async function createWebGPUBackend(
           category: 'sprites',
           name: t.name,
         }));
-        const hudReqs: PbrAssetRequest[] = hud.patchNames.map((name, i) => ({
-          layer: i,
-          category: weaponSet.has(name) ? 'sprites' : 'hud',
-          name,
-          hudShade: weaponSet.has(name) || METALLIC_HUD_PANELS.has(name),
-        }));
+        // Only decode & pack HUD patches that actually receive PBR shading (weapons + metallic panels).
+        const hudReqs: PbrAssetRequest[] = [];
+        for (let i = 0; i < hud.patchNames.length; i++) {
+          const name = hud.patchNames[i];
+          const isWeapon = weaponSet.has(name);
+          if (!isWeapon && !METALLIC_HUD_PANELS.has(name)) continue;
+          hudReqs.push({
+            layer: i,
+            category: isWeapon ? 'sprites' : 'hud',
+            name,
+            hudShade: true,
+          });
+        }
         const [sprPacked, hudPacked] = await Promise.all([
           cache.loader.loadAndPack(sprTex.length, sprReqs),
           cache.loader.loadAndPack(hud.patchNames.length, hudReqs),
@@ -654,16 +676,21 @@ export async function createWebGPUBackend(
   const camU32 = new Uint32Array(camScratch, 12, 1);
 
   let depth: GPUTexture | null = null;
+  let depthView: GPUTextureView | null = null;
   let fuzzBg: GPUTexture | null = null;
   let fuzzBgBindGroup: GPUBindGroup | null = null;
   let gColor: GPUTexture | null = null;   // post-process only
   let gNd: GPUTexture | null = null;      // post-process only: normal.xyz, depth.w
   let gUV: GPUTexture | null = null;      // post-process only: surface uv.xy
+  let gColorView: GPUTextureView | null = null;
+  let gNdView: GPUTextureView | null = null;
+  let gUVView: GPUTextureView | null = null;
   let width = 0, height = 0;
   let vpX = 0, vpY = 0, vpW = 1, vpH = 1;
   let gpu: LevelGpu | null = null;
   let enc: GPUCommandEncoder | null = null;
   let rp: GPURenderPassEncoder | null = null;
+  const useDepthPrepass = true;
 
   function resize(): void {
     const dpr = Math.min(window.devicePixelRatio, 2);
@@ -671,6 +698,7 @@ export async function createWebGPUBackend(
     height = canvas.height = Math.max(1, Math.floor(canvas.clientHeight * dpr));
     depth?.destroy();
     depth = device.createTexture({ size: [width, height], format: 'depth24plus', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    depthView = depth.createView();
     fuzzBg?.destroy();
     fuzzBg = device.createTexture({
       label: 'fuzz-bg',
@@ -689,7 +717,10 @@ export async function createWebGPUBackend(
       gColor = device.createTexture({ size: [width, height], format, usage: usage | GPUTextureUsage.COPY_SRC });
       gNd = device.createTexture({ size: [width, height], format: GBUFFER_FORMAT, usage });
       gUV = device.createTexture({ size: [width, height], format: GUV_FORMAT, usage });
-      postprocess.setInputs(gColor.createView(), gNd.createView(), gUV.createView());
+      gColorView = gColor.createView();
+      gNdView = gNd.createView();
+      gUVView = gUV.createView();
+      postprocess.setInputs(gColorView, gNdView, gUVView);
     }
   }
 
@@ -735,6 +766,9 @@ export async function createWebGPUBackend(
 
     gpu = {
       atlas, vbo, vboCapacity, count: geo.count,
+      opaqueCount: geo.opaqueCount,
+      liquidCount: geo.liquidCount,
+      maskedCount: geo.maskedCount,
       skyVbo, skyVboCapacity, skyCount: geo.skyCount,
       sectorLightBuf, texTransBuf,
       bindGroup: null as unknown as GPUBindGroup,
@@ -778,6 +812,9 @@ export async function createWebGPUBackend(
     }
     if (geo.vertices.byteLength > 0) device.queue.writeBuffer(gpu.vbo, 0, geo.vertices);
     gpu.count = geo.count;
+    gpu.opaqueCount = geo.opaqueCount;
+    gpu.liquidCount = geo.liquidCount;
+    gpu.maskedCount = geo.maskedCount;
 
     if (geo.skyVertices.byteLength > gpu.skyVboCapacity) {
       gpu.skyVboCapacity = Math.max(16, Math.ceil(geo.skyVertices.byteLength * 1.5));
@@ -818,6 +855,10 @@ export async function createWebGPUBackend(
     upscaled,
     pbr,
     setPbrLighting(camPos, lightPosRad, lightColInt, lightCount, timeSec, yawRad = 0, playerLight = 0.8, extraLight = 0) {
+      if (!pbrEnabled) {
+        hud.setPbr(false);
+        return;
+      }
       pbrUniformScratch[0] = camPos[0];
       pbrUniformScratch[1] = camPos[1];
       pbrUniformScratch[2] = camPos[2];
@@ -825,14 +866,22 @@ export async function createWebGPUBackend(
       const n = Math.min(lightCount, MAX_PBR_LIGHTS);
       pbrUniformScratch[4] = n;
       pbrUniformScratch[5] = timeSec;
-      pbrUniformScratch[6] = pbrEnabled ? 1 : 0;
+      pbrUniformScratch[6] = 1;
       pbrUniformScratch[7] = 0;
+      for (let i = 0; i < n; i++) {
+        const src = i * 4;
+        const dst = 8 + src;
+        pbrUniformScratch[dst] = lightPosRad[src];
+        pbrUniformScratch[dst + 1] = lightPosRad[src + 1];
+        pbrUniformScratch[dst + 2] = lightPosRad[src + 2];
+        const rad = Math.max(lightPosRad[src + 3], 1);
+        pbrUniformScratch[dst + 3] = 1 / (rad * rad);
+      }
       if (n > 0) {
-        pbrUniformScratch.set(lightPosRad.subarray(0, n * 4), 8);
         pbrUniformScratch.set(lightColInt.subarray(0, n * 4), 8 + MAX_PBR_LIGHTS * 4);
       }
       device.queue.writeBuffer(pbrUniformBuf, 0, pbrUniformScratch);
-      hud.setPbr(pbrEnabled, yawRad, playerLight, extraLight, timeSec);
+      hud.setPbr(true, yawRad, playerLight, extraLight, timeSec);
     },
     spriteLayerOf: (name) => gpu?.spriteLayer.get(name),
     resize,
@@ -867,14 +916,14 @@ export async function createWebGPUBackend(
       const clearValue = clearMagenta ? { r: 1, g: 0, b: 1, a: 1 } : { r: 0, g: 0, b: 0, a: 1 };
       const colorAttachments: GPURenderPassColorAttachment[] = postprocess
         ? [
-            { view: gColor!.createView(), clearValue, loadOp: 'clear', storeOp: 'store' },
-            { view: gNd!.createView(), clearValue: GBUFFER_CLEAR, loadOp: 'clear', storeOp: 'store' },
-            { view: gUV!.createView(), clearValue: GUV_CLEAR, loadOp: 'clear', storeOp: 'store' },
+            { view: gColorView!, clearValue, loadOp: 'clear', storeOp: 'store' },
+            { view: gNdView!, clearValue: GBUFFER_CLEAR, loadOp: 'clear', storeOp: 'store' },
+            { view: gUVView!, clearValue: GUV_CLEAR, loadOp: 'clear', storeOp: 'store' },
           ]
         : [{ view: wipe.sceneView(), clearValue, loadOp: 'clear', storeOp: 'store' }];
       rp = enc.beginRenderPass({
         colorAttachments,
-        depthStencilAttachment: { view: depth!.createView(), depthClearValue: 1.0, depthLoadOp: 'clear', depthStoreOp: 'store' },
+        depthStencilAttachment: { view: depthView!, depthClearValue: 1.0, depthLoadOp: 'clear', depthStoreOp: 'store' },
       });
     },
     setViewport(x, y, w, h, hudScaleX, hudScaleY, fuzzTick) {
@@ -897,6 +946,7 @@ export async function createWebGPUBackend(
       rp!.draw(3);
     },
     drawWorld(mvp, paletteRow, fixedMap, extralight, sectorLight, texTrans) {
+      const waterPbrOn = Boolean(postprocess?.isWaterPbrEnabled());
       writeGlobals(
         device,
         pass,
@@ -906,13 +956,62 @@ export async function createWebGPUBackend(
         extralight,
         upscaledEnabled,
         pbrEnabled,
-        Boolean(postprocess?.isWaterPbrEnabled()),
+        waterPbrOn,
       );
       device.queue.writeBuffer(gpu!.sectorLightBuf, 0, sectorLight);
       device.queue.writeBuffer(gpu!.texTransBuf, 0, texTrans);
       rp!.setViewport(vpX, vpY, vpW, vpH, 0, 1);
-      rp!.setPipeline(pass.pipeline); rp!.setBindGroup(0, gpu!.bindGroup);
-      rp!.setVertexBuffer(0, gpu!.vbo); rp!.draw(gpu!.count);
+      rp!.setBindGroup(0, gpu!.bindGroup);
+      rp!.setVertexBuffer(0, gpu!.vbo);
+
+      const { opaqueCount, liquidCount, maskedCount } = gpu!;
+      const solidAndLiquid = opaqueCount + liquidCount;
+      if (!pbrEnabled) {
+        if (solidAndLiquid > 0) {
+          rp!.setPipeline(pass.classicOpaquePipeline);
+          rp!.draw(solidAndLiquid, 1, 0, 0);
+        }
+        if (maskedCount > 0) {
+          rp!.setPipeline(pass.classicMaskedPipeline);
+          rp!.draw(maskedCount, 1, solidAndLiquid, 0);
+        }
+      } else {
+        const prepass = useDepthPrepass && solidAndLiquid > 0;
+        if (prepass) {
+          rp!.setPipeline(pass.depthPrepassPipeline);
+          rp!.draw(solidAndLiquid, 1, 0, 0);
+        }
+        const pbrOpaque = prepass ? pass.pbrOpaqueEqPipeline : pass.pbrOpaquePipeline;
+        if (postprocess) {
+          if (waterPbrOn) {
+            if (opaqueCount > 0) {
+              rp!.setPipeline(pbrOpaque);
+              rp!.draw(opaqueCount, 1, 0, 0);
+            }
+            if (liquidCount > 0) {
+              // Liquid flats defer to post-process Water/Liquid PBR: write albedo + G-buffer meta only.
+              rp!.setPipeline(prepass && pass.classicOpaqueEqPipeline ? pass.classicOpaqueEqPipeline : pass.classicOpaquePipeline);
+              rp!.draw(liquidCount, 1, opaqueCount, 0);
+            }
+          } else if (solidAndLiquid > 0) {
+            rp!.setPipeline(pbrOpaque);
+            rp!.draw(solidAndLiquid, 1, 0, 0);
+          }
+        } else {
+          if (opaqueCount > 0) {
+            rp!.setPipeline(pbrOpaque);
+            rp!.draw(opaqueCount, 1, 0, 0);
+          }
+          if (liquidCount > 0 && pass.pbrLiquidPipeline) {
+            rp!.setPipeline(prepass && pass.pbrLiquidEqPipeline ? pass.pbrLiquidEqPipeline : pass.pbrLiquidPipeline);
+            rp!.draw(liquidCount, 1, opaqueCount, 0);
+          }
+        }
+        if (maskedCount > 0) {
+          rp!.setPipeline(pass.pbrMaskedPipeline);
+          rp!.draw(maskedCount, 1, solidAndLiquid, 0);
+        }
+      }
     },
     drawSprites(instances, opaqueCount, fuzzCount, cameraRight, fuzzTick) {
       const total = opaqueCount + fuzzCount;
@@ -923,7 +1022,7 @@ export async function createWebGPUBackend(
       device.queue.writeBuffer(instanceBuf, 0, instances, 0, total * (INSTANCE_STRIDE / 4));
       rp!.setViewport(vpX, vpY, vpW, vpH, 0, 1);
       if (opaqueCount > 0) {
-        rp!.setPipeline(spritePass.pipeline);
+        rp!.setPipeline(pbrEnabled ? spritePass.getPbrPipeline() : spritePass.pipeline);
         rp!.setBindGroup(0, gpu!.spriteBindGroup);
         rp!.setVertexBuffer(0, instanceBuf);
         rp!.draw(6, opaqueCount);
@@ -937,14 +1036,14 @@ export async function createWebGPUBackend(
         enc!.copyTextureToTexture({ texture: sceneSrc }, { texture: fuzzBg! }, [width, height]);
         const colorAttachments: GPURenderPassColorAttachment[] = postprocess
           ? [
-              { view: gColor!.createView(), loadOp: 'load', storeOp: 'store' },
-              { view: gNd!.createView(), loadOp: 'load', storeOp: 'store' },
-              { view: gUV!.createView(), loadOp: 'load', storeOp: 'store' },
+              { view: gColorView!, loadOp: 'load', storeOp: 'store' },
+              { view: gNdView!, loadOp: 'load', storeOp: 'store' },
+              { view: gUVView!, loadOp: 'load', storeOp: 'store' },
             ]
           : [{ view: wipe.sceneView(), loadOp: 'load', storeOp: 'store' }];
         rp = enc!.beginRenderPass({
           colorAttachments,
-          depthStencilAttachment: { view: depth!.createView(), depthLoadOp: 'load', depthStoreOp: 'store' },
+          depthStencilAttachment: { view: depthView!, depthLoadOp: 'load', depthStoreOp: 'store' },
         });
         rp.setViewport(vpX, vpY, vpW, vpH, 0, 1);
         rp.setPipeline(spritePass.fuzzPipeline);

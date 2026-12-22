@@ -257,13 +257,13 @@ fn skin(p: vec2f, t: f32, fp: f32) -> f32 {
 fn slime(P: vec3f, viewDir: vec3f, fp: f32) -> vec3f {
   let t = U.iTime;
 
-  // --- surface normal, differentiated from the skin height field ------------
-  // Floors are axis-aligned (Y up), so the normal can be built directly in
-  // world space — no tangent frame needed. The gradient is divided by e, so the
-  // slope is per-world-unit and RELIEF stays meaningful even though e grows with
-  // distance to keep the differentiation at the same scale as the filtering.
+  // Surface normal differentiated from the skin height field (reusing the swell
+  // octave so the center tap is only evaluated once per liquid pixel).
   let e = max(2.0, fp * 1.6);                   // map units between gradient taps
-  let h  = skin(P.xz, t, fp);
+  let s  = swell(P.xz, t, fp);
+  let h  = s * 0.55
+         + nz(P.xz, 24.0, vec2f(-2.2,  2.8), t, fp, 0.0) * 0.30
+         + nz(P.xz,  8.0, vec2f( 1.4, -1.9), t, fp, 0.0) * 0.15;
   let gx = (h - skin(P.xz + vec2f(e, 0.0), t, fp)) / e;
   let gz = (h - skin(P.xz + vec2f(0.0, e), t, fp)) / e;
   let RELIEF = 11.0;                            // gentle: thick liquid, not choppy water
@@ -273,7 +273,6 @@ fn slime(P: vec3f, viewDir: vec3f, fp: f32) -> vec3f {
   // Offset along the refracted ray (water-ish IOR) so the deeper a layer sits,
   // the more it slides as you move — real parallax, not a scrolling overlay.
   let eL = max(6.0, fp * 3.0);
-  let s  = swell(P.xz, t, fp);
   let sgx = (s - swell(P.xz + vec2f(eL, 0.0), t, fp)) / eL;
   let sgz = (s - swell(P.xz + vec2f(0.0, eL), t, fp)) / eL;
   let Nlo = normalize(vec3f(sgx * RELIEF, 1.0, sgz * RELIEF));
@@ -292,7 +291,9 @@ fn slime(P: vec3f, viewDir: vec3f, fp: f32) -> vec3f {
   // Wrap diffuse for the soft bleed around the terminator, plus a forward lobe
   // that lights up when you look into the light through the liquid.
   let wrap = clamp(dot(N, SUN) * 0.5 + 0.5, 0.0, 1.0);
-  let fwd  = pow(clamp(dot(viewDir, -SUN) * 0.5 + 0.5, 0.0, 1.0), 4.0);
+  let fwd0 = clamp(dot(viewDir, -SUN) * 0.5 + 0.5, 0.0, 1.0);
+  let fwd2 = fwd0 * fwd0;
+  let fwd  = fwd2 * fwd2;
   var col = BODY + trans * (wrap * 0.60 + fwd * 0.80) * SCATTER;
 
   // Particulate caught in the upper layer, lit through the liquid above it.
@@ -302,10 +303,14 @@ fn slime(P: vec3f, viewDir: vec3f, fp: f32) -> vec3f {
   // A real slick is glossy even head-on, so there is a floor under the Fresnel
   // term — without it the pool only shines at grazing angles and reads matte.
   let H = normalize(SUN - viewDir);
-  let spec = pow(max(dot(N, H), 0.0), 45.0);
-  let fres = pow(1.0 - max(dot(N, -viewDir), 0.0), 5.0);
+  let ndh = max(dot(N, H), 0.0);
+  let ndh2 = ndh * ndh; let ndh4 = ndh2 * ndh2; let ndh8 = ndh4 * ndh4; let ndh16 = ndh8 * ndh8;
+  let spec = ndh16 * ndh16 * ndh8 * ndh4 * ndh; // exact pow(ndh, 45)
+  let mf = 1.0 - max(dot(N, -viewDir), 0.0);
+  let mf2 = mf * mf;
+  let fres = mf2 * mf2 * mf;
   col = mix(col, env(reflect(viewDir, N)), clamp(0.06 + fres * 0.85, 0.0, 0.62));
-  col += vec3f(0.75, 0.95, 0.70) * spec * 1.0;
+  col += vec3f(0.75, 0.95, 0.70) * spec;
   return col;
 }
 `;
@@ -351,13 +356,15 @@ vec3 slime(vec3 P, vec3 viewDir, float fp) {
   float t = iTime;
 
   float e = max(2.0, fp * 1.6);
-  float h  = skin(P.xz, t, fp);
+  float s  = swell(P.xz, t, fp);
+  float h  = s * 0.55
+           + nz(P.xz, 24.0, vec2(-2.2,  2.8), t, fp, 0.0) * 0.30
+           + nz(P.xz,  8.0, vec2( 1.4, -1.9), t, fp, 0.0) * 0.15;
   float gx = (h - skin(P.xz + vec2(e, 0.0), t, fp)) / e;
   float gz = (h - skin(P.xz + vec2(0.0, e), t, fp)) / e;
   vec3 N = normalize(vec3(gx * RELIEF, 1.0, gz * RELIEF));
 
   float eL = max(6.0, fp * 3.0);
-  float s  = swell(P.xz, t, fp);
   float sgx = (s - swell(P.xz + vec2(eL, 0.0), t, fp)) / eL;
   float sgz = (s - swell(P.xz + vec2(0.0, eL), t, fp)) / eL;
   vec3 Nlo = normalize(vec3(sgx * RELIEF, 1.0, sgz * RELIEF));
@@ -370,16 +377,22 @@ vec3 slime(vec3 P, vec3 viewDir, float fp) {
   vec3 trans = exp(-ABSORB * thick * 1.5);
 
   float wrap = clamp(dot(N, SUN) * 0.5 + 0.5, 0.0, 1.0);
-  float fwd  = pow(clamp(dot(viewDir, -SUN) * 0.5 + 0.5, 0.0, 1.0), 4.0);
+  float fwd0 = clamp(dot(viewDir, -SUN) * 0.5 + 0.5, 0.0, 1.0);
+  float fwd2 = fwd0 * fwd0;
+  float fwd  = fwd2 * fwd2;
   vec3 col = BODY + trans * (wrap * 0.60 + fwd * 0.80) * SCATTER;
 
   col += vec3(0.06, 0.15, 0.035) * murk * trans.g;
 
   vec3 H = normalize(SUN - viewDir);
-  float spec = pow(max(dot(N, H), 0.0), 45.0);
-  float fres = pow(1.0 - max(dot(N, -viewDir), 0.0), 5.0);
+  float ndh = max(dot(N, H), 0.0);
+  float ndh2 = ndh * ndh; float ndh4 = ndh2 * ndh2; float ndh8 = ndh4 * ndh4; float ndh16 = ndh8 * ndh8;
+  float spec = ndh16 * ndh16 * ndh8 * ndh4 * ndh;
+  float mf = 1.0 - max(dot(N, -viewDir), 0.0);
+  float mf2 = mf * mf;
+  float fres = mf2 * mf2 * mf;
   col = mix(col, env(reflect(viewDir, N)), clamp(0.06 + fres * 0.85, 0.0, 0.62));
-  col += vec3(0.75, 0.95, 0.70) * spec * 1.0;
+  col += vec3(0.75, 0.95, 0.70) * spec;
   return col;
 }
 `;
@@ -393,30 +406,32 @@ export const WATER_PBR_EFFECT: {
   wgsl: `${LIQUID_PBR_COMMON_WGSL}
 fn mainImage(fragCoord: vec2f) -> vec4f {
   let uv = fragCoord / U.iResolution.xy;
-  let src = iColor0(uv);
-  let d = iDepth0(uv);
-  if (d < 1.0) { return src; }
+  // Early-out BEFORE reading RGBA16F depth (iDepth0) on the ~95-100% of
+  // non-liquid pixels (iSurfaceIsLiquid already excludes sky, HUD & weapons).
   if (iWaterPbrEnabled() && iSurfaceIsLiquid(uv)) {
-    let P = iWorldPos(uv);
-    let viewDir = normalize(P - U.iCamPos);
-    let fp = d * (2.0 * U.iTanHalfFovY / U.iResolution.y);
-    return vec4f(slime(P, viewDir, fp), 1.0);
+    let d = iDepth0(uv);
+    if (d >= 1.0) {
+      let P = iWorldPos(uv);
+      let viewDir = normalize(P - U.iCamPos);
+      let fp = d * (2.0 * U.iTanHalfFovY / U.iResolution.y);
+      return vec4f(slime(P, viewDir, fp), 1.0);
+    }
   }
-  return src;
+  return iColor0(uv);
 }`,
   glsl: `${LIQUID_PBR_COMMON_GLSL}
 void mainImage(out vec4 fragColor, in vec2 fc) {
   vec2 uv = fc / iResolution.xy;
-  vec4 src = iColor0(uv);
-  float d = iDepth0(uv);
-  if (d < 1.0) { fragColor = src; return; }
   if (iWaterPbrEnabled() && iSurfaceIsLiquid(uv)) {
-    vec3 P = iWorldPos(uv);
-    vec3 viewDir = normalize(P - iCamPos);
-    float fp = d * (2.0 * iTanHalfFovY / iResolution.y);
-    fragColor = vec4(slime(P, viewDir, fp), 1.0);
-    return;
+    float d = iDepth0(uv);
+    if (d >= 1.0) {
+      vec3 P = iWorldPos(uv);
+      vec3 viewDir = normalize(P - iCamPos);
+      float fp = d * (2.0 * iTanHalfFovY / iResolution.y);
+      fragColor = vec4(slime(P, viewDir, fp), 1.0);
+      return;
+    }
   }
-  fragColor = src;
+  fragColor = iColor0(uv);
 }`,
 };

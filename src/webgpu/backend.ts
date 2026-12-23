@@ -169,12 +169,13 @@ export async function createWebGPUBackend(
   if (!adapter) throw new Error('no WebGPU adapter');
 
   // Ask for as many array layers as the adapter exposes (spec min is 256;
-  // typical desktop/mobile GPUs expose 2048). Do not artificially cap at 1024.
-  const NEEDED_LAYERS = 600;
+  // typical desktop/mobile GPUs expose 2048). Full 4-episode retail/Ultimate
+  // DOOM & Freedoom IWADs can need up to ~1080 layers (sprites + map textures).
+  const NEEDED_LAYERS = 1080;
   const wantLayers = adapter.limits.maxTextureArrayLayers;
   const device = await adapter.requestDevice({ requiredLimits: { maxTextureArrayLayers: wantLayers } });
   if (device.limits.maxTextureArrayLayers < NEEDED_LAYERS) {
-    console.warn(`maxTextureArrayLayers is ${device.limits.maxTextureArrayLayers}; levels need up to 562.`);
+    console.warn(`maxTextureArrayLayers is ${device.limits.maxTextureArrayLayers}; full Ultimate DOOM / retail levels can need up to ${NEEDED_LAYERS}.`);
   }
 
   const fatal = (msg: string): void => {
@@ -595,7 +596,13 @@ export async function createWebGPUBackend(
           loadAndPackUpscaledLayered(hud.patchNames.length, hudReqs, baseLoader, overlayLoader),
         ]);
         if (!sprPacked || !hudPacked) return false;
-        if (sprPacked.loadedCount === 0 && hudPacked.loadedCount === 0) return false;
+        // Only treat 0 loaded assets as an error if the manifest actually matched
+        // entries whose downloads all failed; non-shareware / custom WADs may
+        // legitimately have zero matching sprites/HUD and fall back to WAD art.
+        if (sprPacked.loadedCount === 0 && hudPacked.loadedCount === 0 &&
+            (sprPacked.matchedCount > 0 || hudPacked.matchedCount > 0)) {
+          return false;
+        }
 
         const hasWorldAssets = Boolean(
           (baseManifest && (Object.keys(baseManifest.categories.walls).length > 0 || Object.keys(baseManifest.categories.flats).length > 0)) ||
@@ -694,14 +701,21 @@ export async function createWebGPUBackend(
   ): Promise<PbrGpuSet | null> => {
     let p = hudPbrSets.get(key);
     if (!p) {
-      p = loadAndPackPbrLayered(hud.patchNames.length, reqs, baseLoader, overlayLoader).then((packed) => packed && {
-        key,
-        normalTex: uploadPackedAtlasTexture('pbr-hud-nrm', packed.layout, packed.normalBitmaps, '#8080ff'),
-        ormTex: uploadPackedAtlasTexture('pbr-hud-orm', packed.layout, packed.ormBitmaps, '#ffc000'),
-        emiTex: packed.emissiveCount > 0
-          ? uploadPackedAtlasTexture('pbr-hud-emi', packed.layout, packed.emissiveBitmaps, '#000000')
-          : makeSolidDummyArrayTex('pbr-hud-emi-empty', 0, 0, 0, 255),
-        infoData: packed.layout.infoData,
+      p = loadAndPackPbrLayered(hud.patchNames.length, reqs, baseLoader, overlayLoader).then((packed) => {
+        if (!packed || (packed.matchedCount > 0 && packed.loadedCount === 0)) return null;
+        return {
+          key,
+          normalTex: packed.loadedCount > 0
+            ? uploadPackedAtlasTexture('pbr-hud-nrm', packed.layout, packed.normalBitmaps, '#8080ff')
+            : makeSolidDummyArrayTex('pbr-hud-nrm-empty', 128, 128, 255, 255),
+          ormTex: packed.loadedCount > 0
+            ? uploadPackedAtlasTexture('pbr-hud-orm', packed.layout, packed.ormBitmaps, '#ffc000')
+            : makeSolidDummyArrayTex('pbr-hud-orm-empty', 255, 192, 0, 255),
+          emiTex: packed.emissiveCount > 0
+            ? uploadPackedAtlasTexture('pbr-hud-emi', packed.layout, packed.emissiveBitmaps, '#000000')
+            : makeSolidDummyArrayTex('pbr-hud-emi-empty', 0, 0, 0, 255),
+          infoData: packed.layout.infoData,
+        };
       });
       hudPbrSets.set(key, p);
       void p.then((set) => { if (!set) hudPbrSets.delete(key); });
@@ -746,12 +760,16 @@ export async function createWebGPUBackend(
           loadAndPackPbrLayered(sprTex.length, sprReqs, baseLoader, overlayLoader),
           getHudPbrSet(hudKey, hudReqs, baseLoader, overlayHasHud ? overlayLoader : null),
         ]);
-        if (!sprPacked || sprPacked.loadedCount === 0 || !hudSet) return false;
+        if (!sprPacked || (sprPacked.matchedCount > 0 && sprPacked.loadedCount === 0) || !hudSet) return false;
 
         cache.spriteSet = {
           key: cache.key,
-          normalTex: uploadPackedAtlasTexture('pbr-spr-nrm', sprPacked.layout, sprPacked.normalBitmaps, '#8080ff'),
-          ormTex: uploadPackedAtlasTexture('pbr-spr-orm', sprPacked.layout, sprPacked.ormBitmaps, '#ffc000'),
+          normalTex: sprPacked.loadedCount > 0
+            ? uploadPackedAtlasTexture('pbr-spr-nrm', sprPacked.layout, sprPacked.normalBitmaps, '#8080ff')
+            : makeSolidDummyArrayTex('pbr-spr-nrm-empty', 128, 128, 255, 255),
+          ormTex: sprPacked.loadedCount > 0
+            ? uploadPackedAtlasTexture('pbr-spr-orm', sprPacked.layout, sprPacked.ormBitmaps, '#ffc000')
+            : makeSolidDummyArrayTex('pbr-spr-orm-empty', 255, 192, 0, 255),
           emiTex: sprPacked.emissiveCount > 0
             ? uploadPackedAtlasTexture('pbr-spr-emi', sprPacked.layout, sprPacked.emissiveBitmaps, '#000000')
             : makeSolidDummyArrayTex('pbr-spr-emi-empty', 0, 0, 0, 255),
@@ -808,10 +826,17 @@ export async function createWebGPUBackend(
     }));
     const packed = await loadAndPackPbrLayered(cur.worldTextures.length, reqs, baseLoader, overlayLoader);
     if (!pbrRequestCurrent(cache, gen, cur)) return 'stale';
-    if (!packed || packed.loadedCount === 0) return 'failed';
+    // Non-shareware Episode 2–4 or custom PWAD maps may use textures absent from
+    // a shareware-only PBR manifest (matchedCount === 0): keep PBR active with
+    // neutral material fallback rather than failing the pack.
+    if (!packed || (packed.matchedCount > 0 && packed.loadedCount === 0)) return 'failed';
 
-    const normalTex = uploadPackedAtlasTexture('pbr-world-nrm', packed.layout, packed.normalBitmaps, '#8080ff');
-    const ormTex = uploadPackedAtlasTexture('pbr-world-orm', packed.layout, packed.ormBitmaps, '#ffc000');
+    const normalTex = packed.loadedCount > 0
+      ? uploadPackedAtlasTexture('pbr-world-nrm', packed.layout, packed.normalBitmaps, '#8080ff')
+      : makeSolidDummyArrayTex('pbr-world-nrm-empty', 128, 128, 255, 255);
+    const ormTex = packed.loadedCount > 0
+      ? uploadPackedAtlasTexture('pbr-world-orm', packed.layout, packed.ormBitmaps, '#ffc000')
+      : makeSolidDummyArrayTex('pbr-world-orm-empty', 255, 192, 0, 255);
     const emiTex = packed.emissiveCount > 0
       ? uploadPackedAtlasTexture('pbr-world-emi', packed.layout, packed.emissiveBitmaps, '#000000')
       : makeSolidDummyArrayTex('pbr-world-emi-empty', 0, 0, 0, 255);

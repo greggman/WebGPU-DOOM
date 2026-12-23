@@ -544,7 +544,7 @@ export async function loadAndPackUpscaledLayered(
   baseLoader: UpscaledPackLoader | null,
   overlayLoader: UpscaledPackLoader | null,
   concurrency = 16,
-): Promise<{ layout: PackedAtlasLayout; bitmaps: Map<number, ImageBitmap>; loadedCount: number; overlayCount: number } | null> {
+): Promise<{ layout: PackedAtlasLayout; bitmaps: Map<number, ImageBitmap>; matchedCount: number; loadedCount: number; overlayCount: number } | null> {
   const [baseManifest, overlayManifest] = await Promise.all([
     baseLoader ? baseLoader.loadManifest() : Promise.resolve(null),
     overlayLoader ? overlayLoader.loadManifest() : Promise.resolve(null),
@@ -574,6 +574,7 @@ export async function loadAndPackUpscaledLayered(
 
   const bitmaps = new Map<number, ImageBitmap>();
   const items: PackItem[] = [];
+  let matchedCount = 0;
   let overlayCount = 0;
   let cursor = 0;
 
@@ -582,6 +583,8 @@ export async function loadAndPackUpscaledLayered(
       const req = requests[cursor++];
       const upper = req.name.toUpperCase();
       const overlayEntry = overlayManifest?.categories[req.category]?.[upper];
+      const baseEntry = baseManifest?.categories[req.category]?.[upper];
+      if (overlayEntry || baseEntry) matchedCount++;
       if (overlayEntry && overlayLoader) {
         const bmp = await overlayLoader.loadBitmap(req.category, upper, overlayBundles.get(req.category) ?? null);
         if (bmp) {
@@ -598,7 +601,6 @@ export async function loadAndPackUpscaledLayered(
           continue;
         }
       }
-      const baseEntry = baseManifest?.categories[req.category]?.[upper];
       if (baseEntry && baseLoader) {
         // Categories the overlay fully covered were never prefetched from the base pack:
         // pass undefined (not null) so a fallback here still checks the base bundle cache.
@@ -625,7 +627,7 @@ export async function loadAndPackUpscaledLayered(
   await Promise.all(workers);
 
   const layout = packAtlasSlots(layerCount, items);
-  return { layout, bitmaps, loadedCount: items.length, overlayCount };
+  return { layout, bitmaps, matchedCount, loadedCount: items.length, overlayCount };
 }
 
 /** Reusable WGSL shading snippet matching DOOM's COLORMAP luminance ramp and PLAYPAL tints. */

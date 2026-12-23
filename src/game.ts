@@ -56,10 +56,11 @@ import {
   defaultSaveStorage, listSaveSlots, loadFromSlot, saveToSlot,
   P_DeserializeGame, P_SerializeGame,
 } from './p_saveg.js';
-import { M_CheatKey, type CheatEnv } from './m_cheat.js';
+import { M_CheatKey, M_ResetCheatBuffer, type CheatEnv } from './m_cheat.js';
 import { AM_Reveal } from './automap.js';
 import { createFreeCamera } from './d_freecamera.js';
-import { readDemo } from './demo.js';
+import { parseDemoBytes, readDemo } from './demo.js';
+import { randomIndices } from './m_random.js';
 import { ps_weapon, ps_flash, isWeaponAvailableInWad } from './p_pspr.js';
 import { PST_DEAD, PST_LIVE } from './p_user.js';
 import { P_KillMobj } from './p_inter.js';
@@ -222,6 +223,9 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   const devParams = new URLSearchParams(location.search);
   const devMagenta = devParams.has('magenta');
   const devPlayerPos = devParams.has('playerpos'); // overlay live X/Y/angle
+  if (devParams.has('dev') && devParams.has('nostats')) {
+    stats.dom.style.display = 'none';
+  }
   let devFrozen = false; // when a dev warp holds the player still for a screenshot
 
   // The attract loop, exactly as the shipping game (d_main.c D_DoAdvanceDemo).
@@ -1476,8 +1480,48 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   };
 
   if (devParams.has('dev')) {
-    // Headless test hook: load a map and place the player at an exact pose, so a
-    // screenshot frames a chosen view. Guarded by ?dev — absent in normal play.
+    // Headless test hook: load a map and place the player at an exact pose, or
+    // deterministically step demos and scripted scenarios tic-by-tic for visual
+    // regression testing. Guarded by ?dev — absent in normal play.
+    const syncScreenKeyNoWipe = (): void => {
+      lastScreenKey = `${mode}:${levelGen}:${cur.level.map.name}:${pageName}:${finale.stage}:${loadSerial}`;
+    };
+    const tickHudMessage = (): void => {
+      const p = cur.level.player;
+      if (hudMsgTimer > 0) hudMsgTimer = Math.max(0, hudMsgTimer - MS_PER_TIC);
+      if (p.message) {
+        showHudMessage(p.message, false);
+        p.message = '';
+      }
+    };
+    const syncDirtyGeo = (): void => {
+      const switchFlipped = P_ConsumeGeoDirty();
+      const wallScrolled = P_ConsumeScrollDirty();
+      if (syncSectorHeights() || switchFlipped || wallScrolled) rebuildGeometry();
+    };
+    const dispatchVanillaKey = (keycode: number): void => {
+      if (keycode === 9 /* KEY_TAB */) {
+        renderer.automap.toggle();
+        return;
+      }
+      const mapCode: Record<number, string> = {
+        61: 'Equal',
+        45: 'Minus',
+        48: 'Digit0',
+        102: 'KeyF',
+        103: 'KeyG',
+        109: 'KeyM',
+        99: 'KeyC',
+      };
+      const code = mapCode[keycode];
+      if (code && renderer.automap.active) {
+        renderer.automap.key(code, true, false);
+        const msg = renderer.automap.consumeMessage();
+        if (msg) cur.level.player.message = msg;
+        renderer.automap.key(code, false);
+      }
+    };
+
     (globalThis as Record<string, unknown>).__dev = {
       warp(map: string, x: number, y: number, angleDeg: number, pitchDeg = 0): void {
         swap(loadLevel(map, skill));
@@ -1493,6 +1537,169 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
         const sec = cur.level.sectorAt(mo.x, mo.y);
         mo.z = mo.floorZ = sec.floorHeight;
         p.viewZ = (mo.z + p.viewHeight) | 0;
+      },
+      showTitlePage(name = 'TITLEPIC'): void {
+        menu.close();
+        pause.setUserPaused(false, performance.now());
+        pause.setToolbarPause(true, performance.now());
+        clearInput();
+        demo = null;
+        devFrozen = true;
+        showPage(name, 170);
+        hudMsg = '';
+        lastHudMsg = '';
+        hudMsgTimer = 0;
+        syncScreenKeyNoWipe();
+      },
+      loadDemo(
+        nameOrBytes: string | number[],
+        opts: { screenSize?: number; showMessages?: boolean } = {},
+      ): { map: string; skill: number; totalTics: number } {
+        menu.close();
+        pause.setUserPaused(false, performance.now());
+        pause.setToolbarPause(true, performance.now());
+        clearInput();
+        M_ResetCheatBuffer();
+        screenSize = opts.screenSize ?? 7;
+        statusBarVisible = screenSize < 8;
+        messagesEnabled = opts.showMessages ?? true;
+        crosshairEnabled = false;
+        demo = typeof nameOrBytes === 'string'
+          ? readDemo(wad, nameOrBytes)
+          : parseDemoBytes('CUSTOM', new Uint8Array(nameOrBytes));
+        demoTic = 0;
+        swap(loadLevel(`E${demo.episode}M${demo.map}`, demo.skill, undefined, {
+          fastMonsters: demo.fastParm,
+          respawnMonsters: demo.respawnParm,
+          noMonsters: demo.noMonsters,
+        }));
+        cur.level.player.autoAim = true;
+        cur.level.player.pitch = 0;
+        mode = 'attract';
+        devFrozen = true;
+        hudMsg = '';
+        lastHudMsg = '';
+        hudMsgTimer = 0;
+        syncScreenKeyNoWipe();
+        return { map: cur.level.map.name, skill: demo.skill, totalTics: demo.cmds.length };
+      },
+      stepDemoTics(count: number): { levelTime: number; demoTic: number; done: boolean } {
+        const player = cur.level.player;
+        for (let i = 0; i < count; i++) {
+          if (!demo || demoTic >= demo.cmds.length) break;
+          const c = demo.cmds[demoTic++];
+          player.cmd.forwardMove = c.forwardMove;
+          player.cmd.sideMove = c.sideMove;
+          player.cmd.angleTurn = c.angleTurn;
+          player.cmd.buttons = c.buttons;
+          P_Ticker([player]);
+          statusBar.tick(player);
+          tickHudMessage();
+        }
+        syncDirtyGeo();
+        return {
+          levelTime: P_LevelTime(),
+          demoTic,
+          done: !demo || demoTic >= demo.cmds.length,
+        };
+      },
+      startScenario(opts: {
+        map: string;
+        skill?: number;
+        fastMonsters?: boolean;
+        respawnMonsters?: boolean;
+        noMonsters?: boolean;
+        screenSize?: number;
+        showMessages?: boolean;
+      }): { map: string; skill: number } {
+        menu.close();
+        pause.setUserPaused(false, performance.now());
+        pause.setToolbarPause(true, performance.now());
+        clearInput();
+        M_ResetCheatBuffer();
+        skill = opts.skill ?? 2;
+        screenSize = opts.screenSize ?? 7;
+        statusBarVisible = screenSize < 8;
+        messagesEnabled = opts.showMessages ?? true;
+        crosshairEnabled = false;
+        demo = null;
+        demoTic = 0;
+        swap(loadLevel(opts.map, skill, undefined, {
+          fastMonsters: opts.fastMonsters,
+          respawnMonsters: opts.respawnMonsters,
+          noMonsters: opts.noMonsters,
+        }));
+        cur.level.player.autoAim = true;
+        cur.level.player.pitch = 0;
+        mode = 'play';
+        devFrozen = true;
+        hudMsg = '';
+        lastHudMsg = '';
+        hudMsgTimer = 0;
+        syncScreenKeyNoWipe();
+        return { map: cur.level.map.name, skill };
+      },
+      stepScenarioTic(
+        cmd: { forwardMove?: number; sideMove?: number; angleTurn?: number; buttons?: number } = {},
+        events: Array<{ kind: 'cheat'; text: string } | { kind: 'key'; keycode: number }> = [],
+      ): { levelTime: number } {
+        const player = cur.level.player;
+        for (const ev of events) {
+          if (ev.kind === 'cheat') {
+            for (const ch of ev.text.toLowerCase()) {
+              M_CheatKey(ch, player, cheatEnv);
+            }
+          } else if (ev.kind === 'key') {
+            dispatchVanillaKey(ev.keycode);
+          }
+        }
+        player.cmd.forwardMove = cmd.forwardMove ?? 0;
+        player.cmd.sideMove = cmd.sideMove ?? 0;
+        player.cmd.angleTurn = cmd.angleTurn ?? 0;
+        player.cmd.buttons = cmd.buttons ?? 0;
+        P_Ticker([player]);
+        statusBar.tick(player);
+        if (renderer.automap.active) renderer.automap.tick();
+        else if (player.mo) AM_Reveal(player.mo);
+        tickHudMessage();
+        syncDirtyGeo();
+        return { levelTime: P_LevelTime() };
+      },
+      renderFrame(): Promise<void> {
+        frameBody(performance.now());
+        return new Promise<void>((resolve) => {
+          requestAnimationFrame(() => resolve());
+        });
+      },
+      nudgeAngle(angleDeg: number): void {
+        const mo = cur.level.player.mo;
+        if (!mo) return;
+        const deltaBam = Math.round((angleDeg / 360) * 4294967296);
+        mo.angle = (mo.angle + deltaBam) >>> 0;
+      },
+      telemetry() {
+        const p = cur.level.player;
+        const mo = p.mo;
+        const { prndIndex } = randomIndices();
+        return {
+          kind: mode === 'title' ? 'title' : 'level',
+          map: cur.level.map.name,
+          levelTime: P_LevelTime(),
+          x: mo?.x ?? 0,
+          y: mo?.y ?? 0,
+          z: mo?.z ?? 0,
+          viewZ: p.viewZ,
+          angle: mo ? (mo.angle >>> 0) : 0,
+          health: p.health,
+          armorPoints: p.armorPoints,
+          readyWeapon: p.readyWeapon,
+          weaponOwned: [...p.weaponOwned],
+          ammo: [...p.ammo],
+          palette: (mode === 'play' || mode === 'attract') ? computePaletteRow(p) : 0,
+          extraLight: p.extraLight,
+          automapActive: renderer.automap.active,
+          prndIndex,
+        };
       },
       state() {
         const p = cur.level.player;

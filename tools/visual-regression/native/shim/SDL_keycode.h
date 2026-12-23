@@ -1,0 +1,6 @@
+#ifndef VISUAL_REGRESSION_SDL_KEYCODE_H
+#define VISUAL_REGRESSION_SDL_KEYCODE_H
+
+typedef int SDL_Keycode;
+
+#endif

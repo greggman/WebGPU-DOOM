@@ -218,6 +218,16 @@ You can click the "edit" button and edit any shader.
 Click "Save & Copy URL" and it will give you a URL you can share.
 Click the "?" icon for docs on the various inputs.
 
+## Visual Regression Tests (Original DOOM vs WebGPU-DOOM)
+
+Verify visual and playsim parity side-by-side against unmodified **Chocolate Doom 3.1.1** (vanilla Doom 1.9 software renderer) and headless Chromium **WebGPU-DOOM** (`retro` render pack) with a single command:
+
+```bash
+npm run test:visual
+```
+
+This builds the headless native Chocolate Doom runner (zero external dependencies beyond a C compiler and `zlib`), runs built-in demos (`DEMO1`–`DEMO3`), `TITLEPIC`, compiled vanilla `.lmp` demos, and scripted live-play scenarios (cheats, weapon switching, automap) in both engines, verifies visual metrics + bit-exact playsim telemetry, and writes side-by-side diff sheets and `test-results/visual-regression/report.html`. See [docs/visual-regression.md](docs/visual-regression.md) for CLI flags (`--scenario`, `--backend webgl2`, `--update-snapshots`) and how to author new regression scenarios.
+
 # [LICENSE](LICENSE.md)
 
 ## Footnotes:

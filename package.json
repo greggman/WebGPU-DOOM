@@ -9,7 +9,9 @@
     "watch": "node build.js --watch",
     "serve": "node build.js --serve",
     "typecheck": "tsc --noEmit",
-    "test": "npm run test:validcount && npm run test:specials && npm run test:combat && npm run test:difficulty && npm run test:weapon-switch && npm run test:run-mode && npm run test:alt-strafe && npm run test:pause && npm run savetest && npm run test:input && npm run menutest && npm run test:audio && npm run test:status-bar && npm run test:automap && npm run test:level-textures && npm run test:lighting && npm run test:sprites && npm run test:view && npm run test:mouse && npm run test:filters && npm run test:water-pbr && npm run test:upscaled && npm run test:pbr && npm run test:preferences && npm run test:christmas",
+    "test": "npm run test:validcount && npm run test:specials && npm run test:combat && npm run test:difficulty && npm run test:weapon-switch && npm run test:run-mode && npm run test:alt-strafe && npm run test:pause && npm run savetest && npm run test:input && npm run menutest && npm run test:audio && npm run test:status-bar && npm run test:automap && npm run test:level-textures && npm run test:lighting && npm run test:sprites && npm run test:view && npm run test:mouse && npm run test:filters && npm run test:water-pbr && npm run test:upscaled && npm run test:pbr && npm run test:preferences && npm run test:christmas && npm run test:visual:unit",
+    "test:visual": "esbuild tools/visual-regression/run.ts --bundle --platform=node --format=esm --packages=external --outfile=.visual-regression-run.mjs --log-level=error && node .visual-regression-run.mjs",
+    "test:visual:unit": "esbuild tools/visual-regression/unit.test.ts --bundle --platform=node --format=esm --outfile=.visual-regression.test.mjs --log-level=error && node --test .visual-regression.test.mjs && rm -f .visual-regression.test.mjs",
     "test:validcount": "esbuild tests/validcount.test.ts --bundle --platform=node --format=esm --log-level=error | node --input-type=module",
     "test:specials": "esbuild tests/p_specials.test.ts --bundle --platform=node --format=esm | node --input-type=module",
     "test:combat": "esbuild tests/combat-ai-parity.test.ts --bundle --platform=node --format=esm --outfile=.combat.test.mjs --log-level=error && node --test .combat.test.mjs && rm -f .combat.test.mjs",
@@ -45,6 +47,7 @@
   "devDependencies": {
     "@webgpu/types": "^0.1.60",
     "esbuild": "^0.25.0",
+    "playwright-core": "^1.53.1",
     "typescript": "^5.7.0"
   }
 }

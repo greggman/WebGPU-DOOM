@@ -413,20 +413,15 @@ export async function loadAndPackPbrLayered(
       const activeLoader = useOverlay ? overlayLoader : baseLoader;
       const bundle = (useOverlay ? overlayBundles : baseBundles).get(req.category) ?? null;
 
-      let [nrmBmp, ormBmp, emiBmp] = await Promise.all([
+      const [nrmBmp, ormBmp, emiBmp] = await Promise.all([
         activeLoader.loadFileBitmap(entry.normal, req.category, bundle),
         activeLoader.loadFileBitmap(entry.orm, req.category, bundle),
         entry.emissive ? activeLoader.loadFileBitmap(entry.emissive, req.category, bundle) : Promise.resolve(null),
       ]);
-      // Fall back to base entry if an overlay tile failed to decode
-      if ((!nrmBmp || !ormBmp) && useOverlay && baseEntry) {
-        const fbBundle = baseBundles.get(req.category) ?? await baseLoader.loadBundle(req.category);
-        [nrmBmp, ormBmp, emiBmp] = await Promise.all([
-          baseLoader.loadFileBitmap(baseEntry.normal, req.category, fbBundle),
-          baseLoader.loadFileBitmap(baseEntry.orm, req.category, fbBundle),
-          baseEntry.emissive ? baseLoader.loadFileBitmap(baseEntry.emissive, req.category, fbBundle) : Promise.resolve(null),
-        ]);
-      }
+      // If an overlay entry's maps fail, never substitute the base entry's maps: they
+      // are shaped for the original sprite, while the overlay's albedo (e.g. a taller
+      // holiday billboard) is still drawn. Leaving the layer unmapped gives neutral
+      // materials (flat normal, default ORM) that suit any albedo.
       if (!nrmBmp || !ormBmp) continue;
 
       normalBitmaps.set(req.layer, nrmBmp);

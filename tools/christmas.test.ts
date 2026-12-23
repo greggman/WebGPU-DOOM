@@ -606,6 +606,41 @@ test('loadAndPackUpscaledLayered falls back to the base bundle when an overlay t
   }
 });
 
+test('loadAndPackPbrLayered never pairs base material maps with an overlay sprite whose maps failed', async () => {
+  const badNrm = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x00, 0x01, 0x02]);
+  const m = (basePath: string, height: number) => ({
+    version: 1, source: 'x', format: 'webp', basePath,
+    categories: {
+      walls: {}, flats: {}, hud: {},
+      sprites: { TROOA1: { normal: 'sprites/TROOA1.nrm.webp', orm: 'sprites/TROOA1.orm.webp', origWidth: 41, origHeight: 57, width: 41, height, scale: 1, tiling: false, masked: true } },
+    },
+  });
+  const origBitmap = (globalThis as Record<string, unknown>).createImageBitmap;
+  try {
+    (globalThis as Record<string, unknown>).createImageBitmap = async (blob: Blob) => {
+      if (blob.size === badNrm.byteLength) throw new Error('decode failed');
+      return { width: 41, height: 57, close() {} };
+    };
+    const fetchFn: typeof fetch = async (input) => {
+      const u = String(input);
+      if (u === './nb-base/manifest.json') return new Response(JSON.stringify(m('./nb-base', 57)), { status: 200 });
+      if (u === './nb-xmas/manifest.json') return new Response(JSON.stringify(m('./nb-xmas', 69)), { status: 200 });
+      if (u === './nb-base/bundles/sprites.bin') return new Response(encodeTextureBundle([['sprites/TROOA1.nrm.webp', new Uint8Array([1, 2])], ['sprites/TROOA1.orm.webp', new Uint8Array([3, 4])]]), { status: 200 });
+      if (u === './nb-xmas/bundles/sprites.bin') return new Response(encodeTextureBundle([['sprites/TROOA1.nrm.webp', badNrm], ['sprites/TROOA1.orm.webp', new Uint8Array([7, 8, 9])]]), { status: 200 });
+      return new Response('missing', { status: 404 });
+    };
+    const gate = new AssetFetchGate({ maxInFlight: 6 });
+    const packed = await loadAndPackPbrLayered(1, [{ layer: 0, category: 'sprites', name: 'TROOA1' }],
+      new PbrPackLoader('./nb-base/manifest.json', fetchFn, gate),
+      new PbrPackLoader('./nb-xmas/manifest.json', fetchFn, gate));
+    assert.ok(packed);
+    assert.equal(packed.loadedCount, 0, 'no maps installed for the holiday sprite');
+    assert.ok(packed.layout.infoData[4] < 0, 'layer left unmapped -> neutral materials, not the base sprite maps');
+  } finally {
+    (globalThis as Record<string, unknown>).createImageBitmap = origBitmap;
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 4. Outdoor F_SKY1 sector snowflake emitter bounds (zero indoor spawns!)
 // ---------------------------------------------------------------------------

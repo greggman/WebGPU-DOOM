@@ -891,7 +891,11 @@ export function createWebGL2Backend(
   let upscaledWant = false;
   let upscaledEnabled = false;
   let upscaledStatus: UpscaledStatus = 'off';
+  // Requested pack key (changes as soon as a switch is asked for) vs the pack whose
+  // textures + coordinate tables are actually installed and drawn. Drawing only
+  // ever uses the active key, so a switch never mixes two packs' data.
   let upscaledKey: string | null = null;
+  let activeHdKey: string | null = null;
   let upscaledSeq = 0;
   const upscaledListeners = new Set<(enabled: boolean, status: UpscaledStatus) => void>();
   const notifyUpscaled = (): void => { for (const fn of upscaledListeners) fn(upscaledEnabled, upscaledStatus); };
@@ -901,6 +905,7 @@ export function createWebGL2Backend(
   let pbrStatus: PbrStatus = 'off';
   let pbrManifestUrl: string | null = null;
   let pbrCacheKey: string | null = null;
+  let activePbrKey: string | null = null;
   let pbrSeq = 0;
   const pbrListeners = new Set<(enabled: boolean, status: PbrStatus) => void>();
   const notifyPbr = (): void => { for (const fn of pbrListeners) fn(pbrEnabled, pbrStatus); };
@@ -1045,17 +1050,37 @@ export function createWebGL2Backend(
     return ok;
   }
 
-  async function loadWorldHdForCurrentLevel(cache: HdGlCache, gen: number): Promise<boolean> {
-    if (currentWorldTextures.length === 0) return true;
+  /** 'stale' = a newer pack request or level change superseded this load (nothing installed). */
+  type LoadResult = 'ok' | 'stale' | 'failed';
+
+  const hdRequestCurrent = (cache: HdGlCache, gen: number): boolean =>
+    upscaledWant && upscaledKey === cache.key && gen === levelGen;
+
+  /** Install a loaded upscaled pack's sprite/HUD coordinate tables together and make it the drawn pack. */
+  function publishHd(cache: HdGlCache): void {
+    const shared = cache.sharedSet!;
+    gl.deleteTexture(spriteHdInfoTex);
+    spriteHdInfoTex = makeInfoTex(buildSpriteInfoForLevel(currentWorldTextures.length, shared.spriteInfo));
+    gl.deleteTexture(hudHdInfoTex);
+    hudHdInfoTex = makeInfoTex(shared.hudInfo);
+    activeHdKey = cache.key;
+    if (!upscaledEnabled || upscaledStatus !== 'on') {
+      upscaledEnabled = true;
+      upscaledStatus = 'on';
+      notifyUpscaled();
+    }
+  }
+
+  async function loadWorldHdForCurrentLevel(cache: HdGlCache, gen: number): Promise<LoadResult> {
     const shared = cache.sharedSet;
-    if (!shared?.hasWorldAssets) {
+    if (!shared || !hdRequestCurrent(cache, gen)) return 'stale';
+    if (currentWorldTextures.length === 0 || !shared.hasWorldAssets) {
       if (worldHdTex) { gl.deleteTexture(worldHdTex); worldHdTex = null; }
       worldHdKey = cache.key;
       gl.deleteTexture(worldHdInfoTex);
-      worldHdInfoTex = makeInfoTex(createEmptyHdInfo(currentWorldTextures.length));
-      gl.deleteTexture(spriteHdInfoTex);
-      spriteHdInfoTex = makeInfoTex(buildSpriteInfoForLevel(currentWorldTextures.length, shared?.spriteInfo ?? null));
-      return true;
+      worldHdInfoTex = makeInfoTex(createEmptyHdInfo(Math.max(1, currentWorldTextures.length)));
+      publishHd(cache);
+      return 'ok';
     }
     const baseLoader = cache.baseUrl ? getHdLoader(cache.baseUrl) : null;
     const overlayLoader = cache.overlayUrl ? getHdLoader(cache.overlayUrl) : null;
@@ -1066,17 +1091,16 @@ export function createWebGL2Backend(
       skyWrapX: i === currentSkyLayer,
     }));
     const packed = await loadAndPackUpscaledLayered(currentWorldTextures.length, reqs, baseLoader, overlayLoader);
-    if (!packed || gen !== levelGen) return false;
+    if (!hdRequestCurrent(cache, gen)) return 'stale';
+    if (!packed) return 'failed';
     const nextTex = packed.loadedCount > 0 ? uploadPackedAtlasTexture(packed.layout, packed.bitmaps, undefined, true, cache.nearestFilter) : null;
-    if (gen !== levelGen) { if (nextTex) gl.deleteTexture(nextTex); return false; }
     if (worldHdTex) gl.deleteTexture(worldHdTex);
     worldHdTex = nextTex;
     worldHdKey = cache.key;
     gl.deleteTexture(worldHdInfoTex);
     worldHdInfoTex = makeInfoTex(packed.layout.infoData);
-    gl.deleteTexture(spriteHdInfoTex);
-    spriteHdInfoTex = makeInfoTex(buildSpriteInfoForLevel(currentWorldTextures.length, shared.spriteInfo));
-    return true;
+    publishHd(cache);
+    return 'ok';
   }
 
   async function ensureSharedPbrLoaded(cache: PbrGlCache): Promise<boolean> {
@@ -1135,8 +1159,31 @@ export function createWebGL2Backend(
     return ok;
   }
 
-  async function loadWorldPbrForCurrentLevel(cache: PbrGlCache, gen: number): Promise<boolean> {
-    if (currentWorldTextures.length === 0) return true;
+  const pbrRequestCurrent = (cache: PbrGlCache, gen: number): boolean =>
+    pbrWant && pbrCacheKey === cache.key && gen === levelGen;
+
+  /** Install a loaded PBR pack's sprite/HUD coordinate tables together and make it the drawn pack. */
+  function publishPbr(cache: PbrGlCache): void {
+    gl.deleteTexture(spritePbrInfoTex);
+    spritePbrInfoTex = makeInfoTex(buildSpriteInfoForLevel(currentWorldTextures.length, cache.spriteSet?.infoData ?? null));
+    if (cache.hudSet) {
+      gl.deleteTexture(hudPbrInfoTex);
+      hudPbrInfoTex = makeInfoTex(cache.hudSet.infoData);
+    }
+    activePbrKey = cache.key;
+    if (!pbrEnabled || pbrStatus !== 'on') {
+      pbrEnabled = true;
+      pbrStatus = 'on';
+      notifyPbr();
+    }
+  }
+
+  async function loadWorldPbrForCurrentLevel(cache: PbrGlCache, gen: number): Promise<LoadResult> {
+    if (!cache.spriteSet || !pbrRequestCurrent(cache, gen)) return 'stale';
+    if (currentWorldTextures.length === 0) {
+      publishPbr(cache);
+      return 'ok';
+    }
     const baseLoader = getPbrLoader(cache.baseUrl);
     const overlayLoader = cache.overlayUrl ? getPbrLoader(cache.overlayUrl) : null;
     const reqs: PbrAssetRequest[] = currentWorldTextures.map((t, i) => ({
@@ -1147,20 +1194,14 @@ export function createWebGL2Backend(
       liquid: t.category === 'flats' && isLiquidFlat(t.name),
     }));
     const packed = await loadAndPackPbrLayered(currentWorldTextures.length, reqs, baseLoader, overlayLoader);
-    if (!packed || packed.loadedCount === 0 || gen !== levelGen) return false;
+    if (!pbrRequestCurrent(cache, gen)) return 'stale';
+    if (!packed || packed.loadedCount === 0) return 'failed';
 
     const normalTex = uploadPackedAtlasTexture(packed.layout, packed.normalBitmaps, '#8080ff', true);
     const ormTex = uploadPackedAtlasTexture(packed.layout, packed.ormBitmaps, '#ffc000', false);
     const emiTex = packed.emissiveCount > 0
       ? uploadPackedAtlasTexture(packed.layout, packed.emissiveBitmaps, '#000000', false)
       : makeSolidArrayTex(0, 0, 0, 255);
-    if (gen !== levelGen) {
-      gl.deleteTexture(normalTex);
-      gl.deleteTexture(ormTex);
-      gl.deleteTexture(emiTex);
-      return false;
-    }
-
     if (worldPbrSet) {
       gl.deleteTexture(worldPbrSet.normalTex);
       gl.deleteTexture(worldPbrSet.ormTex);
@@ -1169,9 +1210,8 @@ export function createWebGL2Backend(
     worldPbrSet = { key: cache.key, normalTex, ormTex, emiTex, infoData: packed.layout.infoData };
     gl.deleteTexture(worldPbrInfoTex);
     worldPbrInfoTex = makeInfoTex(packed.layout.infoData);
-    gl.deleteTexture(spritePbrInfoTex);
-    spritePbrInfoTex = makeInfoTex(buildSpriteInfoForLevel(currentWorldTextures.length, cache.spriteSet?.infoData ?? null));
-    return true;
+    publishPbr(cache);
+    return 'ok';
   }
 
   async function applyUpscaledConfig(cfg: UpscaledConfig): Promise<boolean> {
@@ -1188,13 +1228,13 @@ export function createWebGL2Backend(
     const overlayUrl = cfg.overlayManifestUrl ?? null;
     const nearest = Boolean(cfg.nearestFilter);
     const cache = getHdCache(baseUrl, overlayUrl, nearest);
-    const prevKey = upscaledKey;
     upscaledKey = cache.key;
 
-    if (upscaledEnabled && upscaledStatus === 'on' && prevKey === cache.key && (currentWorldTextures.length === 0 || worldHdKey === cache.key)) {
+    if (upscaledEnabled && upscaledStatus === 'on' && activeHdKey === cache.key && (currentWorldTextures.length === 0 || worldHdKey === cache.key)) {
       return true;
     }
 
+    // Keep drawing the active pack (if any) until the requested one is fully loaded.
     upscaledStatus = 'loading';
     notifyUpscaled();
     const sharedOk = await ensureSharedHdLoaded(cache);
@@ -1206,29 +1246,20 @@ export function createWebGL2Backend(
       return false;
     }
 
-    const shared = cache.sharedSet!;
-    gl.deleteTexture(hudHdInfoTex);
-    hudHdInfoTex = makeInfoTex(shared.hudInfo);
-
-    if (currentWorldTextures.length > 0 && worldHdKey !== cache.key) {
-      const worldOk = await loadWorldHdForCurrentLevel(cache, levelGen);
-      if (seq !== upscaledSeq || !upscaledWant) return false;
-      if (!worldOk) {
-        upscaledEnabled = false;
-        upscaledStatus = 'error';
-        notifyUpscaled();
-        return false;
-      }
-    } else if (currentWorldTextures.length > 0) {
-      gl.deleteTexture(spriteHdInfoTex);
-      spriteHdInfoTex = makeInfoTex(buildSpriteInfoForLevel(currentWorldTextures.length, shared.spriteInfo));
+    if (currentWorldTextures.length > 0 && worldHdKey === cache.key) {
+      publishHd(cache);
+      return true;
     }
-
+    const result = await loadWorldHdForCurrentLevel(cache, levelGen);
     if (seq !== upscaledSeq || !upscaledWant) return false;
-    upscaledEnabled = true;
-    upscaledStatus = 'on';
-    notifyUpscaled();
-    return true;
+    if (result === 'failed') {
+      upscaledEnabled = false;
+      upscaledStatus = 'error';
+      notifyUpscaled();
+      return false;
+    }
+    // 'stale' here means the level changed mid-load: setLevel() reloads and publishes the requested pack.
+    return result === 'ok';
   }
 
   const upscaled: UpscaledControl = {
@@ -1270,14 +1301,14 @@ export function createWebGL2Backend(
       const url = cfg.manifestUrl ?? DEFAULT_PBR_ORIGINAL_MANIFEST_URL;
       const overlayUrl = cfg.overlayManifestUrl ?? null;
       const cache = getPbrCache(url, overlayUrl);
-      const prevKey = pbrCacheKey;
       pbrManifestUrl = url;
       pbrCacheKey = cache.key;
 
-      if (pbrEnabled && pbrStatus === 'on' && prevKey === cache.key && (currentWorldTextures.length === 0 || worldPbrSet?.key === cache.key)) {
+      if (pbrEnabled && pbrStatus === 'on' && activePbrKey === cache.key && (currentWorldTextures.length === 0 || worldPbrSet?.key === cache.key)) {
         return true;
       }
 
+      // Keep drawing the active pack (if any) until the requested one is fully loaded.
       pbrStatus = 'loading';
       notifyPbr();
 
@@ -1290,30 +1321,20 @@ export function createWebGL2Backend(
         return false;
       }
 
-      if (currentWorldTextures.length > 0 && worldPbrSet?.key !== cache.key) {
-        const worldOk = await loadWorldPbrForCurrentLevel(cache, levelGen);
-        if (seq !== pbrSeq || !pbrWant) return false;
-        if (!worldOk) {
-          pbrEnabled = false;
-          pbrStatus = 'error';
-          notifyPbr();
-          return false;
-        }
-      } else if (currentWorldTextures.length > 0) {
-        gl.deleteTexture(spritePbrInfoTex);
-        spritePbrInfoTex = makeInfoTex(buildSpriteInfoForLevel(currentWorldTextures.length, cache.spriteSet?.infoData ?? null));
+      if (currentWorldTextures.length > 0 && worldPbrSet?.key === cache.key) {
+        publishPbr(cache);
+        return true;
       }
-
-      const hudSet = cache.hudSet;
-      if (hudSet) {
-        gl.deleteTexture(hudPbrInfoTex);
-        hudPbrInfoTex = makeInfoTex(hudSet.infoData);
+      const result = await loadWorldPbrForCurrentLevel(cache, levelGen);
+      if (seq !== pbrSeq || !pbrWant) return false;
+      if (result === 'failed') {
+        pbrEnabled = false;
+        pbrStatus = 'error';
+        notifyPbr();
+        return false;
       }
-
-      pbrEnabled = true;
-      pbrStatus = 'on';
-      notifyPbr();
-      return true;
+      // 'stale' here means the level changed mid-load: setLevel() reloads and publishes the requested pack.
+      return result === 'ok';
     },
     onChange(listener) {
       pbrListeners.add(listener);
@@ -1586,7 +1607,7 @@ export function createWebGL2Backend(
       currentSkyLayer = geo.skyLayer;
       if (worldHdTex) { gl.deleteTexture(worldHdTex); worldHdTex = null; }
       worldHdKey = null;
-      const activeHdCache = upscaledKey ? hdCaches.get(upscaledKey) ?? null : null;
+      const activeHdCache = activeHdKey ? hdCaches.get(activeHdKey) ?? null : null;
       gl.deleteTexture(worldHdInfoTex);
       worldHdInfoTex = makeInfoTex(createEmptyHdInfo(geo.textures.length));
       gl.deleteTexture(spriteHdInfoTex);
@@ -1598,32 +1619,26 @@ export function createWebGL2Backend(
         gl.deleteTexture(worldPbrSet.emiTex);
         worldPbrSet = null;
       }
-      const activeSprPbrInfo = pbrCacheKey ? (pbrCaches.get(pbrCacheKey)?.spriteSet?.infoData ?? null) : null;
+      const activeSprPbrInfo = activePbrKey ? (pbrCaches.get(activePbrKey)?.spriteSet?.infoData ?? null) : null;
       gl.deleteTexture(worldPbrInfoTex);
       worldPbrInfoTex = makeInfoTex(createEmptyHdInfo(geo.textures.length));
       gl.deleteTexture(spritePbrInfoTex);
       spritePbrInfoTex = makeInfoTex(buildSpriteInfoForLevel(geo.textures.length, activeSprPbrInfo));
 
       makeAtlas([...geo.textures, ...sprTex]);
-      if (upscaledWant && activeHdCache) {
+      const requestedHdCache = upscaledKey ? hdCaches.get(upscaledKey) ?? null : null;
+      if (upscaledWant && requestedHdCache) {
         const gen = levelGen;
-        const targetCache = activeHdCache;
-        void ensureSharedHdLoaded(targetCache).then((ok) => {
-          if (ok && upscaledWant && upscaledKey === targetCache.key && gen === levelGen) {
-            void loadWorldHdForCurrentLevel(targetCache, gen);
-          }
+        void ensureSharedHdLoaded(requestedHdCache).then((ok) => {
+          if (ok) void loadWorldHdForCurrentLevel(requestedHdCache, gen);
         });
       }
-      if (pbrWant && pbrCacheKey) {
+      const requestedPbrCache = pbrCacheKey ? pbrCaches.get(pbrCacheKey) ?? null : null;
+      if (pbrWant && requestedPbrCache) {
         const gen = levelGen;
-        const targetCache = pbrCaches.get(pbrCacheKey);
-        if (targetCache) {
-          void ensureSharedPbrLoaded(targetCache).then((ok) => {
-            if (ok && pbrWant && pbrCacheKey === targetCache.key && gen === levelGen) {
-              void loadWorldPbrForCurrentLevel(targetCache, gen);
-            }
-          });
-        }
+        void ensureSharedPbrLoaded(requestedPbrCache).then((ok) => {
+          if (ok) void loadWorldPbrForCurrentLevel(requestedPbrCache, gen);
+        });
       }
       // Upload Christmas 3D wall light strands + outdoor snow buffers once per level
       christmasWireCount = geo.christmas.wallLights.wireVertexCount;
@@ -1866,7 +1881,7 @@ export function createWebGL2Backend(
     drawSprites(inst, opaqueCount, fuzzCount, cameraRight, fuzzTick) {
       const total = opaqueCount + fuzzCount;
       if (total <= 0) return;
-      const activeSprHdTex = upscaledKey ? (hdCaches.get(upscaledKey)?.sharedSet?.spriteTex ?? null) : null;
+      const activeSprHdTex = activeHdKey ? (hdCaches.get(activeHdKey)?.sharedSet?.spriteTex ?? null) : null;
       gl.viewport(vpX, height - vpY - vpH, vpW, vpH);
       gl.bindVertexArray(spriteVao); gl.bindBuffer(gl.ARRAY_BUFFER, spriteVbo);
       const byteLen = total * 24;
@@ -1890,7 +1905,7 @@ export function createWebGL2Backend(
         bindWorldTextures();
         bindHd(cp, activeSprHdTex, spriteHdInfoTex);
         if (pbrEnabled) {
-          const activeSpritePbr = pbrCacheKey ? (pbrCaches.get(pbrCacheKey)?.spriteSet ?? null) : null;
+          const activeSpritePbr = activePbrKey ? (pbrCaches.get(activePbrKey)?.spriteSet ?? null) : null;
           bindPbrTextures(activeSpritePbr, spritePbrInfoTex);
           bindPbrUniforms(cp);
         }
@@ -1947,8 +1962,8 @@ export function createWebGL2Backend(
         gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       }
 
-      const activeHudHdTex = upscaledKey ? (hdCaches.get(upscaledKey)?.sharedSet?.hudTex ?? null) : null;
-      const activeHudPbr = pbrEnabled && pbrCacheKey ? (pbrCaches.get(pbrCacheKey)?.hudSet ?? null) : null;
+      const activeHudHdTex = activeHdKey ? (hdCaches.get(activeHdKey)?.sharedSet?.hudTex ?? null) : null;
+      const activeHudPbr = pbrEnabled && activePbrKey ? (pbrCaches.get(activePbrKey)?.hudSet ?? null) : null;
       const neededFloats = quads.length * 8;
       if (neededFloats > hudScratch.length) {
         let len = hudScratch.length;

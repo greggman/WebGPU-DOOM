@@ -564,6 +564,48 @@ test('loadAndPackUpscaledLayered and loadAndPackPbrLayered override only holiday
   }
 });
 
+test('loadAndPackUpscaledLayered falls back to the base bundle when an overlay tile fails to decode', async () => {
+  const baseBytes = new TextEncoder().encode('base-poss');
+  const badXmasBytes = new TextEncoder().encode('corrupt-xmas-poss-tile');
+  const manifest = (basePath: string, height: number) => ({
+    version: 1, scale: 4, format: 'webp', basePath,
+    categories: {
+      walls: {}, flats: {}, hud: {},
+      sprites: { POSSA1: { file: 'sprites/POSSA1.webp', origWidth: 41, origHeight: 55, width: 164, height, scale: 4, masked: true, tiling: false } },
+    },
+  });
+  const calls: string[] = [];
+  const origBitmap = (globalThis as Record<string, unknown>).createImageBitmap;
+  try {
+    (globalThis as Record<string, unknown>).createImageBitmap = async (blob: Blob) => {
+      if (blob.size === badXmasBytes.byteLength) throw new Error('decode failed');
+      return { width: 164, height: 220, close() {} };
+    };
+    const mockFetch: typeof fetch = async (input) => {
+      const u = String(input);
+      calls.push(u);
+      if (u === './fb-base/manifest.json') return new Response(JSON.stringify(manifest('./fb-base', 220)), { status: 200 });
+      if (u === './fb-xmas/manifest.json') return new Response(JSON.stringify(manifest('./fb-xmas', 272)), { status: 200 });
+      if (u === './fb-base/bundles/sprites.bin') return new Response(encodeTextureBundle([['sprites/POSSA1.webp', baseBytes]]), { status: 200 });
+      if (u === './fb-xmas/bundles/sprites.bin') return new Response(encodeTextureBundle([['sprites/POSSA1.webp', badXmasBytes]]), { status: 200 });
+      return new Response('missing', { status: 404 });
+    };
+    const gate = new AssetFetchGate({ maxInFlight: 6 });
+    // The overlay covers every requested sprite, so the base sprites bundle is not prefetched.
+    const packed = await loadAndPackUpscaledLayered(1, [{ layer: 0, category: 'sprites', name: 'POSSA1' }],
+      new UpscaledPackLoader('./fb-base/manifest.json', mockFetch, gate),
+      new UpscaledPackLoader('./fb-xmas/manifest.json', mockFetch, gate));
+    assert.ok(packed);
+    assert.equal(packed.loadedCount, 1, 'failed overlay tile falls back to the base tile');
+    assert.equal(packed.overlayCount, 0);
+    assert.equal(packed.bitmaps.get(0)?.height, 220);
+    assert.ok(calls.includes('./fb-base/bundles/sprites.bin'), 'fallback reads the base bundle');
+    assert.equal(calls.filter((u) => u.endsWith('.webp')).length, 0, 'zero per-tile WebP fetches');
+  } finally {
+    (globalThis as Record<string, unknown>).createImageBitmap = origBitmap;
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 4. Outdoor F_SKY1 sector snowflake emitter bounds (zero indoor spawns!)
 // ---------------------------------------------------------------------------

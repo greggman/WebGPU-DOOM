@@ -600,7 +600,10 @@ export async function loadAndPackUpscaledLayered(
       }
       const baseEntry = baseManifest?.categories[req.category]?.[upper];
       if (baseEntry && baseLoader) {
-        const bmp = await baseLoader.loadBitmap(req.category, upper, baseBundles.get(req.category) ?? null);
+        // Categories the overlay fully covered were never prefetched from the base pack:
+        // pass undefined (not null) so a fallback here still checks the base bundle cache.
+        const baseBundle = baseBundles.has(req.category) ? (baseBundles.get(req.category) ?? null) : undefined;
+        const bmp = await baseLoader.loadBitmap(req.category, upper, baseBundle);
         if (bmp) {
           bitmaps.set(req.layer, bmp);
           items.push({

@@ -73,12 +73,22 @@ npm run build:native
 # equivalent to: ./native/build-gecko.sh --target doom
 ```
 
-Launch the built native Gecko binary directly at `about:webgpu-doom`:
+Launch the built native Gecko app directly at `about:webgpu-doom` (using an isolated profile under `~/Library/Application Support/WebGPU-DOOM` so it never touches your regular Firefox profiles):
 
 ```bash
-~/src/mozilla-firefox+firefox/obj-webgpu-doom/dist/Nightly.app/Contents/MacOS/firefox \
-  --no-remote -profile /tmp/feat-native-porffor-gecko/profile about:webgpu-doom
+# Option 1: Double-click Nightly.app in Finder, or launch via macOS LaunchServices:
+open ~/src/mozilla-firefox+firefox/obj-webgpu-doom/dist/Nightly.app
+
+# Option 2: Launch from the repository via helper script:
+npm run start:native
+# equivalent to: ./native/launch-gecko.sh
+
+# Option 3: Direct 1-line terminal command from anywhere:
+MOZ_APP_DATA="$HOME/Library/Application Support/WebGPU-DOOM" MOZ_LOCAL_APP_DATA="$HOME/Library/Caches/WebGPU-DOOM" \
+  ~/src/mozilla-firefox+firefox/obj-webgpu-doom/dist/Nightly.app/Contents/MacOS/firefox --no-remote about:webgpu-doom
 ```
+
+> **Why `configure-nightly-app.sh` / `MOZ_APP_DATA` is required on macOS:** On modern macOS (App Data Protection / `com.apple.macl`), `~/Library/Application Support/Firefox` is protected and restricted to Apple-notarized `/Applications/Firefox.app` (`org.mozilla.firefox`, Team ID `43AQ936H96`). An ad-hoc-signed local `Nightly.app` (`org.mozilla.nightlyunofficial`) gets `EPERM` (`Operation not permitted`) reading `~/Library/Application Support/Firefox/profiles.ini`, which causes Gecko's `SelectStartupProfile()` to display `"Your Firefox profile cannot be loaded. It may be missing or inaccessible."`. `./native/build-gecko.sh` automatically runs [native/scripts/configure-nightly-app.sh](../native/scripts/configure-nightly-app.sh) to inject isolated `MOZ_APP_DATA`/`MOZ_LOCAL_APP_DATA` into `Nightly.app/Contents/Info.plist` (`LSEnvironment`) and install `browser/defaults/preferences/00-webgpu-doom.js` (`browser.startup.homepage = "about:webgpu-doom"`, no first-run modals) so double-clicking `Nightly.app` opens straight into playable DOOM. If you ever run `./mach build` manually outside `build-gecko.sh`, re-run `./native/scripts/configure-nightly-app.sh`.
 
 Run the automated end-to-end interactive verifier (asserts 22/22 checks including zero JS evaluation, offline `chrome://` `doom1.wad` fetch, Metal WebGPU rendering, Title → E1M1 New Game, movement/turning/pistol combat, `Tab` automap, native DOM Controls popover + Visual Crosshair toggle, `localStorage` persistence, and zero-JS Web Audio):
 

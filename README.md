@@ -247,6 +247,9 @@ WebGPU-DOOM's unchanged `src/main.ts` TypeScript application can also be compile
 # Build full WebGPU-DOOM natively into Gecko (about:webgpu-doom)
 npm run build:native
 
+# Launch native Gecko WebGPU-DOOM directly at about:webgpu-doom (or double-click Nightly.app)
+npm run start:native
+
 # Or build the minimal WebGPU triangle PoC target
 npm run build:native:triangle
 ```

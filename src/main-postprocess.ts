@@ -14,6 +14,7 @@ import { isWebGPUUnavailable, showWebGPUFallback } from './webgpu-fallback.js';
 const WAD_URL = './doom1.wad';
 
 async function main(): Promise<void> {
+  if (!navigator.gpu) throw new Error('WebGPU not available in this browser');
   const canvas = document.querySelector<HTMLCanvasElement>('#screen')!;
   const res = await fetch(WAD_URL);
   if (!res.ok) throw new Error(`${WAD_URL}: ${res.status}`);

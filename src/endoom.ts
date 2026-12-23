@@ -104,7 +104,7 @@ export function showEndoomOverlay(lump: Uint8Array, onDismiss: () => void): () =
   const hint = document.createElement('div');
   hint.style.cssText =
     'margin-top:14px;color:#aaa;font:13px/1.4 monospace;letter-spacing:0.04em;';
-  hint.textContent = 'Press any key or click to return to DOOM';
+  hint.textContent = 'Press any key or tap to return to DOOM';
 
   overlay.appendChild(screen);
   overlay.appendChild(hint);
@@ -132,11 +132,13 @@ export function showEndoomOverlay(lump: Uint8Array, onDismiss: () => void): () =
     dismiss();
   };
 
-  overlay.addEventListener('mousedown', (e) => {
+  const onPointer = (e: Event): void => {
     e.preventDefault();
     e.stopPropagation();
     dismiss();
-  });
+  };
+  overlay.addEventListener('pointerdown', onPointer);
+  overlay.addEventListener('mousedown', onPointer);
   addEventListener('keydown', onKey, true);
 
   return () => {

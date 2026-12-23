@@ -185,7 +185,8 @@ export async function createWebGPUBackend(
   device.lost.then((info) => fatal(`WebGPU DEVICE LOST: ${info.reason} — ${info.message}`));
   device.addEventListener('uncapturederror', (e) => console.error('WebGPU error:', (e as GPUUncapturedErrorEvent).error));
 
-  const context = canvas.getContext('webgpu')!;
+  const context = canvas.getContext('webgpu');
+  if (!context) throw new Error('WebGPU canvas context not available');
   const format = navigator.gpu.getPreferredCanvasFormat();
   context.configure({ device, format, alphaMode: 'opaque' });
 
@@ -1111,6 +1112,7 @@ export async function createWebGPUBackend(
     get active() { return automapCtl.active; },
     get followMode() { return automapCtl.followMode; },
     get grid() { return automapCtl.grid; },
+    get bigState() { return automapCtl.bigState; },
     toggle: () => automapCtl.toggle(),
     stop: () => automapCtl.stop(),
     resetLevel: () => automapCtl.resetLevel(),
@@ -1118,6 +1120,8 @@ export async function createWebGPUBackend(
     setGrid: (on) => automapCtl.setGrid(on),
     key: (c, down, repeat) => automapCtl.key(c, down, repeat),
     clearHeldKeys: () => automapCtl.clearHeldKeys(),
+    panByNdc: (dx, dy) => automapCtl.panByNdc?.(dx, dy),
+    zoomByFactor: (f) => automapCtl.zoomByFactor?.(f),
     tick: () => automapCtl.tick(),
     cheatCycle: () => automapCtl.cheatCycle(),
     consumeMessage: () => automapCtl.consumeMessage(),

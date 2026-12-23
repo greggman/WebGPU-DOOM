@@ -16,9 +16,20 @@ import { createIntermission, parTimeForMap, nextMapName, intermissionPercent } f
 import { createFinale } from './f_finale.js';
 import { loadOptions, saveOptions } from './options.js';
 import {
-  loadAutomapPrefs, loadControlsPrefs, saveAutomapPrefs, saveControlsPrefs, saveRenderPackPref,
-  DEFAULT_CONTROLS_PREFS, type AutomapPrefs, type ControlsPrefs,
+  loadAutomapPrefs, loadControlsPrefs, loadTouchPrefs,
+  saveAutomapPrefs, saveControlsPrefs, saveRenderPackPref, saveTouchPrefs,
+  parseTouchModeFromSearch,
+  DEFAULT_CONTROLS_PREFS, DEFAULT_TOUCH_PREFS,
+  type AutomapPrefs, type ControlsPrefs, type TouchMode, type TouchPrefs,
 } from './preferences.js';
+import { createTouchDetector } from './touch-detect.js';
+import {
+  TouchInputState,
+  clientToVirtualHud,
+  findAdjacentWeaponSlot,
+  getWeaponSlotStates,
+} from './touch-input.js';
+import { wireTouchControls, type TouchScreenMode } from './touch-controls.js';
 import { saveWaterPbrPreference } from './water-pbr.js';
 import { computeViewRect, buildViewBorder } from './viewborder.js';
 import { attractStep, isBrowserChord, isModifierOnlyKey } from './attract.js';
@@ -60,8 +71,8 @@ import { M_CheatKey, type CheatEnv } from './m_cheat.js';
 import { AM_Reveal } from './automap.js';
 import { createFreeCamera } from './d_freecamera.js';
 import { readDemo } from './demo.js';
-import { ps_weapon, ps_flash, isWeaponAvailableInWad } from './p_pspr.js';
-import { PST_DEAD, PST_LIVE } from './p_user.js';
+import { ps_weapon, ps_flash, isWeaponAvailableInWad, WP_NOCHANGE } from './p_pspr.js';
+import { BT_ATTACK, BT_USE, PST_DEAD, PST_LIVE } from './p_user.js';
 import { P_KillMobj } from './p_inter.js';
 import { MF, WP } from './info.js';
 import type { PPlayer } from './p_local.js';
@@ -482,6 +493,15 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   const controlsPrefs = loadControlsPrefs();
   applyControlsPrefs(controlsPrefs);
 
+  let touchPrefs: TouchPrefs = loadTouchPrefs();
+  let touchUrlOverride: TouchMode | null = parseTouchModeFromSearch(location.search);
+  const effectiveTouchMode = (): TouchMode => touchUrlOverride ?? touchPrefs.mode;
+  function persistTouchPrefs(): void {
+    if (prefsReady) saveTouchPrefs(touchPrefs);
+  }
+  const touchInput = new TouchInputState();
+  const touchDetector = createTouchDetector({ mode: effectiveTouchMode() });
+
   // Automap Follow Mode (F) / Grid (G) are display-only toggles; restore them
   // and persist only when the user flips one.
   let lastAutomapPrefs: AutomapPrefs = loadAutomapPrefs();
@@ -652,11 +672,126 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     resetDefaults: () => {
       applyControlsPrefs({ ...DEFAULT_CONTROLS_PREFS });
       menu.syncMouseSens(mouse.sensitivity);
+      touchPrefs = { ...DEFAULT_TOUCH_PREFS };
+      touchUrlOverride = null;
+      touchDetector.setMode(touchPrefs.mode);
+      touchControls.applyPrefs(touchPrefs);
       controlsUi?.sync();
       // Reset is an explicit choice: persist the defaults so a refresh does not
       // resurrect the old settings.
       persistControls();
+      persistTouchPrefs();
     },
+    touch: {
+      getState: () => ({ ...touchPrefs }),
+      getStatus: () => ({ active: touchDetector.isActive(), urlOverride: touchUrlOverride }),
+      setMode: (nextMode) => {
+        touchUrlOverride = null;
+        touchPrefs = { ...touchPrefs, mode: nextMode };
+        touchDetector.setMode(nextMode);
+        controlsUi?.sync();
+        persistTouchPrefs();
+      },
+      setOpacity: (opacity) => {
+        touchPrefs = { ...touchPrefs, opacity };
+        touchControls.applyPrefs(touchPrefs);
+        controlsUi?.sync();
+        persistTouchPrefs();
+      },
+      setLeftHanded: (leftHanded) => {
+        touchPrefs = { ...touchPrefs, leftHanded };
+        touchControls.applyPrefs(touchPrefs);
+        controlsUi?.sync();
+        persistTouchPrefs();
+      },
+    },
+  });
+
+  const weaponAvailable = (wp: number): boolean => isWeaponAvailableInWad(wad, wp);
+
+  const touchControls = wireTouchControls(canvas, {
+    touchInput,
+    isForcedOn: () => touchDetector.isForcedOn(),
+    notifyTouchActivity: () => touchDetector.notifyTouchActivity(),
+    unlockAudio: () => audio.unlock(),
+    addLookDelta: (dx, dy) => {
+      if (mode !== 'play' || menu.active || consoleOpen || freeCam.active || devFrozen) return;
+      if (pause.isPaused(mode, menu.active) || cur.level.player.state === PST_DEAD) return;
+      touchInput.addLookDelta(dx, dy, mouse.sensitivity, mouse.verticalLook, mouse.invertY);
+    },
+    openMenu: () => {
+      if (!menu.active) menu.open();
+    },
+    toggleMenu: () => {
+      if (menu.active) menu.key('Escape', undefined, renderer.patchOf);
+      else menu.open();
+    },
+    sendMenuKey: (code, keyChar) => {
+      menu.key(code, keyChar, renderer.patchOf);
+      if (menu.active) pendingWeaponSlot = null;
+    },
+    menuPointerDown: (vx, vy) => {
+      menu.pointerDown(vx, vy, 0, renderer.patchOf);
+    },
+    menuPointerDrag: (vx, vy) => {
+      menu.pointerDrag(vx, vy, renderer.patchOf);
+    },
+    commitSaveName: (name) => {
+      menu.commitSaveString(name, renderer.patchOf);
+    },
+    cancelSaveName: () => {
+      menu.cancelSaveString();
+    },
+    toggleAutomap: () => {
+      if (mode === 'play' && !menu.active && !consoleOpen && cur.level.player.state !== PST_DEAD) {
+        renderer.automap.toggle();
+      }
+    },
+    automapKey: (code, down) => {
+      if (renderer.automap.key(code, down, false)) {
+        const msg = renderer.automap.consumeMessage();
+        if (msg) cur.level.player.message = msg;
+        persistAutomapPrefs();
+      }
+    },
+    automapPan: (dxNdc, dyNdc) => {
+      renderer.automap.panByNdc?.(dxNdc, dyNdc);
+    },
+    automapZoom: (factor) => {
+      renderer.automap.zoomByFactor?.(factor);
+    },
+    selectWeaponSlot: (slot) => {
+      if (mode !== 'play' || menu.active || consoleOpen || freeCam.active || cur.level.player.state === PST_DEAD) {
+        return;
+      }
+      if (slot >= 0 && slot <= 6) pendingWeaponSlot = slot;
+    },
+    cycleWeapon: (dir) => {
+      if (mode !== 'play' || menu.active || consoleOpen || freeCam.active || cur.level.player.state === PST_DEAD) {
+        return;
+      }
+      const slot = findAdjacentWeaponSlot(cur.level.player, dir, weaponAvailable, isShareware);
+      if (slot !== null) pendingWeaponSlot = slot;
+    },
+    advanceScreen: () => {
+      if (mode === 'intermission' || mode === 'finale') interAdvance = true;
+    },
+    respawnPlayer: () => {
+      if (mode === 'play' && cur.level.player.state === PST_DEAD && !menu.active && !consoleOpen) {
+        deadAdvance = true;
+      }
+    },
+    toggleSettings: () => {
+      if (!controlsUi) return;
+      if (controlsUi.isOpen()) controlsUi.close(false);
+      else controlsUi.open();
+    },
+  });
+  touchControls.applyPrefs(touchPrefs);
+  touchControls.setActive(touchDetector.isActive());
+  touchDetector.onChange((isActive) => {
+    touchControls.setActive(isActive);
+    controlsUi?.sync();
   });
   prefsReady = true;
 
@@ -668,6 +803,8 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   function clearInput(): void {
     input.clearHeld();
     mouse.clearAccumulators();
+    touchControls.clearHeld();
+    touchInput.clearHeld();
     pendingWeaponSlot = null;
     freeCam.clearKeys();
     renderer.automap.clearHeldKeys();
@@ -850,18 +987,18 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   });
   // Left mouse fires; it ALSO grabs the pointer on first click. Right mouse
   // uses (matching DOOM's mouse2 = use) and respawns when dead.
-  const canvasToVirtual = (e: MouseEvent): [number, number] => {
-    const rect = canvas.getBoundingClientRect();
-    const vx = rect.width > 0 ? ((e.clientX - rect.left) / rect.width) * 320 : 0;
-    const vy = rect.height > 0 ? ((e.clientY - rect.top) / rect.height) * 200 : 0;
-    return [vx, vy];
-  };
+  const canvasToVirtual = (e: MouseEvent): [number, number] =>
+    clientToVirtualHud(e.clientX, e.clientY, canvas.getBoundingClientRect(), statusBarVisible);
   canvas.addEventListener('mousemove', (e) => {
     if (!menu.active) return;
+    if (touchDetector.wasRecentTouch() || touchDetector.isActive()) return;
     const [vx, vy] = canvasToVirtual(e);
     menu.pointerMove(vx, vy, renderer.patchOf);
   });
   canvas.addEventListener('mousedown', async (e) => {
+    // Ignore compatibility mouse events synthesized after touch, and do not
+    // request pointer lock while touch controls own canvas input.
+    if (touchDetector.wasRecentTouch() || touchDetector.isActive()) return;
     if (isTextInputTarget(document.activeElement)) (document.activeElement as HTMLElement).blur();
     audio.unlock();
     // Never grab pointer lock or fire behind an open menu; route clicks to menu items/sliders.
@@ -949,14 +1086,25 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     // held, vanilla's 1:4 strafe-to-turn ratio), and either original DOOM
     // forward/back movement or vertical mouselook pitch.
     const delta = mouse.drainTic(MAX_PL_MOVE);
+    const touchDelta = touchInput.drainTic({
+      alwaysRun: input.alwaysRun,
+      mouseSens: mouse.sensitivity,
+      verticalLook: mouse.verticalLook,
+      invertMouseY: mouse.invertY,
+      maxForward: MAX_PL_MOVE,
+    });
     if (input.isStrafeHeld()) {
       cmd.sideMove = Math.max(-MAX_PL_MOVE, Math.min(MAX_PL_MOVE, cmd.sideMove - Math.round(delta.angleTurn / 4)));
     } else {
       cmd.angleTurn = Math.max(-32768, Math.min(32767, cmd.angleTurn + delta.angleTurn));
     }
-    cmd.forwardMove = Math.max(-MAX_PL_MOVE, Math.min(MAX_PL_MOVE, cmd.forwardMove + delta.forwardMove));
+    cmd.angleTurn = Math.max(-32768, Math.min(32767, cmd.angleTurn + touchDelta.angleTurn));
+    cmd.forwardMove = Math.max(-MAX_PL_MOVE, Math.min(MAX_PL_MOVE, cmd.forwardMove + delta.forwardMove + touchDelta.forwardMove));
+    cmd.sideMove = Math.max(-MAX_PL_MOVE, Math.min(MAX_PL_MOVE, cmd.sideMove + touchDelta.sideMove));
+    if (touchDelta.fire) cmd.buttons |= BT_ATTACK;
+    if (touchDelta.use) cmd.buttons |= BT_USE;
     if (mouse.verticalLook) {
-      player.pitch = clampPitch(player.pitch + delta.pitchDelta);
+      player.pitch = clampPitch(player.pitch + delta.pitchDelta + touchDelta.pitchDelta);
     } else {
       player.pitch = 0;
     }
@@ -1002,7 +1150,13 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   }
 
   // --- frame ---------------------------------------------------------------
-  addEventListener('resize', () => renderer.resize());
+  const onViewportResize = (): void => {
+    renderer.resize();
+    touchControls.clearHeld();
+  };
+  addEventListener('resize', onViewportResize);
+  addEventListener('orientationchange', onViewportResize);
+  window.visualViewport?.addEventListener('resize', () => renderer.resize());
 
   let menuTicAcc = 0; // dedicated 35Hz accumulator for M_Ticker (skull blink)
   let finaleTicAcc = 0; // dedicated 35Hz accumulator for F_Ticker (finale crawl)
@@ -1432,6 +1586,38 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     }
 
     renderer.present(wipeDt);
+
+    // Sync touch HUD mode & button indicators (skipped entirely on desktop).
+    if (touchDetector.isActive()) {
+      let touchScreen: TouchScreenMode;
+      if (menu.isTyping()) touchScreen = 'save-typing';
+      else if (menu.hasMessage()) touchScreen = menu.modalNeedsInput ? 'modal-yn' : 'modal-ok';
+      else if (menu.isReadPage) touchScreen = 'read';
+      else if (menu.active) touchScreen = 'menu';
+      else if (mode === 'title' || mode === 'attract') touchScreen = 'title';
+      else if (mode === 'intermission' || mode === 'finale') touchScreen = 'advance';
+      else if (mode === 'play' && player.state === PST_DEAD) touchScreen = 'dead';
+      else if (mode === 'play' && renderer.automap.active) touchScreen = 'automap';
+      else touchScreen = 'play';
+
+      const activeWp = player.pendingWeapon !== WP_NOCHANGE ? player.pendingWeapon : player.readyWeapon;
+      touchControls.sync({
+        screen: touchScreen,
+        running: touchInput.isRunning(input.alwaysRun),
+        automapActive: renderer.automap.active,
+        automapFollow: renderer.automap.followMode,
+        automapGrid: renderer.automap.grid,
+        automapBig: renderer.automap.bigState,
+        statusBarVisible,
+        activeWeapon: activeWp,
+        weaponSlots: getWeaponSlotStates(player, weaponAvailable, isShareware, isDoom2),
+        mapName: cur.level.map.name,
+        saveSlot: menu.activeSaveSlot,
+        saveString: menu.activeSaveString,
+        saveSlotOccupied: menu.activeSaveSlotOccupied,
+        settingsOpen: controlsUi?.isOpen() ?? false,
+      });
+    }
   };
 
   advanceDemo(); // start on the title screen, then cycle demos (DOOM's attract loop)
@@ -1503,6 +1689,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
           y: mo?.y ?? 0,
           z: mo?.z ?? 0,
           angle: mo ? (mo.angle >>> 0) : 0,
+          pitch: p.pitch,
           health: p.health,
           playerState: p.state,
           armorPoints: p.armorPoints,
@@ -1522,6 +1709,14 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
           menuSlots: [...menu.slotLabels()],
           // Live preference-driven engine state (headless persistence checks).
           controls: currentControlsPrefs(),
+          touch: {
+            active: touchDetector.isActive(),
+            mode: touchDetector.getMode(),
+            source: touchDetector.getSource(),
+            prefs: { ...touchPrefs },
+            urlOverride: touchUrlOverride,
+            running: touchInput.isRunning(input.alwaysRun),
+          },
           options: menu.getOptions(),
           automap: { active: renderer.automap.active, followMode: renderer.automap.followMode, grid: renderer.automap.grid },
           renderPack: renderPacks.activeId,

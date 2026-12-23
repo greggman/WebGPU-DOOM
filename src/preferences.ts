@@ -17,11 +17,13 @@
 //                                 (#pp-screen, #pp, #filter-panel)     (filter-config.ts)
 //   webgpu-doom:water-pbr:v1      Water / Liquid Realtime PBR (#fx-water-pbr) (water-pbr.ts)
 //   webgpu-doom:automap:v1        automap Follow Mode (F) and Grid (G)       (this file)
+//   webgpu-doom:touch:v1          touch controls mode (Auto/On/Off), opacity
+//                                 and left-handed layout                     (this file)
 //
 // Precedence on page load is always: explicit URL query parameter (?pack=,
-// ?pp=, ?screen=, ?obj=, ?waterPbr=) > saved preference > built-in default, and
-// a URL parameter is never written back to storage — only an explicit user
-// interaction with a control persists its family.
+// ?pp=, ?screen=, ?obj=, ?waterPbr=, ?touch=) > saved preference > built-in
+// default, and a URL parameter is never written back to storage — only an
+// explicit user interaction with a control persists its family.
 //
 // Pure and DOM-free: storage is injectable so unit tests run under Node, and
 // every read/write is wrapped so Safari private mode, disabled/blocked storage,
@@ -39,6 +41,7 @@ export const RENDER_PACK_STORAGE_KEY = 'webgpu-doom:render-pack:v1';
 export const FILTER_STORAGE_KEY = 'webgpu-doom:filter-config:v1';
 export const WATER_PBR_STORAGE_KEY = 'webgpu-doom:water-pbr:v1';
 export const AUTOMAP_STORAGE_KEY = 'webgpu-doom:automap:v1';
+export const TOUCH_STORAGE_KEY = 'webgpu-doom:touch:v1';
 
 /** Every localStorage key a user preference lives under (one per family). */
 export const PREFERENCE_KEYS = Object.freeze({
@@ -48,6 +51,7 @@ export const PREFERENCE_KEYS = Object.freeze({
   filters: FILTER_STORAGE_KEY,
   waterPbr: WATER_PBR_STORAGE_KEY,
   automap: AUTOMAP_STORAGE_KEY,
+  touch: TOUCH_STORAGE_KEY,
 } as const);
 
 export const ALL_PREFERENCE_KEYS: readonly string[] = Object.freeze(Object.values(PREFERENCE_KEYS));
@@ -306,6 +310,96 @@ export function saveAutomapPrefs(
   storage: Pick<PreferenceStorage, 'setItem'> | null = getDefaultPreferenceStorage(),
 ): boolean {
   return writePreferenceJson(AUTOMAP_STORAGE_KEY, { v: 1, ...sanitizeAutomapPrefs(prefs) }, storage);
+}
+
+// ---- Touch Controls (#controls-panel Touch section + ?touch=) --------------
+
+/** User override for on-screen mobile touch controls. */
+export type TouchMode = 'auto' | 'on' | 'off';
+
+export const TOUCH_OPACITY_MIN = 0.25;
+export const TOUCH_OPACITY_MAX = 1.0;
+export const TOUCH_OPACITY_STEP = 0.05;
+export const TOUCH_OPACITY_DEFAULT = 0.7;
+
+export interface TouchPrefs {
+  /** Auto-detect touch-only device vs force Always On / Always Off. */
+  mode: TouchMode;
+  /** Overlay opacity (0.25..1.0, stepped to 0.05). */
+  opacity: number;
+  /** Swap movement stick and look/fire sides for left-handed play. */
+  leftHanded: boolean;
+}
+
+export const DEFAULT_TOUCH_PREFS: Readonly<TouchPrefs> = Object.freeze({
+  mode: 'auto',
+  opacity: TOUCH_OPACITY_DEFAULT,
+  leftHanded: false,
+});
+
+export function clampTouchOpacity(v: number): number {
+  if (!Number.isFinite(v)) return TOUCH_OPACITY_DEFAULT;
+  const clamped = v < TOUCH_OPACITY_MIN ? TOUCH_OPACITY_MIN : v > TOUCH_OPACITY_MAX ? TOUCH_OPACITY_MAX : v;
+  return Math.round(clamped * 20) / 20;
+}
+
+export function sanitizeTouchMode(raw: unknown): TouchMode | null {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim().toLowerCase();
+  if (s === 'auto') return 'auto';
+  if (s === 'on' || s === '1' || s === 'true' || s === 'yes') return 'on';
+  if (s === 'off' || s === '0' || s === 'false' || s === 'no') return 'off';
+  return null;
+}
+
+/**
+ * Parse an explicit `?touch=` URL override, or return `null` when absent or
+ * unrecognized. A bare `?touch` (empty value) enables touch controls (`'on'`)
+ * so desktop testing only needs `?touch` or `?touch=on`.
+ */
+export function parseTouchModeFromSearch(search: string): TouchMode | null {
+  const params = new URLSearchParams(search);
+  if (!params.has('touch')) return null;
+  const raw = params.get('touch');
+  if (raw === null || raw.trim() === '') return 'on';
+  return sanitizeTouchMode(raw);
+}
+
+export function sanitizeTouchPrefs(raw: unknown): TouchPrefs {
+  const d = DEFAULT_TOUCH_PREFS;
+  const o = asRecord(raw);
+  if (!o) return { ...d };
+  const mode = sanitizeTouchMode(o.mode) ?? d.mode;
+  const opacity = typeof o.opacity === 'number' && Number.isFinite(o.opacity)
+    ? clampTouchOpacity(o.opacity)
+    : d.opacity;
+  return {
+    mode,
+    opacity,
+    leftHanded: asBool(o.leftHanded, d.leftHanded),
+  };
+}
+
+export function isDefaultTouchPrefs(p: TouchPrefs): boolean {
+  const d = DEFAULT_TOUCH_PREFS;
+  return (
+    p.mode === d.mode &&
+    Math.abs(p.opacity - d.opacity) < 1e-6 &&
+    p.leftHanded === d.leftHanded
+  );
+}
+
+export function loadTouchPrefs(
+  storage: PreferenceReader | null = getDefaultPreferenceStorage(),
+): TouchPrefs {
+  return sanitizeTouchPrefs(readPreferenceJson(TOUCH_STORAGE_KEY, storage));
+}
+
+export function saveTouchPrefs(
+  prefs: TouchPrefs,
+  storage: Pick<PreferenceStorage, 'setItem'> | null = getDefaultPreferenceStorage(),
+): boolean {
+  return writePreferenceJson(TOUCH_STORAGE_KEY, { v: 1, ...sanitizeTouchPrefs(prefs) }, storage);
 }
 
 // ---- Test helper -----------------------------------------------------------

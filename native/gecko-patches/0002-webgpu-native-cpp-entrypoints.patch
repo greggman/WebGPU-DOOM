@@ -1,3 +1,136 @@
+diff --git a/dom/base/PointerLockManager.cpp b/dom/base/PointerLockManager.cpp
+index 11bd7ad8c4..f20f774617 100644
+--- a/dom/base/PointerLockManager.cpp
++++ b/dom/base/PointerLockManager.cpp
+@@ -63,7 +63,9 @@ bool PointerLockManager::sIsLockUnadjustedMovement = false;
+ // Map a Gecko-internal pointer-lock error string to the DOMException defined in
+ // the spec, https://w3c.github.io/pointerlock/#dom-element-requestpointerlock.
+ static void RejectPromiseForError(Promise* aPromise, const char* aError) {
+-  MOZ_ASSERT(aPromise);
++  if (!aPromise) {
++    return;
++  }
+   MOZ_ASSERT(aError);
+ 
+   if (!strcmp(aError, "PointerLockDeniedDisabled")) {
+@@ -254,7 +256,6 @@ void PointerLockManager::RequestLock(Element* aElement,
+                                      const PointerLockOptions& aOptions,
+                                      CallerType aCallerType,
+                                      Promise* aPromise) {
+-  MOZ_ASSERT(aPromise);
+   NS_ASSERTION(aElement,
+                "Must pass non-null element to PointerLockManager::RequestLock");
+ 
+@@ -271,7 +272,9 @@ void PointerLockManager::RequestLock(Element* aElement,
+   if (aElement == pointerLockedElement &&
+       sIsLockUnadjustedMovement == aOptions.mUnadjustedMovement) {
+     DispatchPointerLockChange(doc);
+-    aPromise->MaybeResolveWithUndefined();
++    if (aPromise) {
++      aPromise->MaybeResolveWithUndefined();
++    }
+     return;
+   }
+ 
+@@ -607,7 +610,9 @@ PointerLockManager::PointerLockRequest::Run() {
+     if (element == pointerLockedElement &&
+         sIsLockUnadjustedMovement == mUnadjustedMovement) {
+       DispatchPointerLockChange(document);
+-      promise->MaybeResolveWithUndefined();
++      if (promise) {
++        promise->MaybeResolveWithUndefined();
++      }
+       return NS_OK;
+     }
+     // Note, we must bypass focus change, so pass true as the last parameter!
+@@ -633,7 +638,9 @@ PointerLockManager::PointerLockRequest::Run() {
+       } else {
+         DispatchPointerLockChange(document);
+       }
+-      promise->MaybeResolveWithUndefined();
++      if (promise) {
++        promise->MaybeResolveWithUndefined();
++      }
+       return NS_OK;
+     }
+   }
+@@ -699,7 +706,9 @@ PointerLockManager::PointerLockRequest::Run() {
+             return;
+           }
+ 
+-          promise->MaybeResolveWithUndefined();
++          if (promise) {
++            promise->MaybeResolveWithUndefined();
++          }
+         },
+         [doc, promise](mozilla::ipc::ResponseRejectReason) {
+           // IPC layer error
+@@ -708,7 +717,9 @@ PointerLockManager::PointerLockRequest::Run() {
+         });
+   } else {
+     if (StartSetPointerLock(element, document, mUnadjustedMovement)) {
+-      promise->MaybeResolveWithUndefined();
++      if (promise) {
++        promise->MaybeResolveWithUndefined();
++      }
+     } else {
+       FailWith(document, promise, "PointerLockDeniedFailedToLock");
+     }
+diff --git a/dom/media/webaudio/AudioContext.cpp b/dom/media/webaudio/AudioContext.cpp
+index e32a5a1760..8121588296 100644
+--- a/dom/media/webaudio/AudioContext.cpp
++++ b/dom/media/webaudio/AudioContext.cpp
+@@ -298,6 +298,35 @@ already_AddRefed<AudioContext> AudioContext::Constructor(
+   return object.forget();
+ }
+ 
++/* static */
++already_AddRefed<AudioContext> AudioContext::CreateNative(
++    nsPIDOMWindowInner* aWindow) {
++  if (!aWindow) {
++    return nullptr;
++  }
++  RefPtr<AudioContext> object = new AudioContext(
++      aWindow, false, 2, 0, MediaTrackGraph::REQUEST_DEFAULT_SAMPLE_RATE);
++  RegisterWeakMemoryReporter(object);
++  return object.forget();
++}
++
++void AudioContext::ResumeNative() {
++  if (mIsOffline || mCloseCalled || mIsShutDown) {
++    return;
++  }
++  mSuspendedByContent = false;
++  ResumeInternal();
++}
++
++void AudioContext::SuspendNative() {
++  if (mIsOffline || mCloseCalled || mIsShutDown) {
++    return;
++  }
++  mSuspendedByContent = true;
++  mSuspendedByMediaControl = false;
++  SuspendInternal(nullptr, AudioContextOperationFlags::SendStateChange);
++}
++
+ /* static */
+ already_AddRefed<AudioContext> AudioContext::Constructor(
+     const GlobalObject& aGlobal, const OfflineAudioContextOptions& aOptions,
+diff --git a/dom/media/webaudio/AudioContext.h b/dom/media/webaudio/AudioContext.h
+index 0d83bbf342..eb1af71baf 100644
+--- a/dom/media/webaudio/AudioContext.h
++++ b/dom/media/webaudio/AudioContext.h
+@@ -159,6 +159,10 @@ class AudioContext final : public DOMEventTargetHelper,
+   static already_AddRefed<AudioContext> Constructor(
+       const GlobalObject& aGlobal, const AudioContextOptions& aOptions,
+       ErrorResult& aRv);
++  static already_AddRefed<AudioContext> CreateNative(
++      nsPIDOMWindowInner* aWindow);
++  void ResumeNative();
++  void SuspendNative();
+ 
+   // Constructor for offline AudioContext with options object
+   static already_AddRefed<AudioContext> Constructor(
 diff --git a/dom/webgpu/Adapter.cpp b/dom/webgpu/Adapter.cpp
 index 470af7c97c..7c707793bf 100644
 --- a/dom/webgpu/Adapter.cpp

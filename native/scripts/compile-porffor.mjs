@@ -76,6 +76,9 @@ async function main() {
     bundle: true,
     format: 'esm',
     target: 'es2022',
+    define: {
+      'import.meta.url': '"about:webgpu-doom"',
+    },
     inject: opts.inject.map((p) => path.resolve(p)),
     outfile: bundlePath,
     logLevel: 'info',

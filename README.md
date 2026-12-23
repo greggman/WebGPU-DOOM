@@ -239,6 +239,20 @@ If you own a legal copy of **The Ultimate DOOM** (`DOOM.WAD` from Steam, GOG, or
 3. All four episodes (*Knee-Deep in the Dead*, *The Shores of Hell*, *Inferno*, *Thy Flesh Consumed*), the updated E1M1 courtyard switch, `SKY2`–`SKY4`, Episode 2–4 monsters/weapons/boss triggers (`E2M8`, `E3M8`, `E4M6`, `E4M8`), intermissions, finales, music, and `DEMO4` unlock automatically. Any Episode 2–4 texture not covered by a Shareware-only Render Pack falls back cleanly to original WAD textures / neutral PBR materials.
 4. You can also drop a `.wad` **PWAD** to overlay custom maps on top of your active IWAD, or click **Reset to Shareware** inside the WAD menu (or visit `?wad=shareware`) at any time to return to the bundled `doom1.wad`.
 
+## Native Zero-JS Build (Porffor + Gecko)
+
+WebGPU-DOOM's unchanged `src/main.ts` TypeScript application can also be compiled ahead-of-time via **Porffor** to native ARM64 machine code (`libwebgpu_doom_porf.a`) and statically linked directly into **Gecko**'s native C++ DOM, Metal WebGPU, Event, Storage, and Web Audio subsystems at `about:webgpu-doom` with **zero JavaScript engine execution** (`js_eval_count=0`):
+
+```bash
+# Build full WebGPU-DOOM natively into Gecko (about:webgpu-doom)
+npm run build:native
+
+# Or build the minimal WebGPU triangle PoC target
+npm run build:native:triangle
+```
+
+See [docs/native-porffor-gecko.md](docs/native-porffor-gecko.md) and [native/README.md](native/README.md) for architecture details, reproducible Gecko & Porffor patches, verification harnesses (`verify-gecko-doom.mjs` / `verify-gecko-triangle.mjs`), and the SpiderMonkey pruning boundary.
+
 # [LICENSE](LICENSE.md)
 
 ## Footnotes:

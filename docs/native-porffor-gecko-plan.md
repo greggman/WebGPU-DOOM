@@ -1,7 +1,7 @@
 # Native Porffor + Gecko (Zero-JS) Engineering Blueprint
 
-> **Status:** Stage 1 (Toolchain & Audit) **complete**; Stage 2 (`about:webgpu-doom` native WebGPU triangle PoC, Card #59) **complete & verified end-to-end on Apple Silicon macOS arm64**.
-> **Next Stage:** Stage 3 (full native WebGPU-DOOM + upstream PR, Card #60).
+> **Status:** Stage 1 (Toolchain & Audit), Stage 2 (`about:webgpu-doom` native WebGPU triangle PoC, Card #59), and **Stage 3 (full unchanged `src/main.ts` WebGPU-DOOM running natively at `about:webgpu-doom` with `js_eval_count=0`, Card #60)** are **all complete & verified end-to-end on Apple Silicon macOS arm64**.
+> **User & Developer Guide:** See [docs/native-porffor-gecko.md](native-porffor-gecko.md) for final Stage 3 build commands (`npm run build:native` / `npm run build:native:triangle`), verification proofs, and honest scope boundaries.
 
 ## 1. Executive Summary & Architectural Goal
 

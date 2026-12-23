@@ -17,3 +17,9 @@ test-results/
 *.pdb
 *.ilk
 /.claude
+# Native Porffor + Gecko build outputs (never commit compiled C, objects, archives, or objdirs)
+native/build/
+native/.cache/
+*.o
+*.a
+obj-*/

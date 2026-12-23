@@ -1,0 +1,44 @@
+# Verified mozconfig template for Native Porffor + Gecko (Zero-JS) builds
+# Tested with ./mach configure on macOS arm64 (Apple Silicon) against
+# ~/src/mozilla-firefox+firefox @ 502de44288 (Clang 23.1.8, lld, Rust 1.100.1, Python 3.14.3).
+#
+# Usage:
+#   cp native/mozconfig.template ~/src/mozilla-firefox+firefox/mozconfig.webgpu-doom
+#   export PATH="$HOME/.cargo/bin:$PATH"
+#   export MOZCONFIG="$HOME/src/mozilla-firefox+firefox/mozconfig.webgpu-doom"
+#   cd ~/src/mozilla-firefox+firefox && ./mach configure && ./mach build
+
+mk_add_options MOZ_OBJDIR=@TOPSRCDIR@/obj-webgpu-doom
+
+# Desktop Gecko shell (required for Cocoa NSWindow, WebRender, and GPU process / WebGPU IPC)
+ac_add_options --enable-application=browser
+
+# Fast, compact non-debug build (saves >20 GiB disk vs debug builds and enables -Wl,-dead_strip)
+ac_add_options --enable-optimize
+ac_add_options --disable-debug
+ac_add_options --disable-debug-symbols
+ac_add_options --disable-tests
+
+# SpiderMonkey compile-time pruning (Tier 2):
+# Sets JS_CODEGEN_NONE=1, stripping IonMonkey, Warp, Baseline Compiler/Interpreter codegen,
+# MacroAssembler, and Wasm JITs completely from libjs_static.
+# (Zero JS execution on about:webgpu-doom is additionally enforced at runtime via
+# Document::IsNativeWebGPUDoomMode() + MOZ_RELEASE_ASSERT in ScriptLoader.)
+ac_add_options --disable-jit
+
+# Prune unneeded Firefox subsystems to shrink compile time, link time, and binary footprint
+ac_add_options --disable-crashreporter
+ac_add_options --disable-updater
+ac_add_options --disable-webspeech
+ac_add_options --disable-jxl
+ac_add_options --disable-parental-controls
+ac_add_options --disable-accessibility
+ac_add_options --disable-necko-wifi
+ac_add_options --disable-webrtc
+
+# macOS SDK >= 27.2 required by build/moz.configure/toolchain.configure (mac_sdk_min_version).
+# Mozilla's bootstrapped clang 23.1.8 + lld handles MacOSX27.2.sdk cleanly (unlike Xcode 26.2 ld).
+ac_add_options --with-macos-sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX27.2.sdk
+
+# Use Mozilla's bootstrapped sccache for fast incremental C/C++/Rust rebuilds in Stages 2 & 3
+ac_add_options --with-ccache=/Users/peaj/.mozbuild/sccache/sccache

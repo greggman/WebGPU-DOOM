@@ -16,9 +16,11 @@ See [docs/native-porffor-gecko.md](../docs/native-porffor-gecko.md) for the comp
 | `triangle/about-index.html`, `triangle/index.html`, `triangle/style.css` | `about:webgpu-doom` and standard-browser parity harnesses for `triangle/main.ts` | Verified (Stage 2–3) |
 | `scripts/porffor-loader.mjs` | Node 25 ESM loader hook for Porffor's `with { type: 'text' }` imports | Verified (Stage 1–3) |
 | `scripts/compile-porffor.mjs` | `esbuild --inject` + Porffor AOT C + parallel Clang `.a` archive driver | Verified (Stage 1–3) |
+| `scripts/configure-nightly-app.sh` | Post-build macOS `Nightly.app` configurator: sets isolated `MOZ_APP_DATA`/`MOZ_LOCAL_APP_DATA` in `Info.plist` `LSEnvironment` (avoiding macOS `com.apple.macl` TCC `EPERM` on `~/Library/Application Support/Firefox`) and sets `about:webgpu-doom` as default startup page | Verified (Stage 3) |
 | `scripts/verify-gecko-doom.mjs` | Automated Stage 3 end-to-end interactive gameplay, DOM Controls, audio, localStorage & zero-JS verifier (22 checks) | Verified (Stage 3) |
 | `scripts/verify-gecko-triangle.mjs` | Automated Stage 2 WebGPU triangle & zero-JS verifier (11 checks) | Verified (Stage 2–3) |
-| `build-gecko.sh` | Single-command reproducible build script (`--target doom` [default] or `--target triangle`) | Verified (Stage 2–3) |
+| `build-gecko.sh` | Single-command reproducible build script (`--target doom` [default] or `--target triangle`); runs `configure-nightly-app.sh` post-build | Verified (Stage 2–3) |
+| `launch-gecko.sh` | Clean CLI launcher (`npm run start:native`) that starts `Nightly.app` directly at `about:webgpu-doom` with an isolated WebGPU-DOOM profile | Verified (Stage 3) |
 | `porffor-patches/0001-embed-dylib-mode.patch` | Allows linking Porffor static archives into macOS `XUL` dylib without `_mh_execute_header` | Verified (Stage 1–3) |
 | `gecko-patches/0001-about-webgpu-doom-zero-js-mode.patch` | Registers `about:webgpu-doom` (no `ALLOW_SCRIPT`), blocks `<script>` execution, enables native `<canvas>` frame construction, hooks `ScriptLoader::DeferCheckpointReached()`, packages `webgpu-doom/{index.html,style.css,doom1.wad}` | Verified (Stage 3) |
 | `gecko-patches/0002-webgpu-native-cpp-entrypoints.patch` | Zero-`JSContext*` / zero-`dom::Promise` native C++ entrypoints for `mozilla::webgpu::*`, `mozilla::dom::AudioContext`, and `PointerLockManager` | Verified (Stage 3) |
@@ -39,11 +41,14 @@ Build full native WebGPU-DOOM (`src/main.ts` -> Porffor AOT C -> `libwebgpu_doom
 npm run build:native
 ```
 
-Launch the built native Gecko binary directly at `about:webgpu-doom`:
+Launch the built native Gecko app directly at `about:webgpu-doom` (isolated profile under `~/Library/Application Support/WebGPU-DOOM`):
 
 ```sh
-~/src/mozilla-firefox+firefox/obj-webgpu-doom/dist/Nightly.app/Contents/MacOS/firefox \
-  --no-remote -profile /tmp/feat-native-porffor-gecko/profile about:webgpu-doom
+# Double-click Nightly.app in Finder, or open via LaunchServices:
+open ~/src/mozilla-firefox+firefox/obj-webgpu-doom/dist/Nightly.app
+
+# Or launch directly from the terminal:
+npm run start:native
 ```
 
 Run automated end-to-end verification (full native DOOM gameplay + zero-JS assertions):

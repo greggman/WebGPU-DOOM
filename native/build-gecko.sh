@@ -143,8 +143,16 @@ fi
 echo "[build-gecko] Running ./mach build..."
 ./mach build
 
-APP_BIN="$GECKO_DIR/obj-webgpu-doom/dist/Nightly.app/Contents/MacOS/firefox"
+APP_BUNDLE="$GECKO_DIR/obj-webgpu-doom/dist/Nightly.app"
+APP_BIN="$APP_BUNDLE/Contents/MacOS/firefox"
+
+# 6. Configure macOS Nightly.app for clean double-click launch directly into
+#    about:webgpu-doom with an isolated profile outside TCC-protected Firefox data
+if [[ -d "$APP_BUNDLE" && -x "$REPO_ROOT/native/scripts/configure-nightly-app.sh" ]]; then
+  "$REPO_ROOT/native/scripts/configure-nightly-app.sh" "$APP_BUNDLE"
+fi
+
 echo "[build-gecko] Build complete!"
-echo "[build-gecko] Native binary: $APP_BIN"
-echo "[build-gecko] Launch command:"
-echo "  \"$APP_BIN\" --no-remote -profile /tmp/feat-native-porffor-gecko/profile about:webgpu-doom"
+echo "[build-gecko] Native app bundle: $APP_BUNDLE (double-click in Finder or run: open \"$APP_BUNDLE\")"
+echo "[build-gecko] Native binary:     $APP_BIN"
+echo "[build-gecko] Terminal launch:   npm run start:native"

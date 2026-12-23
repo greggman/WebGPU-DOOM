@@ -394,6 +394,52 @@ interface OutdoorTri {
   ceilY: number;
 }
 
+const isSkySector = (map: DoomMap, secIdx: number): boolean => map.sectors[secIdx]?.ceilingPic === 'F_SKY1';
+
+/**
+ * Linedefs separating outdoor (F_SKY1) space from indoor space or solid wall, as flat
+ * [x1, y1, x2, y2] map-space segments. Any path between an outdoor and an indoor point
+ * must cross one of these.
+ */
+export function outdoorBoundarySegments(map: DoomMap): Float64Array {
+  const out: number[] = [];
+  for (const ld of map.lineDefs) {
+    const front = map.sideDefs[ld.sideNum[0]]?.sector ?? -1;
+    const back = ld.sideNum[1] >= 0 ? (map.sideDefs[ld.sideNum[1]]?.sector ?? -1) : -1;
+    const frontSky = front >= 0 && isSkySector(map, front);
+    const backSky = back >= 0 && isSkySector(map, back);
+    if (frontSky === backSky && back >= 0) continue; // both outdoor or both indoor
+    if (!frontSky && !backSky) continue;             // one-sided indoor wall
+    const a = map.vertexes[ld.v1], b = map.vertexes[ld.v2];
+    out.push(a.x, a.y, b.x, b.y);
+  }
+  return new Float64Array(out);
+}
+
+/** Euclidean distance from (x, y) to the nearest segment of `segs` (Infinity when empty). */
+export function distanceToSegments(segs: Float64Array, x: number, y: number): number {
+  let best = Infinity;
+  for (let i = 0; i < segs.length; i += 4) {
+    const ax = segs[i], ay = segs[i + 1], bx = segs[i + 2], by = segs[i + 3];
+    const ex = bx - ax, ey = by - ay;
+    const len2 = ex * ex + ey * ey;
+    const t = len2 > 0 ? Math.max(0, Math.min(1, ((x - ax) * ex + (y - ay) * ey) / len2)) : 0;
+    const dx = ax + t * ex - x, dy = ay + t * ey - y;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < best) best = d2;
+  }
+  return Math.sqrt(best);
+}
+
+/**
+ * Largest horizontal distance a flake's billboard can reach from its base point:
+ * x and z sway independently (up to sway on each axis, so sway*sqrt2 diagonally),
+ * and the camera-facing quad extends up to size on both its right and up axes.
+ */
+export function snowflakeMaxReach(sway: number, size: number): number {
+  return Math.SQRT2 * (sway + size);
+}
+
 /**
  * Extract 3D falling snowflake emitters strictly confined to outdoor F_SKY1 sectors.
  * Every snowflake's base point and full horizontal sway envelope are verified against the
@@ -453,8 +499,9 @@ export function extractChristmasSnow(map: DoomMap, cells: readonly Poly[][]): Ch
 
   const isOutdoorPoint = (mx: number, my: number): boolean => {
     const s = mapSectorAtPoint(map, mx, my);
-    return s >= 0 && map.sectors[s]?.ceilingPic === 'F_SKY1';
+    return s >= 0 && isSkySector(map, s);
   };
+  const boundary = outdoorBoundarySegments(map);
 
   let attempts = 0;
   const maxAttempts = targetCount * 4;
@@ -479,25 +526,19 @@ export function extractChristmasSnow(map: DoomMap, cells: readonly Poly[][]): Ch
 
     if (!isOutdoorPoint(mx, my)) continue;
 
-    // Verify full sway envelope stays strictly inside F_SKY1 sectors; shrink sway near indoor borders
     let sway = 3.0 + rng() * 6.5;
-    const checkEnvelope = (amp: number): boolean =>
-      isOutdoorPoint(mx + amp, my) &&
-      isOutdoorPoint(mx - amp, my) &&
-      isOutdoorPoint(mx, my + amp) &&
-      isOutdoorPoint(mx, my - amp);
-
-    if (!checkEnvelope(sway)) {
-      sway = 2.0;
-      if (!checkEnvelope(sway)) {
-        sway = 0.0;
-      }
-    }
-
     const spanH = Math.max(16, tri.ceilY - tri.floorY);
     const phase = rng();
     const speed = 22 + rng() * 24;
     const size = 2.2 + rng() * 2.6;
+
+    // The whole animated billboard must stay outdoors. A disk around an outdoor point
+    // that touches no outdoor/indoor boundary line is entirely outdoors, so cap the sway
+    // so the flake's full reach (diagonal sway + quad extent) fits inside that disk.
+    const clearance = distanceToSegments(boundary, mx, my);
+    const maxSway = (clearance - 0.25) / Math.SQRT2 - size; // 0.25u margin absorbs float32 storage rounding
+    if (maxSway < 0) continue; // too close to an indoor edge for even a still flake
+    sway = Math.min(sway, maxSway);
     const wz = mapYToWorldZ(my);
 
     insts.push(mx, tri.floorY, wz, spanH, phase, speed, size, sway);
@@ -669,7 +710,7 @@ fn vs(in : Inst) -> VsOut {
 
   let world = vec3f(x, y, z) + u.camRight.xyz * (c.x * sz) + u.camUp.xyz * (c.y * sz);
   let clip = u.mvp * vec4f(world, 1.0);
-  let topFade = smoothstep(1.0, 0.90, frac);
+  let topFade = 1.0 - smoothstep(0.90, 1.0, frac);
   let botFade = smoothstep(0.0, 0.08, frac);
 
   var out : VsOut;
@@ -698,7 +739,7 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
   let ang = atan2(q.y, q.x);
   let star = 0.5 + 0.5 * cos(ang * 6.0);
   let edge = mix(0.42, 0.94, pow(star, 2.4));
-  let crystal = smoothstep(edge, edge * 0.35, r);
+  let crystal = 1.0 - smoothstep(edge * 0.35, edge, r);
   let core = exp(-r * r * 3.8);
   let mask = clamp(crystal * 0.72 + core * 0.55, 0.0, 1.0);
   if (mask < 0.08) { discard; }
@@ -804,7 +845,7 @@ void main() {
   vec4 clip = u_mvp * vec4(world, 1.0);
   gl_Position = clip;
   v_uv = c;
-  v_fade = smoothstep(1.0, 0.90, frac) * smoothstep(0.0, 0.08, frac);
+  v_fade = (1.0 - smoothstep(0.90, 1.0, frac)) * smoothstep(0.0, 0.08, frac);
   v_spin = u_time * 0.9 + phase * 6.2831853;
   v_depth = clip.w;
 }`;
@@ -828,7 +869,7 @@ void main() {
   float ang = atan(q.y, q.x);
   float star = 0.5 + 0.5 * cos(ang * 6.0);
   float edge = mix(0.42, 0.94, pow(star, 2.4));
-  float crystal = smoothstep(edge, edge * 0.35, r);
+  float crystal = 1.0 - smoothstep(edge * 0.35, edge, r);
   float core = exp(-r * r * 3.8);
   float mask = clamp(crystal * 0.72 + core * 0.55, 0.0, 1.0);
   if (mask < 0.08) discard;

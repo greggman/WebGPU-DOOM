@@ -72,12 +72,18 @@ import {
   GLSL_CHRISTMAS_HALO_FS,
   GLSL_CHRISTMAS_SNOW_FS,
   GLSL_CHRISTMAS_WIRE_FS,
+  GLSL_CHRISTMAS_WIRE_VS,
+  GLSL_CHRISTMAS_HALO_VS,
+  GLSL_CHRISTMAS_SNOW_VS,
   WGSL_CHRISTMAS_HALO_SHADER,
   WGSL_CHRISTMAS_SNOW_SHADER,
   WGSL_CHRISTMAS_WIRE_SHADER,
   evalBulbTwinkle,
+  distanceToSegments,
   evalSnowflakePos,
   extractChristmasSnow,
+  outdoorBoundarySegments,
+  snowflakeMaxReach,
   extractChristmasWallLights,
   mapSectorAtPoint,
 } from '../src/christmas.js';
@@ -571,6 +577,7 @@ test('extractChristmasSnow confines 100% of snowflakes and their full sway envel
     const map = loadMap(wad, mapName);
     const cells = buildSubsectorPolys(map);
     const snow = extractChristmasSnow(map, cells);
+    const boundary = outdoorBoundarySegments(map);
 
     assert.ok(snow.outdoorSectorCount > 0, `${mapName} has outdoor F_SKY1 sectors`);
     assert.ok(snow.count >= 360 && snow.count <= 2200, `${mapName} snowflake count (${snow.count}) in expected range`);
@@ -593,9 +600,22 @@ test('extractChristmasSnow confines 100% of snowflakes and their full sway envel
       const baseSec = mapSectorAtPoint(map, mx, my);
       assert.equal(map.sectors[baseSec]?.ceilingPic, 'F_SKY1', `${mapName} flake #${i} base must be in F_SKY1`);
 
-      for (const [dx, dy] of [[sway, 0], [-sway, 0], [0, sway], [0, -sway]]) {
-        const s = mapSectorAtPoint(map, mx + dx, my + dy);
-        assert.equal(map.sectors[s]?.ceilingPic, 'F_SKY1', `${mapName} flake #${i} sway edge must stay in F_SKY1`);
+      // Exact: the flake's whole reach (diagonal sway + billboard extent) clears every
+      // outdoor/indoor boundary line, so no animated position can cross indoors.
+      const clearance = distanceToSegments(boundary, mx, my);
+      assert.ok(clearance + 1e-6 >= snowflakeMaxReach(sway, size),
+        `${mapName} flake #${i} reach ${snowflakeMaxReach(sway, size).toFixed(2)} exceeds boundary clearance ${clearance.toFixed(2)}`);
+
+      // Animated: sample the real sway path (x and z move together, reaching the diagonals)
+      // and the billboard's corners at each sample.
+      for (let k = 0; k < 64; k++) {
+        const pos = evalSnowflakePos(mx, floorY, wz, spanH, phase, speed, sway, k * 0.37);
+        for (const [ox, oz] of [[0, 0], [size, size], [size, -size], [-size, size], [-size, -size]]) {
+          const s = mapSectorAtPoint(map, pos.x + ox, -(pos.z + oz));
+          if (map.sectors[s]?.ceilingPic !== 'F_SKY1') {
+            assert.fail(`${mapName} flake #${i} at t=${(k * 0.37).toFixed(2)} reaches indoor sector ${s}`);
+          }
+        }
       }
 
       // Check vertical & fade bounds across multiple animation timestamps
@@ -667,6 +687,20 @@ test('extractChristmasWallLights builds hanging catenary strands, skips doors/sw
     assert.ok(GLSL_CHRISTMAS_WIRE_FS(gb).includes('void main'));
     assert.ok(GLSL_CHRISTMAS_HALO_FS(gb).includes('void main'));
     assert.ok(GLSL_CHRISTMAS_SNOW_FS(gb).includes('void main'));
+    // smoothstep(e0, e1, x) is undefined when e0 >= e1 in both GLSL ES and WGSL.
+    const shaders = [
+      WGSL_CHRISTMAS_WIRE_SHADER(gb), WGSL_CHRISTMAS_HALO_SHADER(gb), WGSL_CHRISTMAS_SNOW_SHADER(gb),
+      GLSL_CHRISTMAS_WIRE_VS, GLSL_CHRISTMAS_HALO_VS, GLSL_CHRISTMAS_SNOW_VS,
+      GLSL_CHRISTMAS_WIRE_FS(gb), GLSL_CHRISTMAS_HALO_FS(gb), GLSL_CHRISTMAS_SNOW_FS(gb),
+    ];
+    for (const src of shaders) {
+      for (const m of src.matchAll(/smoothstep\(\s*([^,()]+?)\s*,\s*([^,()]+?)\s*,/g)) {
+        const [e0, e1] = [m[1], m[2]];
+        const lit = (v: string): number | null => (/^[0-9.]+$/.test(v) ? Number(v) : null);
+        assert.ok(!(lit(e0) !== null && lit(e1) !== null && lit(e0)! >= lit(e1)!), `descending smoothstep edges: ${m[0]}`);
+        assert.ok(!(e1 === `${e0} * 0.35` || e1.startsWith(`${e0} *`)), `descending smoothstep edges: ${m[0]}`);
+      }
+    }
   }
 });
 

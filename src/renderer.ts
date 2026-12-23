@@ -158,13 +158,18 @@ export interface Renderer {
   /** Upload (or clear) the dynamically rendered DOOM-styled holiday menu greeting canvas. */
   setHolidayBanner?(canvas: HTMLCanvasElement | null, nearestFilter?: boolean): void;
 
-  /** Draw 3D Christmas wall string lights & outdoor F_SKY1 falling snow (no-op when disabled). */
+  /**
+   * Draw 3D Christmas wall string lights & outdoor F_SKY1 falling snow (no-op when disabled).
+   * `phase` 'opaque' draws the depth-writing garlands and bulb cores; call it before
+   * drawSprites so Spectre refraction captures them. 'translucent' draws the halos and
+   * snow afterwards. Omitted = both.
+   */
   drawChristmasEffects?(
     mvp: Float32Array,
     cameraRight: readonly number[],
     cameraUp: readonly number[],
     timeSec: number,
-    opts?: { wallLights?: boolean; outdoorSnow?: boolean; retroStyle?: boolean },
+    opts?: { wallLights?: boolean; outdoorSnow?: boolean; retroStyle?: boolean; phase?: 'opaque' | 'translucent' },
   ): void;
 
   /** Atlas layer for a sprite lump name, or undefined if absent. */

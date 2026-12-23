@@ -1332,16 +1332,19 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
         if (!devMagenta) {
           renderer.drawSky(drawMvp, right, up, fwd, drawTanHalfX, drawTanHalfY, cur.geo.skyLayer, pal);
         }
-        if (opaqueCount + fuzzCount > 0) renderer.drawSprites(instances, opaqueCount, fuzzCount, right, P_LevelTime());
-
         // Christmas Render Packs: 3D hanging wall light strands + outdoor F_SKY1 snowfall.
-        if (isChristmasRenderPack(renderPacks.activePack) && renderer.drawChristmasEffects) {
-          renderer.drawChristmasEffects(drawMvp, right, up, now * 0.001, {
-            wallLights: renderPacks.activePack.holiday?.wallLights ?? true,
-            outdoorSnow: renderPacks.activePack.holiday?.outdoorSnow ?? true,
-            retroStyle: renderPacks.activePack.holiday?.retroStyle ?? false,
-          });
-        }
+        // The opaque garlands go before sprites so Spectres refract (and occlude) them;
+        // translucent halos and snow go after.
+        const holiday = isChristmasRenderPack(renderPacks.activePack) && renderer.drawChristmasEffects
+          ? {
+              wallLights: renderPacks.activePack.holiday?.wallLights ?? true,
+              outdoorSnow: renderPacks.activePack.holiday?.outdoorSnow ?? true,
+              retroStyle: renderPacks.activePack.holiday?.retroStyle ?? false,
+            }
+          : null;
+        if (holiday) renderer.drawChristmasEffects!(drawMvp, right, up, now * 0.001, { ...holiday, phase: 'opaque' });
+        if (opaqueCount + fuzzCount > 0) renderer.drawSprites(instances, opaqueCount, fuzzCount, right, P_LevelTime());
+        if (holiday) renderer.drawChristmasEffects!(drawMvp, right, up, now * 0.001, { ...holiday, phase: 'translucent' });
 
         // The player's weapon: both overlays (gun, then flash) at their psprite
         // position with vanilla's -16 status-bar offset, STBAR clipping,

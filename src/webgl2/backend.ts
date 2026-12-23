@@ -63,6 +63,7 @@ import {
   GLSL_CHRISTMAS_SNOW_VS,
   GLSL_CHRISTMAS_WIRE_FS,
   GLSL_CHRISTMAS_WIRE_VS,
+  type ChristmasLevelData,
 } from '../christmas.js';
 import { HOLIDAY_BANNER_PATCH_NAME, createHolidayBannerPlaceholderPatch } from '../christmas-greeting.js';
 
@@ -1412,6 +1413,32 @@ export function createWebGL2Backend(
   const christmasSnowVao = gl.createVertexArray()!;
   const christmasSnowVbo = gl.createBuffer()!;
   let christmasSnowCount = 0;
+  // The level whose Christmas buffers are still to be uploaded (lazily, on the first
+  // Christmas draw), so non-seasonal packs never generate or upload them.
+  let christmasPending: { readonly christmas: ChristmasLevelData } | null = null;
+
+  function uploadChristmasBuffers(data: ChristmasLevelData): void {
+    christmasWireCount = data.wallLights.wireVertexCount;
+    gl.bindVertexArray(christmasWireVao); gl.bindBuffer(gl.ARRAY_BUFFER, christmasWireVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, data.wallLights.wireVertices, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, CHRISTMAS_WIRE_STRIDE, 0);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, CHRISTMAS_WIRE_STRIDE, 12);
+    gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 1, gl.FLOAT, false, CHRISTMAS_WIRE_STRIDE, 24);
+    gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 1, gl.FLOAT, false, CHRISTMAS_WIRE_STRIDE, 28);
+
+    christmasHaloCount = data.wallLights.haloCount;
+    gl.bindVertexArray(christmasHaloVao); gl.bindBuffer(gl.ARRAY_BUFFER, christmasHaloVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, data.wallLights.haloInstances, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribDivisor(0, 1); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, CHRISTMAS_HALO_STRIDE, 0);
+    gl.enableVertexAttribArray(1); gl.vertexAttribDivisor(1, 1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, CHRISTMAS_HALO_STRIDE, 16);
+
+    christmasSnowCount = data.snow.count;
+    gl.bindVertexArray(christmasSnowVao); gl.bindBuffer(gl.ARRAY_BUFFER, christmasSnowVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, data.snow.instances, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribDivisor(0, 1); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, CHRISTMAS_SNOW_STRIDE, 0);
+    gl.enableVertexAttribArray(1); gl.vertexAttribDivisor(1, 1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, CHRISTMAS_SNOW_STRIDE, 16);
+    gl.bindVertexArray(null);
+  }
 
   function makeColorTex(internal: number, format: number, type: number, filter: number = gl.LINEAR): WebGLTexture {
     const t = gl.createTexture()!;
@@ -1542,14 +1569,20 @@ export function createWebGL2Backend(
       const showLights = opts?.wallLights ?? true;
       const showSnow = opts?.outdoorSnow ?? true;
       const retro = opts?.retroStyle ?? christmasRetro;
+      const opaque = opts?.phase !== 'translucent';
+      const translucent = opts?.phase !== 'opaque';
       if (!showLights && !showSnow) return;
+      if (christmasPending) {
+        uploadChristmasBuffers(christmasPending.christmas);
+        christmasPending = null;
+      }
 
       gl.viewport(vpX, height - vpY - vpH, vpW, vpH);
       gl.enable(gl.DEPTH_TEST);
       gl.depthFunc(gl.LESS);
       gl.disable(gl.CULL_FACE);
 
-      if (showLights && christmasWireCount > 0) {
+      if (opaque && showLights && christmasWireCount > 0) {
         gl.depthMask(true);
         gl.disable(gl.BLEND);
         gl.useProgram(christmasWireProg);
@@ -1576,7 +1609,7 @@ export function createWebGL2Backend(
         gl.depthMask(true);
       };
 
-      if (showLights && christmasHaloCount > 0) {
+      if (translucent && showLights && christmasHaloCount > 0) {
         beginTransparentPass(true);
         gl.useProgram(christmasHaloProg);
         gl.uniformMatrix4fv(U(christmasHaloProg, 'u_mvp'), false, mvp);
@@ -1589,7 +1622,7 @@ export function createWebGL2Backend(
         endTransparentPass();
       }
 
-      if (showSnow && christmasSnowCount > 0) {
+      if (translucent && showSnow && christmasSnowCount > 0) {
         beginTransparentPass(false);
         gl.useProgram(christmasSnowProg);
         gl.uniformMatrix4fv(U(christmasSnowProg, 'u_mvp'), false, mvp);
@@ -1652,27 +1685,9 @@ export function createWebGL2Backend(
           if (ok) void loadWorldPbrForCurrentLevel(requestedPbrCache, gen);
         });
       }
-      // Upload Christmas 3D wall light strands + outdoor snow buffers once per level
-      christmasWireCount = geo.christmas.wallLights.wireVertexCount;
-      gl.bindVertexArray(christmasWireVao); gl.bindBuffer(gl.ARRAY_BUFFER, christmasWireVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, geo.christmas.wallLights.wireVertices, gl.STATIC_DRAW);
-      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, CHRISTMAS_WIRE_STRIDE, 0);
-      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, CHRISTMAS_WIRE_STRIDE, 12);
-      gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 1, gl.FLOAT, false, CHRISTMAS_WIRE_STRIDE, 24);
-      gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 1, gl.FLOAT, false, CHRISTMAS_WIRE_STRIDE, 28);
-
-      christmasHaloCount = geo.christmas.wallLights.haloCount;
-      gl.bindVertexArray(christmasHaloVao); gl.bindBuffer(gl.ARRAY_BUFFER, christmasHaloVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, geo.christmas.wallLights.haloInstances, gl.STATIC_DRAW);
-      gl.enableVertexAttribArray(0); gl.vertexAttribDivisor(0, 1); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, CHRISTMAS_HALO_STRIDE, 0);
-      gl.enableVertexAttribArray(1); gl.vertexAttribDivisor(1, 1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, CHRISTMAS_HALO_STRIDE, 16);
-
-      christmasSnowCount = geo.christmas.snow.count;
-      gl.bindVertexArray(christmasSnowVao); gl.bindBuffer(gl.ARRAY_BUFFER, christmasSnowVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, geo.christmas.snow.instances, gl.STATIC_DRAW);
-      gl.enableVertexAttribArray(0); gl.vertexAttribDivisor(0, 1); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, CHRISTMAS_SNOW_STRIDE, 0);
-      gl.enableVertexAttribArray(1); gl.vertexAttribDivisor(1, 1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, CHRISTMAS_SNOW_STRIDE, 16);
-      gl.bindVertexArray(null);
+      // Christmas strands + snow are generated/uploaded on the first Christmas draw.
+      christmasWireCount = christmasHaloCount = christmasSnowCount = 0;
+      christmasPending = geo;
       if (!worldVao) { worldVao = gl.createVertexArray(); worldVbo = gl.createBuffer(); }
       gl.bindVertexArray(worldVao); gl.bindBuffer(gl.ARRAY_BUFFER, worldVbo);
       gl.bufferData(gl.ARRAY_BUFFER, geo.vertices, gl.STATIC_DRAW);

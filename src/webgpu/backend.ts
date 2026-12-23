@@ -45,6 +45,7 @@ import {
   WGSL_CHRISTMAS_HALO_SHADER,
   WGSL_CHRISTMAS_SNOW_SHADER,
   WGSL_CHRISTMAS_WIRE_SHADER,
+  type ChristmasLevelData,
 } from '../christmas.js';
 import { HOLIDAY_BANNER_PATCH_NAME, createHolidayBannerPlaceholderPatch } from '../christmas-greeting.js';
 import { spriteTextures } from '../things.js';
@@ -154,6 +155,8 @@ interface LevelGpu {
   christmasHaloCount: number;
   christmasSnowVbo: GPUBuffer | null;
   christmasSnowCount: number;
+  /** Source of this level's Christmas buffers until they're uploaded on the first Christmas draw. */
+  christmasPending: { readonly christmas: ChristmasLevelData } | null;
 }
 
 export async function createWebGPUBackend(
@@ -1019,6 +1022,22 @@ export async function createWebGPUBackend(
     }
   }
 
+  function makeStaticVbo(label: string, data: Float32Array<ArrayBuffer>): GPUBuffer | null {
+    if (data.byteLength === 0) return null;
+    const b = device.createBuffer({ label, size: data.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(b, 0, data);
+    return b;
+  }
+
+  function uploadChristmasBuffers(cur: LevelGpu, data: ChristmasLevelData): void {
+    cur.christmasWireVbo = makeStaticVbo('christmas-wire-vbo', data.wallLights.wireVertices);
+    cur.christmasWireCount = data.wallLights.wireVertexCount;
+    cur.christmasHaloVbo = makeStaticVbo('christmas-halo-vbo', data.wallLights.haloInstances);
+    cur.christmasHaloCount = data.wallLights.haloCount;
+    cur.christmasSnowVbo = makeStaticVbo('christmas-snow-vbo', data.snow.instances);
+    cur.christmasSnowCount = data.snow.count;
+  }
+
   function setLevel(geo: LevelGeometry, sectorCount: number): void {
     levelGen++;
     if (gpu) {
@@ -1063,15 +1082,6 @@ export async function createWebGPUBackend(
     const worldPbrInfoBuf = makeStorageBuffer('pbr-world-info', createEmptyHdInfo(geo.textures.length));
     const spritePbrInfoBuf = makeStorageBuffer('pbr-sprite-info', buildSpriteInfoForLevel(geo.textures.length, activeSprPbrInfo));
 
-    const makeStaticVbo = (label: string, data: Float32Array<ArrayBuffer>): GPUBuffer | null => {
-      if (data.byteLength === 0) return null;
-      const b = device.createBuffer({ label, size: data.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
-      device.queue.writeBuffer(b, 0, data);
-      return b;
-    };
-    const christmasWireVbo = makeStaticVbo('christmas-wire-vbo', geo.christmas.wallLights.wireVertices);
-    const christmasHaloVbo = makeStaticVbo('christmas-halo-vbo', geo.christmas.wallLights.haloInstances);
-    const christmasSnowVbo = makeStaticVbo('christmas-snow-vbo', geo.christmas.snow.instances);
 
     gpu = {
       atlas, vbo, vboCapacity, count: geo.count,
@@ -1093,12 +1103,14 @@ export async function createWebGPUBackend(
       worldPbr: null,
       worldPbrInfoBuf,
       spritePbrInfoBuf,
-      christmasWireVbo,
-      christmasWireCount: geo.christmas.wallLights.wireVertexCount,
-      christmasHaloVbo,
-      christmasHaloCount: geo.christmas.wallLights.haloCount,
-      christmasSnowVbo,
-      christmasSnowCount: geo.christmas.snow.count,
+      // Christmas strands + snow are generated/uploaded on the first Christmas draw.
+      christmasWireVbo: null,
+      christmasWireCount: 0,
+      christmasHaloVbo: null,
+      christmasHaloCount: 0,
+      christmasSnowVbo: null,
+      christmasSnowCount: 0,
+      christmasPending: geo,
     };
     rebuildLevelBindGroups(gpu);
     const requestedHdCache = upscaledKey ? hdCaches.get(upscaledKey) ?? null : null;
@@ -1213,7 +1225,13 @@ export async function createWebGPUBackend(
       const showLights = opts?.wallLights ?? true;
       const showSnow = opts?.outdoorSnow ?? true;
       const retro = opts?.retroStyle ?? christmasRetro;
+      const opaque = opts?.phase !== 'translucent';
+      const translucent = opts?.phase !== 'opaque';
       if (!showLights && !showSnow) return;
+      if (gpu.christmasPending) {
+        uploadChristmasBuffers(gpu, gpu.christmasPending.christmas);
+        gpu.christmasPending = null;
+      }
 
       christmasUniformScratch.set(mvp, 0);
       christmasUniformScratch[16] = cameraRight[0];
@@ -1233,17 +1251,17 @@ export async function createWebGPUBackend(
       rp.setViewport(vpX, vpY, vpW, vpH, 0, 1);
       rp.setBindGroup(0, christmasBindGroup);
 
-      if (showLights && gpu.christmasWireVbo && gpu.christmasWireCount > 0) {
+      if (opaque && showLights && gpu.christmasWireVbo && gpu.christmasWireCount > 0) {
         rp.setPipeline(christmasWirePipeline);
         rp.setVertexBuffer(0, gpu.christmasWireVbo);
         rp.draw(gpu.christmasWireCount);
       }
-      if (showLights && gpu.christmasHaloVbo && gpu.christmasHaloCount > 0) {
+      if (translucent && showLights && gpu.christmasHaloVbo && gpu.christmasHaloCount > 0) {
         rp.setPipeline(christmasHaloPipeline);
         rp.setVertexBuffer(0, gpu.christmasHaloVbo);
         rp.draw(6, gpu.christmasHaloCount);
       }
-      if (showSnow && gpu.christmasSnowVbo && gpu.christmasSnowCount > 0) {
+      if (translucent && showSnow && gpu.christmasSnowVbo && gpu.christmasSnowCount > 0) {
         rp.setPipeline(christmasSnowPipeline);
         rp.setVertexBuffer(0, gpu.christmasSnowVbo);
         rp.draw(6, gpu.christmasSnowCount);

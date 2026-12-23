@@ -740,6 +740,12 @@ test('extractChristmasWallLights builds hanging catenary strands, skips doors/sw
   // Dynamic PBR lights incorporate Christmas wall strands without mutating playsim RNG
   const level = G_LoadLevel(wad, 'E1M1', 2);
   const geo = buildLevelGeometry(wad, level.map, wallTex, false);
+  // Christmas data is built on first access and cached per map: door/lift rebuilds and
+  // live pack switches reuse the same object instead of regenerating it.
+  assert.strictEqual(geo.christmas, geo.christmas, 'christmas data is cached after first access');
+  assert.strictEqual(buildLevelGeometry(wad, level.map, wallTex, false).christmas, geo.christmas,
+    'geometry rebuilds share the per-map christmas data');
+  assert.ok(geo.christmas.wallLights.haloCount > 0 && geo.christmas.snow.count > 0);
   const posRad = new Float32Array(MAX_PBR_LIGHTS * 4);
   const colInt = new Float32Array(MAX_PBR_LIGHTS * 4);
   const mo = level.player.mo!;

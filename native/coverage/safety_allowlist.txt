@@ -1,0 +1,16 @@
+# Safety allowlist substrings for ClipUnusedFunctionsPass (never clip)
+webgpu_doom
+porf_
+gd_
+__cxx_global_var_init
+_GLOBAL__sub_I_
+MOZ_Crash
+mozalloc_abort
+NS_DebugBreak
+rust_begin_unwind
+rust_panic
+__rust_alloc
+__rust_dealloc
+__rust_realloc
+__cxa_
+objc_

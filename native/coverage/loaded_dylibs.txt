@@ -1,0 +1,12 @@
+XUL
+firefox
+gpu-helper.app
+libfreebl3.dylib
+libgkcodecs.dylib
+liblgpllibs.dylib
+libmozavcodec.dylib
+libmozavutil.dylib
+libmozglue.dylib
+libnss3.dylib
+libsoftokn3.dylib
+plugin-container.app

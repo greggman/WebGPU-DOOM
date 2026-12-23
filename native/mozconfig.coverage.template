@@ -1,0 +1,44 @@
+# Coverage-instrumented mozconfig template for Native Porffor + Gecko (Stage 1)
+# Uses Gecko's built-in cross-language LLVM IR PGO instrumentation
+# (--enable-profile-generate=cross) across BOTH C/C++ (Clang 23) and Rust
+# (rustc 1.100 / LLVM 23), with `-disable-preinline` so inlined helpers still
+# record their own execution counters (preventing false-0 counts when Stage 2
+# compiles with -Oz / ThinLTO).
+#
+# Built into a SEPARATE objdir (`obj-webgpu-doom-cov`) so the untouched working
+# baseline (`obj-webgpu-doom`) stays intact for side-by-side comparison.
+#
+# Usage:
+#   ./native/scripts/build-gecko-coverage.sh
+
+mk_add_options MOZ_OBJDIR=@TOPSRCDIR@/obj-webgpu-doom-cov
+
+# Match baseline subsystem configuration so coverage maps 1:1 against the baseline
+ac_add_options --enable-application=browser
+ac_add_options --enable-optimize
+ac_add_options --disable-debug
+ac_add_options --disable-debug-symbols
+ac_add_options --disable-tests
+ac_add_options --disable-jit
+
+ac_add_options --disable-crashreporter
+ac_add_options --disable-updater
+ac_add_options --disable-webspeech
+ac_add_options --disable-jxl
+ac_add_options --disable-parental-controls
+ac_add_options --disable-accessibility
+ac_add_options --disable-necko-wifi
+ac_add_options --disable-webrtc
+
+# Cross-language LLVM instrumentation (Clang C/C++ + Rust crates + macOS sandbox
+# PGO_DATA_DIR write permission for parent, content, GPU, and utility processes)
+ac_add_options --enable-profile-generate=cross
+
+# Disable LLVM PGO pre-inlining so functions that get inlined into hot callers
+# still increment their own profile counters (eliminates false-0 coverage!)
+export CFLAGS="-mllvm -disable-preinline"
+export CXXFLAGS="-mllvm -disable-preinline"
+export RUSTFLAGS="-C llvm-args=-disable-preinline"
+
+ac_add_options --with-macos-sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX27.2.sdk
+ac_add_options --with-ccache=/Users/peaj/.mozbuild/sccache/sccache

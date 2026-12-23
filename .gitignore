@@ -22,4 +22,8 @@ native/build/
 native/.cache/
 *.o
 *.a
+*.dylib
+*.profraw
+*.profdata
+__pycache__/
 obj-*/

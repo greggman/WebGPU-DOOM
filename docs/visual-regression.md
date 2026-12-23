@@ -86,6 +86,8 @@ Defined in `tools/visual-regression/scenarios.ts`:
 - `demo3-e1m7` — Built-in `DEMO3` (E1M7): opening pickup tint, shotgun muzzle flash, deep red damage explosion (`pal=4`), dark-sector combat
 - `custom-lmp-e1m1` — Declarative TypeScript timeline compiled into a genuine vanilla Doom 1.9 `.lmp` file on E1M1 Hangar
 - `scripted-e1m1-weapons-automap` — Live-play scripted scenario on E1M1 exercising `idfa`, weapon switching (Shotgun, Chaingun), firing, and `Tab` Automap toggle
+- `scripted-e1m5-chainsaw` — Live-play E1M5 Chainsaw combat (`idchoppers`, Shotgun Guy bites exercising exact C integer `ANG90/20` & `ANG90/21` turning + `MF_JUSTATTACKED` pull, then turning 110° away to saw thin air)
+- `scripted-e1m5-chainsaw-no-autoaim` — Same E1M5 Chainsaw combat with `autoAim: false`, verifying thin-air swings never fall back to a stale global `lineTarget` and snap/lock player facing direction
 
 ---
 

@@ -386,7 +386,7 @@ export class WebGpuDoomSession {
     } else if (scenario.kind === 'scripted') {
       const mapName = `E${scenario.episode}M${scenario.map}`;
       await this.page.evaluate(
-        ({ map, skill, fastMonsters, respawnMonsters, noMonsters, sz, msg }) => {
+        ({ map, skill, fastMonsters, respawnMonsters, noMonsters, sz, msg, autoAim }) => {
           const dev = (window as unknown as {
             __dev: {
               startScenario: (o: {
@@ -397,6 +397,7 @@ export class WebGpuDoomSession {
                 noMonsters?: boolean;
                 screenSize: number;
                 showMessages: boolean;
+                autoAim?: boolean;
               }) => void;
             };
           }).__dev;
@@ -408,6 +409,7 @@ export class WebGpuDoomSession {
             noMonsters,
             screenSize: sz,
             showMessages: msg,
+            autoAim,
           });
         },
         {
@@ -418,6 +420,7 @@ export class WebGpuDoomSession {
           noMonsters: scenario.noMonsters,
           sz: screenSize,
           msg: showMessages,
+          autoAim: scenario.autoAim,
         },
       );
 

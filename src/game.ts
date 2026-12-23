@@ -1611,6 +1611,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
         noMonsters?: boolean;
         screenSize?: number;
         showMessages?: boolean;
+        autoAim?: boolean;
       }): { map: string; skill: number } {
         menu.close();
         pause.setUserPaused(false, performance.now());
@@ -1629,7 +1630,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
           respawnMonsters: opts.respawnMonsters,
           noMonsters: opts.noMonsters,
         }));
-        cur.level.player.autoAim = true;
+        cur.level.player.autoAim = opts.autoAim ?? true;
         cur.level.player.pitch = 0;
         mode = 'play';
         devFrozen = true;

@@ -261,6 +261,14 @@ export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProces
 
   const panel = panelRoot ? buildFilterPanel(panelRoot, screenEffects, surfaceEffects) : null;
 
+  const isDockedInMobileSheet = (): boolean =>
+    Boolean(panel && typeof panel.root.closest === 'function' && panel.root.closest('.mcfg-sheet'));
+
+  const focusCanvasIfDesktop = (): void => {
+    if (isDockedInMobileSheet()) return;
+    canvas.focus();
+  };
+
   function showMeta(name: string): void {
     const info = byName.get(name);
     setLink(srcEl, info?.src, 'src');
@@ -349,6 +357,9 @@ export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProces
     if (opts.notifyEditor) {
       window.dispatchEvent(new CustomEvent('pp-filter-change', { detail: { effect: pp.current() } }));
     }
+    window.dispatchEvent(new CustomEvent('pp-ui-sync', {
+      detail: { badgeCount, anyActive, effect: pp.current() },
+    }));
   }
 
   // Initial load: URL params take precedence over saved localStorage preferences;
@@ -407,20 +418,20 @@ export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProces
       // Reset is an explicit choice: persist the defaults so a refresh does not
       // resurrect the old filters or a saved Water PBR ON.
       syncUI({ persistFilters: true, persistWaterPbr: true, updateUrl: true, notifyEditor: true });
-      canvas.focus();
+      focusCanvasIfDesktop();
     });
 
     panel.screenSelect.addEventListener('change', () => {
       pp.setScreenEffect(panel.screenSelect.value);
       syncUI({ persistFilters: true, updateUrl: true, notifyEditor: true });
-      canvas.focus();
+      focusCanvasIfDesktop();
     });
 
     panel.allSelect.addEventListener('change', () => {
       if (panel.allSelect.value === CUSTOM_EFFECT) return;
       pp.setAllObjectEffects(panel.allSelect.value);
       syncUI({ persistFilters: true, updateUrl: true, notifyEditor: true });
-      canvas.focus();
+      focusCanvasIfDesktop();
     });
 
     for (const cat of OBJECT_CATEGORIES) {
@@ -428,7 +439,7 @@ export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProces
       sel.addEventListener('change', () => {
         pp.setObjectEffect(cat.id, sel.value);
         syncUI({ persistFilters: true, updateUrl: true, notifyEditor: true });
-        canvas.focus();
+        focusCanvasIfDesktop();
       });
     }
 
@@ -438,8 +449,12 @@ export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProces
     });
 
     // Keep dropdown keyboard navigation isolated from DOOM gameplay controls;
-    // Escape inside the panel closes it cleanly.
+    // Escape inside the panel closes it cleanly (desktop popover mode).
     panel.root.addEventListener('keydown', (e) => {
+      if (isDockedInMobileSheet()) {
+        if (e.code !== 'Escape') e.stopPropagation();
+        return;
+      }
       if (e.code === 'Escape') {
         setPanelOpen(false);
         canvas.focus();
@@ -447,9 +462,9 @@ export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProces
       e.stopPropagation();
     });
 
-    // Clicking the canvas to play / lock pointer dismisses the floating panel.
+    // Clicking the canvas to play / lock pointer dismisses the floating desktop panel.
     canvas.addEventListener('mousedown', () => {
-      if (!panel.root.hidden) setPanelOpen(false);
+      if (!panel.root.hidden && !isDockedInMobileSheet()) setPanelOpen(false);
     });
   }
 

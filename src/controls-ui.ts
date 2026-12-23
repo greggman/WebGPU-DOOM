@@ -58,6 +58,8 @@ export interface ControlsBindings {
 export interface ControlsUIEnv {
   document?: Document;
   window?: Window;
+  /** Optional listener invoked after every sync() so mobile config badges stay live. */
+  onSync?: (customized: boolean) => void;
 }
 
 export interface ControlsUIHandle {
@@ -416,7 +418,19 @@ export function wireControlsUI(
 
   doc.body.appendChild(panel);
 
+  const isDockedInMobileSheet = (): boolean =>
+    typeof panel.closest === 'function' && Boolean(panel.closest('.mcfg-sheet'));
+
+  const setRangeFill = (el: HTMLInputElement, value: number, min: number, max: number): void => {
+    if (typeof el.style?.setProperty !== 'function' || max <= min) return;
+    const pct = Math.max(0, Math.min(100, ((value - min) / (max - min)) * 100));
+    el.style.setProperty('--range-pct', `${pct.toFixed(1)}%`);
+  };
+
   const focusCanvas = (): void => {
+    // While docked inside the modal mobile settings sheet, gameplay is paused
+    // behind the sheet — leave focus inside the sheet until it closes.
+    if (isDockedInMobileSheet()) return;
     try {
       canvas.focus({ preventScroll: true });
     } catch {
@@ -425,7 +439,7 @@ export function wireControlsUI(
   };
 
   const positionPanel = (): void => {
-    if (panel.hidden) return;
+    if (panel.hidden || isDockedInMobileSheet()) return;
     const vw = Math.max(240, win.innerWidth || 960);
     const vh = Math.max(180, win.innerHeight || 600);
     const rect = button!.getBoundingClientRect?.() ?? {
@@ -458,6 +472,7 @@ export function wireControlsUI(
     alwaysRunRow.input.checked = s.alwaysRun;
     alwaysRunRow.hintEl.textContent = s.alwaysRun ? HINT_ALWAYS_RUN_ON : HINT_ALWAYS_RUN_OFF;
     sensInput.value = String(s.mouseSens);
+    setRangeFill(sensInput, s.mouseSens, MOUSE_SENS_MIN, MOUSE_SENS_MAX);
     sensVal.textContent = mouseSensitivityDisplay(s.mouseSens);
     mouseMoveRow.input.checked = s.mouseMove;
     verticalLookRow.input.checked = s.verticalLook;
@@ -492,7 +507,15 @@ export function wireControlsUI(
         }
       }
       const pct = Math.round(clampTouchOpacity(ts.opacity) * 100);
-      if (touchOpacityInput) touchOpacityInput.value = String(pct);
+      if (touchOpacityInput) {
+        touchOpacityInput.value = String(pct);
+        setRangeFill(
+          touchOpacityInput,
+          pct,
+          Math.round(TOUCH_OPACITY_MIN * 100),
+          Math.round(TOUCH_OPACITY_MAX * 100),
+        );
+      }
       if (touchOpacityVal) touchOpacityVal.textContent = `${pct}%`;
       if (touchLeftHandedRow) touchLeftHandedRow.input.checked = ts.leftHanded;
       touchCustomized = !isDefaultTouchPrefs(ts);
@@ -502,6 +525,7 @@ export function wireControlsUI(
     resetBtn.disabled = !customized;
     if (customized) button!.dataset.custom = 'true';
     else delete button!.dataset.custom;
+    env?.onSync?.(customized);
   };
 
   const isOpen = (): boolean => !panel.hidden;
@@ -616,20 +640,20 @@ export function wireControlsUI(
   };
 
   const onDocPointerDown = (e: Event): void => {
-    if (panel.hidden) return;
+    if (panel.hidden || isDockedInMobileSheet()) return;
     const target = e.target as Node | null;
     if (target && (panel.contains(target) || button!.contains(target))) return;
     close(false);
   };
 
   const onDocPointerLockChange = (): void => {
-    if (doc.pointerLockElement === canvas && !panel.hidden) {
+    if (doc.pointerLockElement === canvas && !panel.hidden && !isDockedInMobileSheet()) {
       close(false);
     }
   };
 
   const onWinKeyDownCapture = (e: KeyboardEvent): void => {
-    if (panel.hidden) return;
+    if (panel.hidden || isDockedInMobileSheet()) return;
     if (e.code === 'Escape') {
       close(true);
       e.preventDefault();

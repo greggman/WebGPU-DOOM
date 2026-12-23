@@ -44,6 +44,9 @@ import { createStatusBar, pspriteLump, drawText } from './st_stuff.js';
 import { Menu } from './m_menu.js';
 import { MouseControls, clampPitch } from './mouse_controls.js';
 import { wireControlsUI, type ControlsUIHandle } from './controls-ui.js';
+import { wireMobileConfigUI, type MobileConfigHandle } from './mobile-config-ui.js';
+import { countActiveFilters, NONE_EFFECT } from './filter-config.js';
+import { RETRO_PACK_ID } from './render-packs.js';
 import { buildCrosshairQuad, shouldDrawCrosshair } from './crosshair.js';
 import { PauseController, TICRATE, MS_PER_TIC, type GameMode } from './pause.js';
 import { G_LoadLevel, type Level, type LevelOptions } from './g_level.js';
@@ -456,6 +459,8 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   let statusBarVisible = true;
   const input = new InputState();
   let controlsUi: ControlsUIHandle | null = null;
+  let mobileConfigUi: MobileConfigHandle | null = null;
+  let controlsCustomized = false;
 
   // --- persisted user preferences (preferences.ts) --------------------------
   // Controls (mouse, mouselook, auto-aim, crosshair, Always Run) are restored
@@ -705,6 +710,11 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
         persistTouchPrefs();
       },
     },
+  }, {
+    onSync: (custom) => {
+      controlsCustomized = custom;
+      mobileConfigUi?.syncStatus();
+    },
   });
 
   const weaponAvailable = (wp: number): boolean => isWeaponAvailableInWad(wad, wp);
@@ -782,6 +792,10 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       }
     },
     toggleSettings: () => {
+      if (mobileConfigUi?.isMobileMode()) {
+        mobileConfigUi.toggle();
+        return;
+      }
       if (!controlsUi) return;
       if (controlsUi.isOpen()) controlsUi.close(false);
       else controlsUi.open();
@@ -1615,7 +1629,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
         saveSlot: menu.activeSaveSlot,
         saveString: menu.activeSaveString,
         saveSlotOccupied: menu.activeSaveSlotOccupied,
-        settingsOpen: controlsUi?.isOpen() ?? false,
+        settingsOpen: (mobileConfigUi?.isMobileMode() ? mobileConfigUi.isOpen() : controlsUi?.isOpen()) ?? false,
       });
     }
   };
@@ -1625,11 +1639,48 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
 
   // Pause & Render Pack controls. Always exposed (not ?dev-gated), since
   // pausing or switching visual Render Packs is a normal user action.
-  renderPacks.onChange(() => syncHolidayVisuals());
+  renderPacks.onChange(() => {
+    syncHolidayVisuals();
+    mobileConfigUi?.syncStatus();
+  });
   wireRenderPackSelector(canvas, renderPacks, (msg) => {
     if (messagesEnabled && mode === 'play') { hudMsg = msg; hudMsgTimer = HUD_MSG_MS; }
   }, { onUserSelect: () => persistRenderPackSelection() });
   syncHolidayVisuals();
+
+  mobileConfigUi = wireMobileConfigUI(canvas, {
+    isTouchActive: () => touchDetector.isActive(),
+    onTouchActiveChange: (cb) => touchDetector.onChange(cb),
+    getStatus: () => {
+      let activeFilterCount = 0;
+      if (renderer.postProcess) {
+        const cfg = renderer.postProcess.getFilterConfig();
+        const waterPbr = renderer.postProcess.isWaterPbrEnabled();
+        activeFilterCount = countActiveFilters(cfg)
+          + (waterPbr && cfg.objects.liquids === NONE_EFFECT ? 1 : 0);
+      }
+      return {
+        controlsCustomized,
+        activeFilterCount,
+        nonDefaultPack: renderPacks.activeId !== RETRO_PACK_ID,
+        packStatus: renderPacks.status,
+        packStatusText: renderPacks.status === 'loading'
+          ? 'Loading pack...'
+          : renderPacks.status === 'error'
+            ? 'Pack unavailable'
+            : undefined,
+      };
+    },
+    syncControls: () => controlsUi?.sync(),
+    onOpenChange: (open) => {
+      const fx = pause.setWebConfigOpen(open, performance.now());
+      if (fx.shouldClearInput) clearInput();
+      if (fx.shouldExitPointerLock) releasePointerLock();
+    },
+    onModeChange: () => {
+      requestAnimationFrame(() => renderer.resize());
+    },
+  });
 
   (globalThis as Record<string, unknown>).__game = {
     togglePause(): boolean { return pause.toggleToolbarPause(performance.now()); },
@@ -1721,6 +1772,13 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
           automap: { active: renderer.automap.active, followMode: renderer.automap.followMode, grid: renderer.automap.grid },
           renderPack: renderPacks.activeId,
           renderPackStatus: renderPacks.status,
+          webConfig: {
+            mobileMode: mobileConfigUi?.isMobileMode() ?? false,
+            open: mobileConfigUi?.isOpen() ?? false,
+            activeTab: mobileConfigUi?.getActiveTab() ?? 'controls',
+            paused: pause.isPaused(mode, menu.active),
+            webConfigPaused: pause.isWebConfigOpen(),
+          },
           crosshairDrawn: shouldDrawCrosshair({
             enabled: crosshairEnabled,
             mode,

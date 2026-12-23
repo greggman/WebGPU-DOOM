@@ -45,6 +45,16 @@ export interface UpscaledManifest {
   categories: Record<UpscaledCategory, Record<string, UpscaledEntry>>;
 }
 
+export interface UpscaledConfig {
+  enabled: boolean;
+  /** Base full-pack manifest URL (omit to keep WAD textures as base and only apply overlay). */
+  manifestUrl?: string;
+  /** Optional delta/overlay manifest URL whose entries override base textures. */
+  overlayManifestUrl?: string;
+  /** Sample the atlas with nearest-neighbor filtering (crisp 1x retro overrides). */
+  nearestFilter?: boolean;
+}
+
 /** Public control seam exposed on Renderer (and bridged to UI / window.__game /
  *  follow-up Realtime PBR cards). */
 export interface UpscaledControl {
@@ -52,6 +62,7 @@ export interface UpscaledControl {
   readonly status: UpscaledStatus;
   readonly manifest: UpscaledManifest | null;
   setEnabled(on: boolean): Promise<boolean>;
+  setConfig?(cfg: UpscaledConfig): Promise<boolean>;
   toggle(): Promise<boolean>;
   onChange(listener: (enabled: boolean, status: UpscaledStatus) => void): () => void;
 }
@@ -518,6 +529,100 @@ export class UpscaledPackLoader {
     const layout = packAtlasSlots(layerCount, items);
     return { layout, bitmaps, loadedCount: items.length };
   }
+}
+
+/**
+ * Load & pack a texture layer combining an optional base UpscaledPackLoader with
+ * an optional delta/overlay UpscaledPackLoader (e.g. Christmas sprite overrides
+ * layered on top of either WAD textures or the full 4x upscaled pack).
+ * Only categories that actually have requested entries in a loader fetch that
+ * loader's category bundle — zero wasted fetches.
+ */
+export async function loadAndPackUpscaledLayered(
+  layerCount: number,
+  requests: AssetRequest[],
+  baseLoader: UpscaledPackLoader | null,
+  overlayLoader: UpscaledPackLoader | null,
+  concurrency = 16,
+): Promise<{ layout: PackedAtlasLayout; bitmaps: Map<number, ImageBitmap>; loadedCount: number; overlayCount: number } | null> {
+  const [baseManifest, overlayManifest] = await Promise.all([
+    baseLoader ? baseLoader.loadManifest() : Promise.resolve(null),
+    overlayLoader ? overlayLoader.loadManifest() : Promise.resolve(null),
+  ]);
+  if (baseLoader && !baseManifest) return null;
+  if (overlayLoader && !overlayManifest) return null;
+
+  const baseCats = new Set<UpscaledCategory>();
+  const overlayCats = new Set<UpscaledCategory>();
+  for (const req of requests) {
+    const upper = req.name.toUpperCase();
+    if (overlayManifest?.categories[req.category]?.[upper]) {
+      overlayCats.add(req.category);
+    } else if (baseManifest?.categories[req.category]?.[upper]) {
+      baseCats.add(req.category);
+    }
+  }
+
+  const [baseBundles, overlayBundles] = await Promise.all([
+    baseLoader && baseCats.size > 0
+      ? Promise.all([...baseCats].map(async (c) => [c, await baseLoader.loadBundle(c)] as const)).then((pairs) => new Map(pairs))
+      : Promise.resolve(new Map<UpscaledCategory, TextureBundle | null>()),
+    overlayLoader && overlayCats.size > 0
+      ? Promise.all([...overlayCats].map(async (c) => [c, await overlayLoader.loadBundle(c)] as const)).then((pairs) => new Map(pairs))
+      : Promise.resolve(new Map<UpscaledCategory, TextureBundle | null>()),
+  ]);
+
+  const bitmaps = new Map<number, ImageBitmap>();
+  const items: PackItem[] = [];
+  let overlayCount = 0;
+  let cursor = 0;
+
+  const worker = async (): Promise<void> => {
+    while (cursor < requests.length) {
+      const req = requests[cursor++];
+      const upper = req.name.toUpperCase();
+      const overlayEntry = overlayManifest?.categories[req.category]?.[upper];
+      if (overlayEntry && overlayLoader) {
+        const bmp = await overlayLoader.loadBitmap(req.category, upper, overlayBundles.get(req.category) ?? null);
+        if (bmp) {
+          bitmaps.set(req.layer, bmp);
+          items.push({
+            layer: req.layer,
+            width: bmp.width,
+            height: bmp.height,
+            tiling: overlayEntry.tiling,
+            masked: overlayEntry.masked,
+            skyWrapX: req.skyWrapX,
+          });
+          overlayCount++;
+          continue;
+        }
+      }
+      const baseEntry = baseManifest?.categories[req.category]?.[upper];
+      if (baseEntry && baseLoader) {
+        const bmp = await baseLoader.loadBitmap(req.category, upper, baseBundles.get(req.category) ?? null);
+        if (bmp) {
+          bitmaps.set(req.layer, bmp);
+          items.push({
+            layer: req.layer,
+            width: bmp.width,
+            height: bmp.height,
+            tiling: baseEntry.tiling,
+            masked: baseEntry.masked,
+            skyWrapX: req.skyWrapX,
+          });
+        }
+      }
+    }
+  };
+
+  const workers: Promise<void>[] = [];
+  const n = Math.min(concurrency, Math.max(1, requests.length));
+  for (let i = 0; i < n; i++) workers.push(worker());
+  await Promise.all(workers);
+
+  const layout = packAtlasSlots(layerCount, items);
+  return { layout, bitmaps, loadedCount: items.length, overlayCount };
 }
 
 /** Reusable WGSL shading snippet matching DOOM's COLORMAP luminance ramp and PLAYPAL tints. */

@@ -1,10 +1,14 @@
 // Extensible Render Pack registry and runtime controller.
 //
 // Unified Render Packs:
-//   - "retro"              ("Retro")              — original 1993 WAD textures, classic shading
-//   - "retro-upscale"      ("Retro Upscale")      — 4x AI-upscaled WebP textures, classic shading
-//   - "retro-pbr"          ("Retro PBR")          — original WAD textures + PBR maps & realtime PBR
-//   - "retro-upscaled-pbr" ("Retro Upscaled PBR") — 4x AI-upscaled textures + PBR maps & realtime PBR
+//   - "retro"                  ("Retro")                  — original 1993 WAD textures, classic shading
+//   - "retro-upscale"          ("Retro Upscale")          — 4x AI-upscaled WebP textures, classic shading
+//   - "retro-pbr"              ("Retro PBR")              — original WAD textures + PBR maps & realtime PBR
+//   - "retro-upscaled-pbr"     ("Retro Upscaled PBR")     — 4x AI-upscaled textures + PBR maps & realtime PBR
+//   - "christmas-retro"        ("Christmas Retro")        — holiday retro monsters + wall lights + snow (classic shading, no PBR)
+//   - "christmas-upscaled"     ("Christmas Upscaled")     — holiday 4x monsters + wall lights + snow (classic shading, no PBR)
+//   - "christmas-retro-pbr"    ("Christmas Retro PBR")    — holiday retro monsters + wall lights + snow + PBR
+//   - "christmas-upscaled-pbr" ("Christmas Upscaled PBR") — holiday 4x monsters + wall lights + snow + PBR
 //
 // Future packs (e.g. a "Detailed Mesh Pack" that swaps in 3D wall/monster
 // geometry while keeping DOOM's gameplay/physics 100% identical) register cleanly
@@ -16,6 +20,12 @@ import {
   DEFAULT_PBR_ORIGINAL_MANIFEST_URL,
   DEFAULT_PBR_UPSCALED_MANIFEST_URL,
 } from './pbr.js';
+import {
+  DEFAULT_CHRISTMAS_RETRO_MANIFEST_URL,
+  DEFAULT_CHRISTMAS_UPSCALED_MANIFEST_URL,
+  DEFAULT_CHRISTMAS_PBR_ORIGINAL_MANIFEST_URL,
+  DEFAULT_CHRISTMAS_PBR_UPSCALED_MANIFEST_URL,
+} from './christmas.js';
 import { resolveWaterPbrForPackTransition } from './water-pbr.js';
 import { RENDER_PACK_ID_PATTERN } from './preferences.js';
 
@@ -23,6 +33,10 @@ export const RETRO_PACK_ID = 'retro';
 export const RETRO_UPSCALE_PACK_ID = 'retro-upscale';
 export const RETRO_PBR_PACK_ID = 'retro-pbr';
 export const RETRO_UPSCALED_PBR_PACK_ID = 'retro-upscaled-pbr';
+export const CHRISTMAS_RETRO_PACK_ID = 'christmas-retro';
+export const CHRISTMAS_UPSCALED_PACK_ID = 'christmas-upscaled';
+export const CHRISTMAS_RETRO_PBR_PACK_ID = 'christmas-retro-pbr';
+export const CHRISTMAS_UPSCALED_PBR_PACK_ID = 'christmas-upscaled-pbr';
 
 export type RenderPackStatus = 'ready' | 'loading' | 'error';
 
@@ -32,6 +46,10 @@ export interface TexturePackConfig {
   readonly mode: 'wad' | 'upscaled';
   /** Relative path to the upscaled texture manifest JSON. */
   readonly manifestUrl?: string;
+  /** Optional delta/overlay texture manifest JSON layered over base textures (e.g. holiday overrides). */
+  readonly overlayManifestUrl?: string;
+  /** Sample overlay/pack textures with nearest-neighbor filtering (crisp 1x retro pixels). */
+  readonly nearestFilter?: boolean;
   /** Resolution multiplier relative to original WAD texels (1 = original, 4 = 4x). */
   readonly scale?: number;
 }
@@ -42,6 +60,8 @@ export interface MaterialPackConfig {
   readonly mode: 'classic' | 'pbr';
   /** Relative path to the PBR map manifest JSON (normal/ORM/emissive). */
   readonly manifestUrl?: string;
+  /** Optional delta/overlay PBR map manifest JSON layered over the base PBR pack. */
+  readonly overlayManifestUrl?: string;
   readonly normalMaps?: boolean;
   readonly roughnessMaps?: boolean;
   readonly metallicMaps?: boolean;
@@ -50,6 +70,15 @@ export interface MaterialPackConfig {
   readonly dynamicLights?: boolean;
   /** Whether realtime liquid/water PBR activates automatically with this pack. */
   readonly liquidPbr?: boolean;
+}
+
+/** Optional holiday/seasonal visual theme configuration (purely visual; preserves playsim). */
+export interface HolidayPackConfig {
+  readonly theme: 'christmas';
+  readonly wallLights?: boolean;
+  readonly outdoorSnow?: boolean;
+  readonly menuGreeting?: boolean;
+  readonly retroStyle?: boolean;
 }
 
 /** Optional 3D geometry / mesh override extension point (leaves DOOM physics & gameplay unchanged). */
@@ -91,6 +120,8 @@ export interface RenderPack {
   readonly materials?: MaterialPackConfig;
   /** Future 3D mesh / geometry replacement configuration hook. */
   readonly geometry?: GeometryPackConfig;
+  /** Optional seasonal/holiday theme effects (wall lights, snow, menu greeting). */
+  readonly holiday?: HolidayPackConfig;
   /** Optional custom activation hook run after texture & material layer sync. Return false on failure. */
   readonly activate?: (ctx: RenderPackActivationContext) => Promise<boolean> | boolean;
   /** Optional cleanup hook run when switching away from this pack. */
@@ -184,12 +215,137 @@ export const RETRO_UPSCALED_PBR_PACK: RenderPack = {
   geometry: { mode: 'classic' },
 };
 
+/** Built-in holiday pack: classic Retro with crisp 1x holiday monsters, wall lights, snow & menu greeting (no PBR). */
+export const CHRISTMAS_RETRO_PACK: RenderPack = {
+  id: CHRISTMAS_RETRO_PACK_ID,
+  label: 'Christmas Retro',
+  description: 'Holiday edition of Retro with festive 1x monsters, twinkling wall lights, outdoor snow & greeting banner (classic shading, no PBR)',
+  order: 40,
+  textures: {
+    mode: 'wad',
+    overlayManifestUrl: DEFAULT_CHRISTMAS_RETRO_MANIFEST_URL,
+    nearestFilter: true,
+    scale: 1,
+  },
+  materials: { mode: 'classic', liquidPbr: false },
+  geometry: { mode: 'classic' },
+  holiday: {
+    theme: 'christmas',
+    wallLights: true,
+    outdoorSnow: true,
+    menuGreeting: true,
+    retroStyle: true,
+  },
+};
+
+/** Built-in holiday pack: Retro Upscale with 4x holiday monsters, wall lights, snow & menu greeting (no PBR). */
+export const CHRISTMAS_UPSCALED_PACK: RenderPack = {
+  id: CHRISTMAS_UPSCALED_PACK_ID,
+  label: 'Christmas Upscaled',
+  description: 'Holiday edition of Retro Upscale with 4x festive monsters, twinkling wall lights, outdoor snow & greeting banner (classic shading, no PBR)',
+  order: 45,
+  textures: {
+    mode: 'upscaled',
+    manifestUrl: DEFAULT_MANIFEST_URL,
+    overlayManifestUrl: DEFAULT_CHRISTMAS_UPSCALED_MANIFEST_URL,
+    nearestFilter: false,
+    scale: 4,
+  },
+  materials: { mode: 'classic', liquidPbr: false },
+  geometry: { mode: 'classic' },
+  holiday: {
+    theme: 'christmas',
+    wallLights: true,
+    outdoorSnow: true,
+    menuGreeting: true,
+    retroStyle: false,
+  },
+};
+
+/** Built-in holiday pack: forks Retro PBR with crisp 1x holiday monsters, wall lights, snow & menu greeting. */
+export const CHRISTMAS_RETRO_PBR_PACK: RenderPack = {
+  id: CHRISTMAS_RETRO_PBR_PACK_ID,
+  label: 'Christmas Retro PBR',
+  description: 'Holiday edition of Retro PBR with festive 1x monsters, twinkling wall lights, outdoor snow & greeting banner',
+  order: 50,
+  textures: {
+    mode: 'wad',
+    overlayManifestUrl: DEFAULT_CHRISTMAS_RETRO_MANIFEST_URL,
+    nearestFilter: true,
+    scale: 1,
+  },
+  materials: {
+    mode: 'pbr',
+    manifestUrl: DEFAULT_PBR_ORIGINAL_MANIFEST_URL,
+    overlayManifestUrl: DEFAULT_CHRISTMAS_PBR_ORIGINAL_MANIFEST_URL,
+    normalMaps: true,
+    roughnessMaps: true,
+    metallicMaps: true,
+    aoMaps: true,
+    emissiveMaps: true,
+    dynamicLights: true,
+    liquidPbr: true,
+  },
+  geometry: { mode: 'classic' },
+  holiday: {
+    theme: 'christmas',
+    wallLights: true,
+    outdoorSnow: true,
+    menuGreeting: true,
+    retroStyle: true,
+  },
+};
+
+/** Built-in holiday pack: forks Retro Upscaled PBR with 4x holiday monsters, wall lights, snow & menu greeting. */
+export const CHRISTMAS_UPSCALED_PBR_PACK: RenderPack = {
+  id: CHRISTMAS_UPSCALED_PBR_PACK_ID,
+  label: 'Christmas Upscaled PBR',
+  description: 'Holiday edition of Retro Upscaled PBR with 4x festive monsters, twinkling wall lights, outdoor snow & greeting banner',
+  order: 55,
+  textures: {
+    mode: 'upscaled',
+    manifestUrl: DEFAULT_MANIFEST_URL,
+    overlayManifestUrl: DEFAULT_CHRISTMAS_UPSCALED_MANIFEST_URL,
+    nearestFilter: false,
+    scale: 4,
+  },
+  materials: {
+    mode: 'pbr',
+    manifestUrl: DEFAULT_PBR_UPSCALED_MANIFEST_URL,
+    overlayManifestUrl: DEFAULT_CHRISTMAS_PBR_UPSCALED_MANIFEST_URL,
+    normalMaps: true,
+    roughnessMaps: true,
+    metallicMaps: true,
+    aoMaps: true,
+    emissiveMaps: true,
+    dynamicLights: true,
+    liquidPbr: true,
+  },
+  geometry: { mode: 'classic' },
+  holiday: {
+    theme: 'christmas',
+    wallLights: true,
+    outdoorSnow: true,
+    menuGreeting: true,
+    retroStyle: false,
+  },
+};
+
 export const DEFAULT_RENDER_PACKS: readonly RenderPack[] = [
   RETRO_PACK,
   RETRO_UPSCALE_PACK,
   RETRO_PBR_PACK,
   RETRO_UPSCALED_PBR_PACK,
+  CHRISTMAS_RETRO_PACK,
+  CHRISTMAS_UPSCALED_PACK,
+  CHRISTMAS_RETRO_PBR_PACK,
+  CHRISTMAS_UPSCALED_PBR_PACK,
 ];
+
+/** Helper predicate for detecting whether a Render Pack enables the Christmas holiday theme. */
+export function isChristmasRenderPack(pack: RenderPack | null | undefined): boolean {
+  return pack?.holiday?.theme === 'christmas';
+}
 
 const VALID_PACK_ID = RENDER_PACK_ID_PATTERN;
 
@@ -328,15 +484,38 @@ export function createRenderPackController(
   const packWantsLiquidPbr = (pack: RenderPack): boolean =>
     pack.materials?.liquidPbr ?? (pack.materials?.mode === 'pbr');
 
+  const syncTextureLayer = (pack: RenderPack): Promise<boolean> => {
+    const wantUpscaled = pack.textures?.mode === 'upscaled';
+    const overlayUrl = pack.textures?.overlayManifestUrl;
+    const wantAnyTexAtlas = wantUpscaled || Boolean(overlayUrl);
+    if (!renderer.upscaled) return Promise.resolve(!wantUpscaled);
+    if (renderer.upscaled.setConfig) {
+      return renderer.upscaled.setConfig({
+        enabled: wantAnyTexAtlas,
+        manifestUrl: wantUpscaled ? (pack.textures?.manifestUrl ?? DEFAULT_MANIFEST_URL) : undefined,
+        overlayManifestUrl: overlayUrl,
+        nearestFilter: pack.textures?.nearestFilter ?? (pack.textures?.scale === 1),
+      });
+    }
+    return renderer.upscaled.setEnabled(wantUpscaled);
+  };
+
+  const syncMaterialLayer = (pack: RenderPack): Promise<boolean> => {
+    const wantPbr = pack.materials?.mode === 'pbr';
+    if (!renderer.pbr) return Promise.resolve(!wantPbr);
+    return renderer.pbr.setConfig({
+      enabled: wantPbr,
+      manifestUrl: pack.materials?.manifestUrl,
+      overlayManifestUrl: pack.materials?.overlayManifestUrl,
+    });
+  };
+
   async function restorePreviousLayers(prev: RenderPack, prevWaterPbr: boolean): Promise<void> {
     if (renderer.upscaled) {
-      await renderer.upscaled.setEnabled(prev.textures?.mode === 'upscaled');
+      await syncTextureLayer(prev);
     }
     if (renderer.pbr) {
-      await renderer.pbr.setConfig({
-        enabled: prev.materials?.mode === 'pbr',
-        manifestUrl: prev.materials?.manifestUrl,
-      });
+      await syncMaterialLayer(prev);
     }
     renderer.postProcess?.setWaterPbrEnabled(prevWaterPbr);
   }
@@ -349,6 +528,7 @@ export function createRenderPackController(
     const prev = activePack;
     const prevWaterPbr = renderer.postProcess?.isWaterPbrEnabled() ?? false;
     const wantUpscaled = target.textures?.mode === 'upscaled';
+    const wantOverlay = Boolean(target.textures?.overlayManifestUrl && renderer.upscaled?.setConfig);
     const wantPbr = target.materials?.mode === 'pbr';
 
     if (wantUpscaled && !renderer.upscaled) {
@@ -388,23 +568,19 @@ export function createRenderPackController(
       if (seq !== selectSeq) return false;
     }
 
-    // 2. Synchronize texture layer (WAD vs upscaled atlas) & material layer (classic vs PBR)
-    const texPromise = renderer.upscaled
-      ? renderer.upscaled.setEnabled(wantUpscaled)
-      : Promise.resolve(!wantUpscaled);
-    const pbrPromise = renderer.pbr
-      ? renderer.pbr.setConfig({ enabled: wantPbr, manifestUrl: target.materials?.manifestUrl })
-      : Promise.resolve(!wantPbr);
+    // 2. Synchronize texture layer (WAD vs upscaled/overlay atlas) & material layer (classic vs PBR)
+    const texPromise = syncTextureLayer(target);
+    const pbrPromise = syncMaterialLayer(target);
 
     const [texOk, pbrOk] = await Promise.all([texPromise, pbrPromise]);
     if (seq !== selectSeq) return false;
 
-    if ((wantUpscaled && !texOk) || (wantPbr && !pbrOk)) {
+    if (((wantUpscaled || wantOverlay) && !texOk) || (wantPbr && !pbrOk)) {
       await restorePreviousLayers(prev, prevWaterPbr);
       if (seq !== selectSeq) return false;
       pendingId = null;
       status = 'error';
-      error = wantUpscaled && !texOk
+      error = (wantUpscaled || wantOverlay) && !texOk
         ? `Failed to load texture assets for "${target.label}"`
         : `Failed to load PBR maps for "${target.label}"`;
       emit();

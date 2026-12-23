@@ -187,7 +187,7 @@ test('createEmptyHdInfo sets page=-1 fallback on every layer', () => {
   }
 });
 
-test('RenderPackRegistry ships Retro, Retro Upscale, Retro PBR + Retro Upscaled PBR and supports extensible mesh packs & ?pack URLs', () => {
+test('RenderPackRegistry ships all 8 built-in Render Packs in order and supports extensible mesh packs & ?pack URLs', () => {
   const reg = createDefaultRenderPackRegistry();
   const initial = reg.list();
   assert.deepEqual(
@@ -197,6 +197,10 @@ test('RenderPackRegistry ships Retro, Retro Upscale, Retro PBR + Retro Upscaled 
       { id: RETRO_UPSCALE_PACK_ID, label: 'Retro Upscale', texMode: 'upscaled', matMode: 'classic' },
       { id: 'retro-pbr', label: 'Retro PBR', texMode: 'wad', matMode: 'pbr' },
       { id: 'retro-upscaled-pbr', label: 'Retro Upscaled PBR', texMode: 'upscaled', matMode: 'pbr' },
+      { id: 'christmas-retro', label: 'Christmas Retro', texMode: 'wad', matMode: 'classic' },
+      { id: 'christmas-upscaled', label: 'Christmas Upscaled', texMode: 'upscaled', matMode: 'classic' },
+      { id: 'christmas-retro-pbr', label: 'Christmas Retro PBR', texMode: 'wad', matMode: 'pbr' },
+      { id: 'christmas-upscaled-pbr', label: 'Christmas Upscaled PBR', texMode: 'upscaled', matMode: 'pbr' },
     ],
   );
 
@@ -224,7 +228,7 @@ test('RenderPackRegistry ships Retro, Retro Upscale, Retro PBR + Retro Upscaled 
     id: 'detailed-mesh',
     label: 'Detailed Mesh Pack',
     description: '3D wall and monster geometry with identical DOOM gameplay and physics',
-    order: 40,
+    order: 60,
     textures: { mode: 'upscaled', scale: 4 },
     geometry: { mode: 'mesh', wallMeshes: true, spriteMeshes: true },
   });
@@ -248,7 +252,7 @@ test('RenderPackRegistry ships Retro, Retro Upscale, Retro PBR + Retro Upscaled 
     id: 'debug-hidden',
     label: 'Hidden Debug Pack',
     description: 'Internal pack',
-    order: 50,
+    order: 70,
     hidden: true,
   });
 
@@ -256,11 +260,11 @@ test('RenderPackRegistry ships Retro, Retro Upscale, Retro PBR + Retro Upscaled 
   assert.equal(changeEvents.length, 4);
   assert.deepEqual(
     reg.list().map((p) => p.id),
-    ['retro', 'retro-upscale', 'retro-pbr', 'retro-upscaled-pbr', 'detailed-mesh'],
+    ['retro', 'retro-upscale', 'retro-pbr', 'retro-upscaled-pbr', 'christmas-retro', 'christmas-upscaled', 'christmas-retro-pbr', 'christmas-upscaled-pbr', 'detailed-mesh'],
   );
   assert.deepEqual(
     reg.list({ includeHidden: true }).map((p) => p.id),
-    ['retro', 'retro-upscale', 'retro-pbr', 'retro-upscaled-pbr', 'detailed-mesh', 'debug-hidden'],
+    ['retro', 'retro-upscale', 'retro-pbr', 'retro-upscaled-pbr', 'christmas-retro', 'christmas-upscaled', 'christmas-retro-pbr', 'christmas-upscaled-pbr', 'detailed-mesh', 'debug-hidden'],
   );
   assert.equal(reg.resolveInitialPackId('?pack=retro-upscaled-pbr'), 'retro-upscaled-pbr');
   assert.equal(reg.resolveInitialPackId('?pack=debug-hidden'), 'debug-hidden');

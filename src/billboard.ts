@@ -31,8 +31,8 @@ struct Globals {
   extralight  : f32,
   useUpscaled : u32,
   usePbr      : u32,   // 0 = classic DOOM shading, 1 = realtime PBR + normal/ORM/emissive maps
-  _p0         : u32,
-  _p1         : u32,
+  useWaterPbr : u32,   // shared layout with render.ts
+  holidayMode : u32,   // 1 when a Christmas Render Pack is active (festive Spectre shimmer)
   _p2         : u32,
 };
 
@@ -92,8 +92,19 @@ fn vs(in : VsIn) -> VsOut {
   // -leftoffset from the thing's centre. Bounded floor-clipping lift for
   // grounded actors/corpses is applied on CPU (computeSpriteLift in sprites.ts)
   // so missiles, explosions, blood, puffs and ceiling sprites are never shifted.
-  let top    = in.pos.y + topOffset;
-  let bottom = top - size.y;
+  // Holiday sprites with tall hats/antlers/bows carry extra headroom above the
+  // original top edge (hd.info.w / scaleX > size.y) while keeping feet locked!
+  let hd = hdInfo[u32(in.layer)];
+  var extraTop = 0.0;
+  if (g.useUpscaled != 0u && hd.info.x >= 0.0 && size.x > 0.0) {
+    let scaleX = hd.info.z / size.x;
+    if (scaleX > 0.0) {
+      let worldH = hd.info.w / scaleX;
+      extraTop = max(0.0, worldH - size.y);
+    }
+  }
+  let top    = in.pos.y + topOffset + extraTop;
+  let bottom = in.pos.y + topOffset - size.y;
   let left   = -leftOffset;
   let right  = left + size.x;
 
@@ -243,11 +254,22 @@ const FUZZ_DARKEN = array<f32, 50>(${FUZZ_DARKEN.join(', ')});
 
 @fragment
 fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
-  let size = texInfo[in.layer].xy;
-  let texel = vec2i(clamp(in.uv * size, vec2f(0.0), size - vec2f(1.0)));
-  let idx = textureLoad(atlas, texel, in.layer, 0);
-
-  if (idx.g == 0u) { discard; }   // sprite silhouette cut-out (Demon colors are ignored)
+  let duvdx = dpdx(in.uv);
+  let duvdy = dpdy(in.uv);
+  let hd = hdInfo[in.layer];
+  let useHdMask = g.useUpscaled != 0u && hd.info.x >= 0.0;
+  if (useHdMask) {
+    let halfTexel = vec2f(0.5) / max(hd.info.zw, vec2f(1.0));
+    let clampedUV = clamp(in.uv, halfTexel, vec2f(1.0) - halfTexel);
+    let sampleUV = hd.rect.xy + clampedUV * hd.rect.zw;
+    let hdTex = textureSampleGrad(hdAtlas, hdSampler, sampleUV, i32(hd.info.x), duvdx * hd.rect.zw, duvdy * hd.rect.zw);
+    if (hdTex.a < 0.5) { discard; }
+  } else {
+    let size = texInfo[in.layer].xy;
+    let texel = vec2i(clamp(in.uv * size, vec2f(0.0), size - vec2f(1.0)));
+    let idx = textureLoad(atlas, texel, in.layer, 0);
+    if (idx.g == 0u) { discard; }   // sprite silhouette cut-out (Demon colors are ignored)
+  }
 
   ${gb ? 'let _meta = vec4u(u32(clamp(in.uv.x, 0.0, 1.0) * 65535.0), u32(clamp(in.uv.y, 0.0, 1.0) * 65535.0), (in.flags >> 8u) & 255u, ((in.flags >> 2u) & 7u) | ((in.flags & 1u) << 3u) | (((in.flags >> 5u) & 7u) << 4u));' : ''}
 
@@ -267,7 +289,17 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
   let px = clamp(i32(in.clip.x), 0, texSize.x - 1);
   let py = clamp(i32(in.clip.y) + dyPx, 0, texSize.y - 1);
   let bg = textureLoad(fuzzBg, vec2i(px, py), 0).rgb;
-  let rgb = bg * fuzzDark[fuzzIdx];
+  var rgb = bg * fuzzDark[fuzzIdx];
+  if (g.holidayMode != 0u) {
+    // Festive Spectre fuzz: subtle frosty silver/ruby/emerald holiday shimmer!
+    let spark = f32((colHash ^ (vy * 2654435761u)) & 255u) / 255.0;
+    let tint = select(
+      select(vec3f(0.18, 0.42, 0.24), vec3f(0.48, 0.14, 0.16), spark > 0.66),
+      vec3f(0.32, 0.44, 0.56),
+      spark < 0.33,
+    );
+    rgb = clamp(rgb + tint * (0.20 + 0.22 * spark), vec3f(0.0), vec3f(1.0));
+  }
 
   ${gb ? 'var o : FsOut; o.color = vec4f(rgb, 1.0); o.nd = vec4f(in.normal, in.viewDepth); o.mval = _meta; return o;' : 'return vec4f(rgb, 1.0);'}
 }
@@ -299,7 +331,7 @@ export function createBillboardPass(device: GPUDevice, format: GPUTextureFormat,
       { binding: 5, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
       { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
       { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-      { binding: 8, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+      { binding: 8, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
       { binding: 9, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
       { binding: 10, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
       { binding: 11, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },

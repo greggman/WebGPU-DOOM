@@ -22,7 +22,7 @@ struct Globals {
   useUpscaled : u32,   // 0 = classic indexed WAD textures, 1 = AI-upscaled HD RGBA atlas
   usePbr      : u32,   // 0 = classic DOOM shading, 1 = realtime PBR + normal/ORM/emissive maps
   useWaterPbr : u32,   // 0 = standard liquid flat/PBR, 1 = deferred to post-process Water/Liquid PBR pass
-  _p1         : u32,
+  holidayMode : u32,   // 1 when a Christmas Render Pack is active (enables festive Spectre fuzz sheen)
   _p2         : u32,
 };
 `;
@@ -422,6 +422,7 @@ export function writeGlobals(
   useUpscaled = false,
   usePbr = false,
   useWaterPbr = false,
+  holidayMode = false,
 ): void {
   globalsF32.set(mvp);
   globalsView.setUint32(64, paletteRow, true);
@@ -430,5 +431,6 @@ export function writeGlobals(
   globalsView.setUint32(76, useUpscaled ? 1 : 0, true);
   globalsView.setUint32(80, usePbr ? 1 : 0, true);
   globalsView.setUint32(84, useWaterPbr ? 1 : 0, true);
+  globalsView.setUint32(88, holidayMode ? 1 : 0, true);
   device.queue.writeBuffer(pass.globals, 0, globalsScratch);
 }

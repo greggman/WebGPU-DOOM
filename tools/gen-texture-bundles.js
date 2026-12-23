@@ -28,6 +28,10 @@ export const DEFAULT_TEXTURE_MANIFESTS = [
   'texture/upscaled/manifest.json',
   'texture/pbr/original/manifest.json',
   'texture/pbr/upscaled/manifest.json',
+  'texture/christmas/retro/manifest.json',
+  'texture/christmas/upscaled/manifest.json',
+  'texture/christmas/pbr/original/manifest.json',
+  'texture/christmas/pbr/upscaled/manifest.json',
 ];
 
 /** Same allow-list as the runtime manifest parsers: category dir + safe name + (sub)extension. */

@@ -13,6 +13,7 @@ import type { LiquidSectorBounds, WorldBounds } from './level.js';
 import { MT, sprNames, states } from './info.js';
 import { FRACUNIT } from './m_fixed.js';
 import { MAX_PBR_LIGHTS } from './pbr.js';
+import { evalBulbTwinkle, type ChristmasStrandLight } from './christmas.js';
 
 export interface StaticSectorLight {
   sectorIndex: number;
@@ -360,6 +361,11 @@ function pushCandidate(
   return count + 1;
 }
 
+export interface ChristmasPbrLightOptions {
+  readonly strandLights?: readonly ChristmasStrandLight[];
+  readonly holidayMonsters?: boolean;
+}
+
 /**
  * Collect up to MAX_PBR_LIGHTS (24) dynamic & sector lights around the camera
  * into caller-owned Float32Arrays without mutating playsim state.
@@ -377,6 +383,7 @@ export function collectPbrLights(
   outColInt: Float32Array,
   frustum?: PbrCameraFrustum,
   viewerSector = -1,
+  christmas?: ChristmasPbrLightOptions,
 ): number {
   const cx = camPos[0];
   const cy = camPos[1];
@@ -406,7 +413,26 @@ export function collectPbrLights(
       if (!mo.player) {
         const st = states[mo.state];
         const sprName = st ? sprNames[st.sprite] : '';
-        const spec = classifyThingLight(mo.type, sprName, Boolean(st?.fullbright));
+        let spec = classifyThingLight(mo.type, sprName, Boolean(st?.fullbright));
+        // Festive holiday monster glows (fairy-lit Imps, Rudolph Pinky nose, Krampus Baron)
+        if (!spec && christmas?.holidayMonsters && mo.health > 0) {
+          if (mo.type === MT.MT_TROOP) {
+            const hue = Math.sin(timeSec * 2.6 + (mo.x / FRACUNIT) * 0.05);
+            spec = {
+              r: hue > 0 ? 1.0 : 0.25,
+              g: 0.72,
+              b: hue < 0 ? 0.95 : 0.22,
+              intensity: 1.05,
+              radius: 135,
+              yOffset: 34,
+              flicker: true,
+            };
+          } else if (mo.type === MT.MT_SERGEANT) {
+            spec = { r: 1.0, g: 0.12, b: 0.10, intensity: 1.35, radius: 130, yOffset: 32, flicker: true };
+          } else if (mo.type === MT.MT_BRUISER) {
+            spec = { r: 0.95, g: 0.35, b: 0.18, intensity: 1.45, radius: 170, yOffset: 44, flicker: true };
+          }
+        }
         if (spec) {
           const wx = mo.x / FRACUNIT;
           const wy = mo.z / FRACUNIT + spec.yOffset;
@@ -459,6 +485,29 @@ export function collectPbrLights(
         sl.r, sl.g, sl.b, intensity,
         (intensity * sl.radius * 0.55) / (1.0 + dist2 * 0.0001),
       );
+    }
+  }
+
+  // 4. Twinkling Christmas wall light strands (active only for Christmas Render Packs)
+  const holidayStrands = christmas?.strandLights;
+  if (holidayStrands && holidayStrands.length > 0) {
+    for (let i = 0; i < holidayStrands.length; i++) {
+      const hl = holidayStrands[i];
+      const dx = hl.x - cx;
+      const dy = hl.y - cy;
+      const dz = hl.z - cz;
+      const dist2 = dx * dx + dy * dy + dz * dz;
+      const maxReach = hl.radius + 520;
+      if (dist2 < maxReach * maxReach && (!frustum || isSphereInFrustum(frustum, hl.x, hl.y, hl.z, hl.radius))) {
+        const tw = evalBulbTwinkle(timeSec, hl.phase);
+        const intensity = hl.intensity * (0.65 + 0.50 * tw);
+        nCand = pushCandidate(
+          nCand,
+          hl.x, hl.y, hl.z, hl.radius,
+          hl.r, hl.g, hl.b, intensity,
+          (intensity * hl.radius * 0.78) / (1.0 + dist2 * 0.00014),
+        );
+      }
     }
   }
 

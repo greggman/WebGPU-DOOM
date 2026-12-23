@@ -14,11 +14,14 @@ import type { PostProcess } from './postprocess.js';
 import { buildTextureArray, type TextureArray } from '../textures.js';
 import {
   ATLAS_MIP_LEVELS,
+  DEFAULT_MANIFEST_URL,
   createEmptyHdInfo,
+  loadAndPackUpscaledLayered,
   renderAtlasPages,
   UpscaledPackLoader,
   type AssetRequest,
   type PackedAtlasLayout,
+  type UpscaledConfig,
   type UpscaledControl,
   type UpscaledStatus,
 } from '../upscaled.js';
@@ -27,12 +30,23 @@ import {
   MAX_PBR_LIGHTS,
   PBR_UNIFORM_BYTES,
   PbrPackLoader,
+  loadAndPackPbrLayered,
   type PbrAssetRequest,
   type PbrConfig,
   type PbrControl,
   type PbrManifest,
   type PbrStatus,
 } from '../pbr.js';
+import {
+  CHRISTMAS_HALO_STRIDE,
+  CHRISTMAS_SNOW_STRIDE,
+  CHRISTMAS_UNIFORM_BYTES,
+  CHRISTMAS_WIRE_STRIDE,
+  WGSL_CHRISTMAS_HALO_SHADER,
+  WGSL_CHRISTMAS_SNOW_SHADER,
+  WGSL_CHRISTMAS_WIRE_SHADER,
+} from '../christmas.js';
+import { HOLIDAY_BANNER_PATCH_NAME, createHolidayBannerPlaceholderPatch } from '../christmas-greeting.js';
 import { spriteTextures } from '../things.js';
 import { initSpriteDefs } from '../sprites.js';
 import { statusBarLumps, weaponSpriteLumps, fontLumps } from '../st_stuff.js';
@@ -66,8 +80,26 @@ const GUV_CLEAR = { r: 0, g: 0, b: 0, a: 0 };
  *  entry (main.ts) tree-shakes the whole effect library out of its bundle. */
 export type PostProcessFactory = (device: GPUDevice, format: GPUTextureFormat) => PostProcess;
 
+interface HdGpuSet {
+  key: string;
+  spriteTex: GPUTexture | null;
+  spriteInfo: Float32Array<ArrayBuffer>;
+  hudTex: GPUTexture | null;
+  hudInfo: Float32Array<ArrayBuffer>;
+  hasWorldAssets: boolean;
+}
+
+interface HdConfigCache {
+  key: string;
+  baseUrl: string | null;
+  overlayUrl: string | null;
+  nearestFilter: boolean;
+  sharedSet: HdGpuSet | null;
+  sharedPromise: Promise<boolean> | null;
+}
+
 interface PbrGpuSet {
-  manifestUrl: string;
+  key: string;
   normalTex: GPUTexture;
   ormTex: GPUTexture;
   emiTex: GPUTexture;
@@ -75,7 +107,9 @@ interface PbrGpuSet {
 }
 
 interface PbrManifestCache {
-  loader: PbrPackLoader;
+  key: string;
+  baseUrl: string;
+  overlayUrl: string | null;
   spriteSet: PbrGpuSet | null;
   hudSet: PbrGpuSet | null;
   sharedPromise: Promise<boolean> | null;
@@ -102,17 +136,24 @@ interface LevelGpu {
   spriteLayer: Map<string, number>;
   worldTextures: LevelGeometry['textures'];
   skyLayer: number;
+  worldHdKey: string | null;
   worldHdTex: GPUTexture | null;
   worldHdInfoBuf: GPUBuffer;
   spriteHdInfoBuf: GPUBuffer;
   worldPbr: {
-    manifestUrl: string;
+    key: string;
     normalTex: GPUTexture;
     ormTex: GPUTexture;
     emiTex: GPUTexture;
   } | null;
   worldPbrInfoBuf: GPUBuffer;
   spritePbrInfoBuf: GPUBuffer;
+  christmasWireVbo: GPUBuffer | null;
+  christmasWireCount: number;
+  christmasHaloVbo: GPUBuffer | null;
+  christmasHaloCount: number;
+  christmasSnowVbo: GPUBuffer | null;
+  christmasSnowCount: number;
 }
 
 export async function createWebGPUBackend(
@@ -175,8 +216,109 @@ export async function createWebGPUBackend(
     [
       { name: CROSSHAIR_PATCH_NAME, img: createCrosshairPatch() },
       { name: STBAR_SIDE_NAME, img: createStbarSidePatch() },
+      { name: HOLIDAY_BANNER_PATCH_NAME, img: createHolidayBannerPlaceholderPatch() },
     ],
   );
+
+  // ---- Christmas 3D environment pipelines (wall light strands + outdoor snow) ----
+  const christmasUniformBuf = device.createBuffer({
+    label: 'christmas-uniforms',
+    size: CHRISTMAS_UNIFORM_BYTES,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  const christmasUniformScratch = new Float32Array(CHRISTMAS_UNIFORM_BYTES / 4);
+  const christmasLayout = device.createBindGroupLayout({
+    entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }],
+  });
+  const christmasBindGroup = device.createBindGroup({
+    layout: christmasLayout,
+    entries: [{ binding: 0, resource: { buffer: christmasUniformBuf } }],
+  });
+  const christmasPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [christmasLayout] });
+  const christmasOpaqueTargets: GPUColorTargetState[] = gbf
+    ? [{ format }, { format: gbf }, { format: GUV_FORMAT }]
+    : [{ format }];
+  const christmasAlphaBlend: GPUBlendState = {
+    color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+    alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+  };
+  const christmasAddBlend: GPUBlendState = {
+    color: { srcFactor: 'src-alpha', dstFactor: 'one', operation: 'add' },
+    alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+  };
+  const christmasHaloTargets: GPUColorTargetState[] = gbf
+    ? [{ format, blend: christmasAddBlend }, { format: gbf, writeMask: 0 }, { format: GUV_FORMAT, writeMask: 0 }]
+    : [{ format, blend: christmasAddBlend }];
+  const christmasSnowTargets: GPUColorTargetState[] = gbf
+    ? [{ format, blend: christmasAlphaBlend }, { format: gbf, writeMask: 0 }, { format: GUV_FORMAT, writeMask: 0 }]
+    : [{ format, blend: christmasAlphaBlend }];
+
+  const christmasWirePipeline = device.createRenderPipeline({
+    label: 'christmas-wire',
+    layout: christmasPipeLayout,
+    vertex: {
+      module: device.createShaderModule({ label: 'christmas-wire', code: WGSL_CHRISTMAS_WIRE_SHADER(!!gbf) }),
+      entryPoint: 'vs',
+      buffers: [{
+        arrayStride: CHRISTMAS_WIRE_STRIDE,
+        attributes: [
+          { shaderLocation: 0, offset: 0, format: 'float32x3' },
+          { shaderLocation: 1, offset: 12, format: 'float32x3' },
+          { shaderLocation: 2, offset: 24, format: 'float32' },
+          { shaderLocation: 3, offset: 28, format: 'float32' },
+        ],
+      }],
+    },
+    fragment: {
+      module: device.createShaderModule({ label: 'christmas-wire-fs', code: WGSL_CHRISTMAS_WIRE_SHADER(!!gbf) }),
+      entryPoint: 'fs',
+      targets: christmasOpaqueTargets,
+    },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+  });
+
+  const christmasHaloMod = device.createShaderModule({ label: 'christmas-halo', code: WGSL_CHRISTMAS_HALO_SHADER(!!gbf) });
+  const christmasHaloPipeline = device.createRenderPipeline({
+    label: 'christmas-halo',
+    layout: christmasPipeLayout,
+    vertex: {
+      module: christmasHaloMod,
+      entryPoint: 'vs',
+      buffers: [{
+        arrayStride: CHRISTMAS_HALO_STRIDE,
+        stepMode: 'instance',
+        attributes: [
+          { shaderLocation: 0, offset: 0, format: 'float32x4' },
+          { shaderLocation: 1, offset: 16, format: 'float32x4' },
+        ],
+      }],
+    },
+    fragment: { module: christmasHaloMod, entryPoint: 'fs', targets: christmasHaloTargets },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
+  });
+
+  const christmasSnowMod = device.createShaderModule({ label: 'christmas-snow', code: WGSL_CHRISTMAS_SNOW_SHADER(!!gbf) });
+  const christmasSnowPipeline = device.createRenderPipeline({
+    label: 'christmas-snow',
+    layout: christmasPipeLayout,
+    vertex: {
+      module: christmasSnowMod,
+      entryPoint: 'vs',
+      buffers: [{
+        arrayStride: CHRISTMAS_SNOW_STRIDE,
+        stepMode: 'instance',
+        attributes: [
+          { shaderLocation: 0, offset: 0, format: 'float32x4' },
+          { shaderLocation: 1, offset: 16, format: 'float32x4' },
+        ],
+      }],
+    },
+    fragment: { module: christmasSnowMod, entryPoint: 'fs', targets: christmasSnowTargets },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
+  });
 
   // ---- Shared samplers & dummy fallback textures --------------------------
   const hdSampler = device.createSampler({
@@ -194,6 +336,13 @@ export async function createWebGPUBackend(
     mipmapFilter: 'linear',
     maxAnisotropy: 1,
     lodMaxClamp: ATLAS_MIP_LEVELS - 1,
+  });
+  const hdNearestSampler = device.createSampler({
+    label: 'hd-nearest-sampler',
+    magFilter: 'nearest',
+    minFilter: 'nearest',
+    mipmapFilter: 'nearest',
+    lodMaxClamp: 0,
   });
 
   function makeSolidDummyArrayTex(label: string, r: number, g: number, b: number, a: number): GPUTexture {
@@ -261,38 +410,65 @@ export async function createWebGPUBackend(
     return buf;
   }
 
-  // ---- Upscaled texture state ---------------------------------------------
-  const hdLoader = new UpscaledPackLoader();
-  let spriteHdTex: GPUTexture | null = null;
-  let spriteHdLayoutInfo: Float32Array<ArrayBuffer> | null = null;
-  let hudHdLoaded = false;
-  let sharedHdPromise: Promise<boolean> | null = null;
+  // ---- Upscaled & overlay texture state (cached by base+overlay key) ------
+  const hdLoaders = new Map<string, UpscaledPackLoader>();
+  const hdCaches = new Map<string, HdConfigCache>();
+  const getHdLoader = (url: string): UpscaledPackLoader => {
+    let l = hdLoaders.get(url);
+    if (!l) { l = new UpscaledPackLoader(url); hdLoaders.set(url, l); }
+    return l;
+  };
+  const makeHdKey = (baseUrl: string | null, overlayUrl: string | null, nearest: boolean): string =>
+    `${baseUrl ?? 'wad'}|${overlayUrl ?? ''}|${nearest ? 'n' : 'l'}`;
+  const getHdCache = (baseUrl: string | null, overlayUrl: string | null, nearestFilter: boolean): HdConfigCache => {
+    const key = makeHdKey(baseUrl, overlayUrl, nearestFilter);
+    let c = hdCaches.get(key);
+    if (!c) {
+      c = { key, baseUrl, overlayUrl, nearestFilter, sharedSet: null, sharedPromise: null };
+      hdCaches.set(key, c);
+    }
+    return c;
+  };
 
   let upscaledWant = false;
   let upscaledEnabled = false;
   let upscaledStatus: UpscaledStatus = 'off';
+  let upscaledKey: string | null = null;
+  let upscaledNearest = false;
   let upscaledSeq = 0;
   const upscaledListeners = new Set<(enabled: boolean, status: UpscaledStatus) => void>();
 
-  // ---- PBR texture & shading state ----------------------------------------
+  // ---- PBR texture & shading state (base loaders shared across overlays) --
+  const pbrLoaders = new Map<string, PbrPackLoader>();
   const pbrCaches = new Map<string, PbrManifestCache>();
+  const getPbrLoader = (url: string): PbrPackLoader => {
+    let l = pbrLoaders.get(url);
+    if (!l) { l = new PbrPackLoader(url); pbrLoaders.set(url, l); }
+    return l;
+  };
+  const makePbrKey = (baseUrl: string, overlayUrl: string | null): string =>
+    `${baseUrl}|${overlayUrl ?? ''}`;
+  const getPbrCache = (baseUrl: string, overlayUrl: string | null = null): PbrManifestCache => {
+    const key = makePbrKey(baseUrl, overlayUrl);
+    let c = pbrCaches.get(key);
+    if (!c) {
+      c = { key, baseUrl, overlayUrl, spriteSet: null, hudSet: null, sharedPromise: null };
+      pbrCaches.set(key, c);
+    }
+    return c;
+  };
+
   let pbrWant = false;
   let pbrEnabled = false;
   let pbrStatus: PbrStatus = 'off';
   let pbrManifestUrl: string | null = null;
+  let pbrCacheKey: string | null = null;
   let pbrSeq = 0;
   const pbrListeners = new Set<(enabled: boolean, status: PbrStatus) => void>();
 
+  let christmasMode = false;
+  let christmasRetro = false;
   let levelGen = 0;
-
-  function getPbrCache(manifestUrl: string): PbrManifestCache {
-    let c = pbrCaches.get(manifestUrl);
-    if (!c) {
-      c = { loader: new PbrPackLoader(manifestUrl), spriteSet: null, hudSet: null, sharedPromise: null };
-      pbrCaches.set(manifestUrl, c);
-    }
-    return c;
-  }
 
   function notifyUpscaled(): void {
     for (const fn of upscaledListeners) fn(upscaledEnabled, upscaledStatus);
@@ -311,10 +487,13 @@ export async function createWebGPUBackend(
   }
 
   function rebuildLevelBindGroups(cur: LevelGpu): void {
+    const activeHdCache = upscaledKey ? hdCaches.get(upscaledKey) : null;
+    const activeSpriteHdTex = activeHdCache?.sharedSet?.spriteTex ?? null;
+    const activeHdSampler = upscaledNearest ? hdNearestSampler : hdSampler;
     const worldView = (cur.worldHdTex ?? dummyHdTex).createView({ dimension: '2d-array' });
-    const sprView = (spriteHdTex ?? dummyHdTex).createView({ dimension: '2d-array' });
+    const sprView = (activeSpriteHdTex ?? dummyHdTex).createView({ dimension: '2d-array' });
 
-    const activeSpritePbr = pbrManifestUrl ? getPbrCache(pbrManifestUrl).spriteSet : null;
+    const activeSpritePbr = pbrCacheKey ? pbrCaches.get(pbrCacheKey)?.spriteSet ?? null : null;
     const worldPbrNrm = (cur.worldPbr?.normalTex ?? dummyPbrNormalTex).createView({ dimension: '2d-array' });
     const worldPbrOrm = (cur.worldPbr?.ormTex ?? dummyPbrOrmTex).createView({ dimension: '2d-array' });
     const worldPbrEmi = (cur.worldPbr?.emiTex ?? dummyPbrEmiTex).createView({ dimension: '2d-array' });
@@ -334,7 +513,7 @@ export async function createWebGPUBackend(
         { binding: 5, resource: { buffer: cur.sectorLightBuf } },
         { binding: 6, resource: { buffer: cur.texTransBuf } },
         { binding: 7, resource: worldView },
-        { binding: 8, resource: hdSampler },
+        { binding: 8, resource: activeHdSampler },
         { binding: 9, resource: { buffer: cur.worldHdInfoBuf } },
         { binding: 10, resource: worldPbrNrm },
         { binding: 11, resource: worldPbrOrm },
@@ -352,7 +531,7 @@ export async function createWebGPUBackend(
         { binding: 2, resource: cur.atlas.texture.createView() },
         { binding: 3, resource: { buffer: cur.atlas.sizes } },
         { binding: 4, resource: worldView },
-        { binding: 5, resource: hdSampler },
+        { binding: 5, resource: activeHdSampler },
         { binding: 6, resource: { buffer: cur.worldHdInfoBuf } },
       ],
     });
@@ -366,7 +545,7 @@ export async function createWebGPUBackend(
         { binding: 4, resource: { buffer: cur.atlas.sizes } },
         { binding: 5, resource: { buffer: spritePass.camera } },
         { binding: 6, resource: sprView },
-        { binding: 7, resource: hdSampler },
+        { binding: 7, resource: activeHdSampler },
         { binding: 8, resource: { buffer: cur.spriteHdInfoBuf } },
         { binding: 9, resource: sprPbrNrm },
         { binding: 10, resource: sprPbrOrm },
@@ -378,12 +557,18 @@ export async function createWebGPUBackend(
     });
   }
 
-  async function ensureSharedHdLoaded(): Promise<boolean> {
-    if (spriteHdTex && hudHdLoaded) return true;
-    if (!sharedHdPromise) {
-      sharedHdPromise = (async () => {
-        const manifest = await hdLoader.loadManifest();
-        if (!manifest) return false;
+  async function ensureSharedHdLoaded(cache: HdConfigCache): Promise<boolean> {
+    if (cache.sharedSet) return true;
+    if (!cache.sharedPromise) {
+      cache.sharedPromise = (async () => {
+        const baseLoader = cache.baseUrl ? getHdLoader(cache.baseUrl) : null;
+        const overlayLoader = cache.overlayUrl ? getHdLoader(cache.overlayUrl) : null;
+        const [baseManifest, overlayManifest] = await Promise.all([
+          baseLoader ? baseLoader.loadManifest() : Promise.resolve(null),
+          overlayLoader ? overlayLoader.loadManifest() : Promise.resolve(null),
+        ]);
+        if (baseLoader && !baseManifest) return false;
+        if (overlayLoader && !overlayManifest) return false;
 
         const sprReqs: AssetRequest[] = sprTex.map((t, i) => ({
           layer: i,
@@ -397,58 +582,88 @@ export async function createWebGPUBackend(
         }));
 
         const [sprPacked, hudPacked] = await Promise.all([
-          hdLoader.loadAndPack(sprTex.length, sprReqs),
-          hdLoader.loadAndPack(hud.patchNames.length, hudReqs),
+          loadAndPackUpscaledLayered(sprTex.length, sprReqs, baseLoader, overlayLoader),
+          loadAndPackUpscaledLayered(hud.patchNames.length, hudReqs, baseLoader, overlayLoader),
         ]);
         if (!sprPacked || !hudPacked) return false;
         if (sprPacked.loadedCount === 0 && hudPacked.loadedCount === 0) return false;
 
-        spriteHdTex = uploadPackedAtlasTexture('hd-sprites', sprPacked.layout, sprPacked.bitmaps);
-        spriteHdLayoutInfo = sprPacked.layout.infoData;
-        const hudHdTex = uploadPackedAtlasTexture('hd-hud', hudPacked.layout, hudPacked.bitmaps);
-        hud.setHdAtlas(hudHdTex, hudPacked.layout.infoData);
-        hudHdLoaded = true;
+        const hasWorldAssets = Boolean(
+          (baseManifest && (Object.keys(baseManifest.categories.walls).length > 0 || Object.keys(baseManifest.categories.flats).length > 0)) ||
+          (overlayManifest && (Object.keys(overlayManifest.categories.walls).length > 0 || Object.keys(overlayManifest.categories.flats).length > 0)),
+        );
+
+        cache.sharedSet = {
+          key: cache.key,
+          spriteTex: sprPacked.loadedCount > 0 ? uploadPackedAtlasTexture('hd-sprites', sprPacked.layout, sprPacked.bitmaps) : null,
+          spriteInfo: sprPacked.layout.infoData,
+          hudTex: hudPacked.loadedCount > 0 ? uploadPackedAtlasTexture('hd-hud', hudPacked.layout, hudPacked.bitmaps) : null,
+          hudInfo: hudPacked.layout.infoData,
+          hasWorldAssets,
+        };
         return true;
       })();
     }
-    const ok = await sharedHdPromise;
-    if (!ok) sharedHdPromise = null;
+    const ok = await cache.sharedPromise;
+    if (!ok) cache.sharedPromise = null;
     return ok;
   }
 
-  async function loadWorldHdForCurrentLevel(gen: number): Promise<boolean> {
+  async function loadWorldHdForCurrentLevel(cache: HdConfigCache, gen: number): Promise<boolean> {
     const cur = gpu;
     if (!cur) return true;
+    const shared = cache.sharedSet;
+    if (!shared?.hasWorldAssets) {
+      // Delta overlay with sprites only (e.g. Christmas Retro / Christmas Retro PBR): keep 1x WAD walls/flats!
+      cur.worldHdTex?.destroy();
+      cur.worldHdTex = null;
+      cur.worldHdKey = cache.key;
+      cur.worldHdInfoBuf.destroy();
+      cur.spriteHdInfoBuf.destroy();
+      cur.worldHdInfoBuf = makeStorageBuffer('hd-world-info', createEmptyHdInfo(cur.worldTextures.length));
+      cur.spriteHdInfoBuf = makeStorageBuffer('hd-sprite-info', buildSpriteInfoForLevel(cur.worldTextures.length, shared?.spriteInfo ?? null));
+      rebuildLevelBindGroups(cur);
+      return true;
+    }
+
+    const baseLoader = cache.baseUrl ? getHdLoader(cache.baseUrl) : null;
+    const overlayLoader = cache.overlayUrl ? getHdLoader(cache.overlayUrl) : null;
     const reqs: AssetRequest[] = cur.worldTextures.map((t, i) => ({
       layer: i,
       category: t.category === 'flats' ? 'flats' : 'walls',
       name: t.name,
       skyWrapX: i === cur.skyLayer,
     }));
-    const packed = await hdLoader.loadAndPack(cur.worldTextures.length, reqs);
+    const packed = await loadAndPackUpscaledLayered(cur.worldTextures.length, reqs, baseLoader, overlayLoader);
     if (!packed || gen !== levelGen || gpu !== cur) return false;
-    const nextTex = uploadPackedAtlasTexture('hd-world', packed.layout, packed.bitmaps);
+    const nextTex = packed.loadedCount > 0 ? uploadPackedAtlasTexture('hd-world', packed.layout, packed.bitmaps) : null;
     if (gen !== levelGen || gpu !== cur) {
-      nextTex.destroy();
+      nextTex?.destroy();
       return false;
     }
     cur.worldHdTex?.destroy();
     cur.worldHdInfoBuf.destroy();
     cur.spriteHdInfoBuf.destroy();
     cur.worldHdTex = nextTex;
+    cur.worldHdKey = cache.key;
     cur.worldHdInfoBuf = makeStorageBuffer('hd-world-info', packed.layout.infoData);
-    cur.spriteHdInfoBuf = makeStorageBuffer('hd-sprite-info', buildSpriteInfoForLevel(cur.worldTextures.length, spriteHdLayoutInfo));
+    cur.spriteHdInfoBuf = makeStorageBuffer('hd-sprite-info', buildSpriteInfoForLevel(cur.worldTextures.length, shared.spriteInfo));
     rebuildLevelBindGroups(cur);
     return true;
   }
 
-  async function ensureSharedPbrLoaded(manifestUrl: string): Promise<boolean> {
-    const cache = getPbrCache(manifestUrl);
+  async function ensureSharedPbrLoaded(cache: PbrManifestCache): Promise<boolean> {
     if (cache.spriteSet && cache.hudSet) return true;
     if (!cache.sharedPromise) {
       cache.sharedPromise = (async () => {
-        const manifest = await cache.loader.loadManifest();
-        if (!manifest) return false;
+        const baseLoader = getPbrLoader(cache.baseUrl);
+        const overlayLoader = cache.overlayUrl ? getPbrLoader(cache.overlayUrl) : null;
+        const [baseManifest, overlayManifest] = await Promise.all([
+          baseLoader.loadManifest(),
+          overlayLoader ? overlayLoader.loadManifest() : Promise.resolve(null),
+        ]);
+        if (!baseManifest || (overlayLoader && !overlayManifest)) return false;
+
         const sprReqs: PbrAssetRequest[] = sprTex.map((t, i) => ({
           layer: i,
           category: 'sprites',
@@ -468,13 +683,13 @@ export async function createWebGPUBackend(
           });
         }
         const [sprPacked, hudPacked] = await Promise.all([
-          cache.loader.loadAndPack(sprTex.length, sprReqs),
-          cache.loader.loadAndPack(hud.patchNames.length, hudReqs),
+          loadAndPackPbrLayered(sprTex.length, sprReqs, baseLoader, overlayLoader),
+          loadAndPackPbrLayered(hud.patchNames.length, hudReqs, baseLoader, overlayLoader),
         ]);
         if (!sprPacked || sprPacked.loadedCount === 0 || !hudPacked) return false;
 
         cache.spriteSet = {
-          manifestUrl,
+          key: cache.key,
           normalTex: uploadPackedAtlasTexture('pbr-spr-nrm', sprPacked.layout, sprPacked.normalBitmaps, '#8080ff'),
           ormTex: uploadPackedAtlasTexture('pbr-spr-orm', sprPacked.layout, sprPacked.ormBitmaps, '#ffc000'),
           emiTex: sprPacked.emissiveCount > 0
@@ -483,7 +698,7 @@ export async function createWebGPUBackend(
           infoData: sprPacked.layout.infoData,
         };
         cache.hudSet = {
-          manifestUrl,
+          key: cache.key,
           normalTex: uploadPackedAtlasTexture('pbr-hud-nrm', hudPacked.layout, hudPacked.normalBitmaps, '#8080ff'),
           ormTex: uploadPackedAtlasTexture('pbr-hud-orm', hudPacked.layout, hudPacked.ormBitmaps, '#ffc000'),
           emiTex: hudPacked.emissiveCount > 0
@@ -499,10 +714,11 @@ export async function createWebGPUBackend(
     return ok;
   }
 
-  async function loadWorldPbrForCurrentLevel(manifestUrl: string, gen: number): Promise<boolean> {
+  async function loadWorldPbrForCurrentLevel(cache: PbrManifestCache, gen: number): Promise<boolean> {
     const cur = gpu;
     if (!cur) return true;
-    const cache = getPbrCache(manifestUrl);
+    const baseLoader = getPbrLoader(cache.baseUrl);
+    const overlayLoader = cache.overlayUrl ? getPbrLoader(cache.overlayUrl) : null;
     const reqs: PbrAssetRequest[] = cur.worldTextures.map((t, i) => ({
       layer: i,
       category: t.category === 'flats' ? 'flats' : 'walls',
@@ -510,7 +726,7 @@ export async function createWebGPUBackend(
       skyWrapX: i === cur.skyLayer,
       liquid: t.category === 'flats' && isLiquidFlat(t.name),
     }));
-    const packed = await cache.loader.loadAndPack(cur.worldTextures.length, reqs);
+    const packed = await loadAndPackPbrLayered(cur.worldTextures.length, reqs, baseLoader, overlayLoader);
     if (!packed || packed.loadedCount === 0 || gen !== levelGen || gpu !== cur) return false;
 
     const normalTex = uploadPackedAtlasTexture('pbr-world-nrm', packed.layout, packed.normalBitmaps, '#8080ff');
@@ -535,7 +751,7 @@ export async function createWebGPUBackend(
     cur.spritePbrInfoBuf.destroy();
 
     const infoBuf = makeStorageBuffer('pbr-world-info', packed.layout.infoData);
-    cur.worldPbr = { manifestUrl, normalTex, ormTex, emiTex };
+    cur.worldPbr = { key: cache.key, normalTex, ormTex, emiTex };
     cur.worldPbrInfoBuf = infoBuf;
     cur.spritePbrInfoBuf = makeStorageBuffer(
       'pbr-sprite-info',
@@ -545,44 +761,81 @@ export async function createWebGPUBackend(
     return true;
   }
 
+  async function applyUpscaledConfig(cfg: UpscaledConfig): Promise<boolean> {
+    const seq = ++upscaledSeq;
+    upscaledWant = cfg.enabled;
+    if (!cfg.enabled) {
+      upscaledEnabled = false;
+      upscaledStatus = 'off';
+      upscaledNearest = false;
+      hud.setUpscaled(false, false);
+      notifyUpscaled();
+      return false;
+    }
+
+    const baseUrl = cfg.manifestUrl ?? (cfg.overlayManifestUrl ? null : DEFAULT_MANIFEST_URL);
+    const overlayUrl = cfg.overlayManifestUrl ?? null;
+    const nearest = Boolean(cfg.nearestFilter);
+    const cache = getHdCache(baseUrl, overlayUrl, nearest);
+    const prevKey = upscaledKey;
+    upscaledKey = cache.key;
+    upscaledNearest = nearest;
+
+    if (upscaledEnabled && upscaledStatus === 'on' && prevKey === cache.key && (!gpu || gpu.worldHdKey === cache.key)) {
+      return true;
+    }
+
+    upscaledStatus = 'loading';
+    notifyUpscaled();
+    const sharedOk = await ensureSharedHdLoaded(cache);
+    if (seq !== upscaledSeq || !upscaledWant) return false;
+    if (!sharedOk) {
+      upscaledEnabled = false;
+      upscaledStatus = 'error';
+      hud.setUpscaled(false, false);
+      notifyUpscaled();
+      return false;
+    }
+
+    const shared = cache.sharedSet!;
+    hud.setHdAtlas(shared.hudTex ?? dummyHdTex, shared.hudInfo);
+
+    if (gpu && gpu.worldHdKey !== cache.key) {
+      const worldOk = await loadWorldHdForCurrentLevel(cache, levelGen);
+      if (seq !== upscaledSeq || !upscaledWant) return false;
+      if (!worldOk) {
+        upscaledEnabled = false;
+        upscaledStatus = 'error';
+        hud.setUpscaled(false, false);
+        notifyUpscaled();
+        return false;
+      }
+    } else if (gpu) {
+      gpu.spriteHdInfoBuf.destroy();
+      gpu.spriteHdInfoBuf = makeStorageBuffer('hd-sprite-info', buildSpriteInfoForLevel(gpu.worldTextures.length, shared.spriteInfo));
+      rebuildLevelBindGroups(gpu);
+    }
+
+    if (seq !== upscaledSeq || !upscaledWant) return false;
+    upscaledEnabled = true;
+    upscaledStatus = 'on';
+    hud.setUpscaled(true, nearest);
+    notifyUpscaled();
+    return true;
+  }
+
   const upscaled: UpscaledControl = {
     get enabled() { return upscaledEnabled; },
     get status() { return upscaledStatus; },
-    get manifest() { return hdLoader.manifest; },
-    async setEnabled(on: boolean): Promise<boolean> {
-      const seq = ++upscaledSeq;
-      upscaledWant = on;
-      if (!on) {
-        upscaledEnabled = false;
-        upscaledStatus = 'off';
-        hud.setUpscaled(false);
-        notifyUpscaled();
-        return false;
-      }
-      if (upscaledEnabled && upscaledStatus === 'on' && (!gpu || gpu.worldHdTex)) {
-        return true;
-      }
-      upscaledStatus = 'loading';
-      notifyUpscaled();
-      const sharedOk = await ensureSharedHdLoaded();
-      if (seq !== upscaledSeq || !upscaledWant) return false;
-      if (!sharedOk) {
-        upscaledEnabled = false;
-        upscaledStatus = 'error';
-        hud.setUpscaled(false);
-        notifyUpscaled();
-        return false;
-      }
-      if (gpu && !gpu.worldHdTex) {
-        await loadWorldHdForCurrentLevel(levelGen);
-      }
-      if (seq !== upscaledSeq || !upscaledWant) return false;
-      upscaledEnabled = true;
-      upscaledStatus = 'on';
-      hud.setUpscaled(true);
-      notifyUpscaled();
-      return true;
+    get manifest() {
+      const c = upscaledKey ? hdCaches.get(upscaledKey) : null;
+      const url = c?.overlayUrl ?? c?.baseUrl ?? DEFAULT_MANIFEST_URL;
+      return hdLoaders.get(url)?.manifest ?? null;
     },
+    setEnabled(on: boolean): Promise<boolean> {
+      return applyUpscaledConfig({ enabled: on, manifestUrl: DEFAULT_MANIFEST_URL });
+    },
+    setConfig: applyUpscaledConfig,
     toggle(): Promise<boolean> {
       return this.setEnabled(!upscaledWant);
     },
@@ -597,7 +850,7 @@ export async function createWebGPUBackend(
     get status() { return pbrStatus; },
     get activeManifestUrl() { return pbrManifestUrl; },
     get manifest(): PbrManifest | null {
-      return pbrManifestUrl ? getPbrCache(pbrManifestUrl).loader.manifest : null;
+      return pbrManifestUrl ? getPbrLoader(pbrManifestUrl).manifest : null;
     },
     async setConfig(cfg: PbrConfig): Promise<boolean> {
       const seq = ++pbrSeq;
@@ -611,17 +864,20 @@ export async function createWebGPUBackend(
       }
 
       const url = cfg.manifestUrl ?? DEFAULT_PBR_ORIGINAL_MANIFEST_URL;
-      const prevUrl = pbrManifestUrl;
+      const overlayUrl = cfg.overlayManifestUrl ?? null;
+      const cache = getPbrCache(url, overlayUrl);
+      const prevKey = pbrCacheKey;
       pbrManifestUrl = url;
+      pbrCacheKey = cache.key;
 
-      if (pbrEnabled && pbrStatus === 'on' && prevUrl === url && (!gpu || gpu.worldPbr?.manifestUrl === url)) {
+      if (pbrEnabled && pbrStatus === 'on' && prevKey === cache.key && (!gpu || gpu.worldPbr?.key === cache.key)) {
         return true;
       }
 
       pbrStatus = 'loading';
       notifyPbr();
 
-      const sharedOk = await ensureSharedPbrLoaded(url);
+      const sharedOk = await ensureSharedPbrLoaded(cache);
       if (seq !== pbrSeq || !pbrWant) return false;
       if (!sharedOk) {
         pbrEnabled = false;
@@ -631,8 +887,8 @@ export async function createWebGPUBackend(
         return false;
       }
 
-      if (gpu && gpu.worldPbr?.manifestUrl !== url) {
-        const worldOk = await loadWorldPbrForCurrentLevel(url, levelGen);
+      if (gpu && gpu.worldPbr?.key !== cache.key) {
+        const worldOk = await loadWorldPbrForCurrentLevel(cache, levelGen);
         if (seq !== pbrSeq || !pbrWant) return false;
         if (!worldOk) {
           pbrEnabled = false;
@@ -645,12 +901,12 @@ export async function createWebGPUBackend(
         gpu.spritePbrInfoBuf.destroy();
         gpu.spritePbrInfoBuf = makeStorageBuffer(
           'pbr-sprite-info',
-          buildSpriteInfoForLevel(gpu.worldTextures.length, getPbrCache(url).spriteSet?.infoData ?? null),
+          buildSpriteInfoForLevel(gpu.worldTextures.length, cache.spriteSet?.infoData ?? null),
         );
         rebuildLevelBindGroups(gpu);
       }
 
-      const hudSet = getPbrCache(url).hudSet;
+      const hudSet = cache.hudSet;
       if (hudSet) {
         hud.setPbrAtlas(hudSet.normalTex, hudSet.ormTex, hudSet.emiTex, hudSet.infoData);
       }
@@ -737,6 +993,9 @@ export async function createWebGPUBackend(
       }
       gpu.worldPbrInfoBuf.destroy();
       gpu.spritePbrInfoBuf.destroy();
+      gpu.christmasWireVbo?.destroy();
+      gpu.christmasHaloVbo?.destroy();
+      gpu.christmasSnowVbo?.destroy();
     }
     const spriteLayer = new Map<string, number>();
     for (let i = 0; i < sprTex.length; i++) spriteLayer.set(sprTex[i].name, geo.textures.length + i);
@@ -757,12 +1016,23 @@ export async function createWebGPUBackend(
     const texTransBuf = device.createBuffer({ label: 'tex-translation', size: Math.max(16, texTransData.byteLength), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     device.queue.writeBuffer(texTransBuf, 0, texTransData);
 
+    const activeHdCache = upscaledKey ? hdCaches.get(upscaledKey) ?? null : null;
     const worldHdInfoBuf = makeStorageBuffer('hd-world-info', createEmptyHdInfo(geo.textures.length));
-    const spriteHdInfoBuf = makeStorageBuffer('hd-sprite-info', buildSpriteInfoForLevel(geo.textures.length, spriteHdLayoutInfo));
+    const spriteHdInfoBuf = makeStorageBuffer('hd-sprite-info', buildSpriteInfoForLevel(geo.textures.length, activeHdCache?.sharedSet?.spriteInfo ?? null));
 
-    const activeSprPbrInfo = pbrManifestUrl ? (getPbrCache(pbrManifestUrl).spriteSet?.infoData ?? null) : null;
+    const activeSprPbrInfo = pbrCacheKey ? (pbrCaches.get(pbrCacheKey)?.spriteSet?.infoData ?? null) : null;
     const worldPbrInfoBuf = makeStorageBuffer('pbr-world-info', createEmptyHdInfo(geo.textures.length));
     const spritePbrInfoBuf = makeStorageBuffer('pbr-sprite-info', buildSpriteInfoForLevel(geo.textures.length, activeSprPbrInfo));
+
+    const makeStaticVbo = (label: string, data: Float32Array<ArrayBuffer>): GPUBuffer | null => {
+      if (data.byteLength === 0) return null;
+      const b = device.createBuffer({ label, size: data.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+      device.queue.writeBuffer(b, 0, data);
+      return b;
+    };
+    const christmasWireVbo = makeStaticVbo('christmas-wire-vbo', geo.christmas.wallLights.wireVertices);
+    const christmasHaloVbo = makeStaticVbo('christmas-halo-vbo', geo.christmas.wallLights.haloInstances);
+    const christmasSnowVbo = makeStaticVbo('christmas-snow-vbo', geo.christmas.snow.instances);
 
     gpu = {
       atlas, vbo, vboCapacity, count: geo.count,
@@ -777,28 +1047,40 @@ export async function createWebGPUBackend(
       spriteLayer,
       worldTextures: geo.textures,
       skyLayer: geo.skyLayer,
+      worldHdKey: null,
       worldHdTex: null,
       worldHdInfoBuf,
       spriteHdInfoBuf,
       worldPbr: null,
       worldPbrInfoBuf,
       spritePbrInfoBuf,
+      christmasWireVbo,
+      christmasWireCount: geo.christmas.wallLights.wireVertexCount,
+      christmasHaloVbo,
+      christmasHaloCount: geo.christmas.wallLights.haloCount,
+      christmasSnowVbo,
+      christmasSnowCount: geo.christmas.snow.count,
     };
     rebuildLevelBindGroups(gpu);
-    if (upscaledWant) {
+    if (upscaledWant && activeHdCache) {
       const gen = levelGen;
-      void ensureSharedHdLoaded().then((ok) => {
-        if (ok && upscaledWant && gen === levelGen) void loadWorldHdForCurrentLevel(gen);
-      });
-    }
-    if (pbrWant && pbrManifestUrl) {
-      const gen = levelGen;
-      const url = pbrManifestUrl;
-      void ensureSharedPbrLoaded(url).then((ok) => {
-        if (ok && pbrWant && pbrManifestUrl === url && gen === levelGen) {
-          void loadWorldPbrForCurrentLevel(url, gen);
+      const targetCache = activeHdCache;
+      void ensureSharedHdLoaded(targetCache).then((ok) => {
+        if (ok && upscaledWant && upscaledKey === targetCache.key && gen === levelGen) {
+          void loadWorldHdForCurrentLevel(targetCache, gen);
         }
       });
+    }
+    if (pbrWant && pbrCacheKey) {
+      const gen = levelGen;
+      const targetCache = pbrCaches.get(pbrCacheKey);
+      if (targetCache) {
+        void ensureSharedPbrLoaded(targetCache).then((ok) => {
+          if (ok && pbrWant && pbrCacheKey === targetCache.key && gen === levelGen) {
+            void loadWorldPbrForCurrentLevel(targetCache, gen);
+          }
+        });
+      }
     }
     console.log(`${geo.count / 3} tris, ${atlas.layerCount} layers, ${allThinkers().length} thinkers`);
   }
@@ -886,6 +1168,54 @@ export async function createWebGPUBackend(
       device.queue.writeBuffer(pbrUniformBuf, 0, pbrUniformScratch);
       hud.setPbr(true, yawRad, playerLight, extraLight, timeSec);
     },
+    setChristmasMode(enabled: boolean, retroStyle = false) {
+      christmasMode = enabled;
+      christmasRetro = retroStyle;
+    },
+    setHolidayBanner(bannerCanvas: HTMLCanvasElement | null, nearestFilter = false) {
+      hud.setHolidayBanner(bannerCanvas, nearestFilter);
+    },
+    drawChristmasEffects(mvp, cameraRight, cameraUp, timeSec, opts) {
+      if (!gpu || !rp) return;
+      const showLights = opts?.wallLights ?? true;
+      const showSnow = opts?.outdoorSnow ?? true;
+      const retro = opts?.retroStyle ?? christmasRetro;
+      if (!showLights && !showSnow) return;
+
+      christmasUniformScratch.set(mvp, 0);
+      christmasUniformScratch[16] = cameraRight[0];
+      christmasUniformScratch[17] = cameraRight[1];
+      christmasUniformScratch[18] = cameraRight[2];
+      christmasUniformScratch[19] = 0;
+      christmasUniformScratch[20] = cameraUp[0];
+      christmasUniformScratch[21] = cameraUp[1];
+      christmasUniformScratch[22] = cameraUp[2];
+      christmasUniformScratch[23] = 0;
+      christmasUniformScratch[24] = timeSec;
+      christmasUniformScratch[25] = retro ? 1.0 : 0.0;
+      christmasUniformScratch[26] = 0;
+      christmasUniformScratch[27] = 0;
+      device.queue.writeBuffer(christmasUniformBuf, 0, christmasUniformScratch);
+
+      rp.setViewport(vpX, vpY, vpW, vpH, 0, 1);
+      rp.setBindGroup(0, christmasBindGroup);
+
+      if (showLights && gpu.christmasWireVbo && gpu.christmasWireCount > 0) {
+        rp.setPipeline(christmasWirePipeline);
+        rp.setVertexBuffer(0, gpu.christmasWireVbo);
+        rp.draw(gpu.christmasWireCount);
+      }
+      if (showLights && gpu.christmasHaloVbo && gpu.christmasHaloCount > 0) {
+        rp.setPipeline(christmasHaloPipeline);
+        rp.setVertexBuffer(0, gpu.christmasHaloVbo);
+        rp.draw(6, gpu.christmasHaloCount);
+      }
+      if (showSnow && gpu.christmasSnowVbo && gpu.christmasSnowCount > 0) {
+        rp.setPipeline(christmasSnowPipeline);
+        rp.setVertexBuffer(0, gpu.christmasSnowVbo);
+        rp.draw(6, gpu.christmasSnowCount);
+      }
+    },
     spriteLayerOf: (name) => gpu?.spriteLayer.get(name),
     resize,
     setLevel,
@@ -960,6 +1290,7 @@ export async function createWebGPUBackend(
         upscaledEnabled,
         pbrEnabled,
         waterPbrOn,
+        christmasMode,
       );
       device.queue.writeBuffer(gpu!.sectorLightBuf, 0, sectorLight);
       device.queue.writeBuffer(gpu!.texTransBuf, 0, texTrans);

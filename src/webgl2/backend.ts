@@ -71,12 +71,6 @@ import { HOLIDAY_BANNER_PATCH_NAME, createHolidayBannerPlaceholderPatch } from '
 const gbDecl = (gb: boolean): string =>
   gb ? 'layout(location=0) out vec4 fragColor; layout(location=1) out vec4 o_nd; layout(location=2) out uvec4 o_meta;' : 'out vec4 fragColor;';
 
-const WORLD_DEPTH_VS = `#version 300 es
-invariant gl_Position;
-layout(location=0) in vec3 a_pos;
-uniform mat4 u_mvp;
-void main(){ gl_Position=u_mvp*vec4(a_pos,1.0); }`;
-
 const WORLD_DEPTH_FS = (gb: boolean): string => `#version 300 es
 precision highp float;
 ${gbDecl(gb)}
@@ -752,7 +746,11 @@ export function createWebGL2Backend(
     };
   };
 
-  const worldDepthProg = makeCachedProg(WORLD_DEPTH_VS, WORLD_DEPTH_FS(gb));
+  // The depth prepass must use the *same* vertex shader source as the passes it
+  // covers (all WORLD_VS(gb, true)): GLSL only guarantees identical gl_Position
+  // for identical code, and ANGLE/SwiftShader otherwise produce slightly different
+  // depths that make the LEQUAL main pass drop distant ceiling/floor pixels.
+  const worldDepthProg = makeCachedProg(WORLD_VS(gb, true), WORLD_DEPTH_FS(gb));
   const worldClassicOpaqueProg = makeCachedProg(WORLD_VS(gb, gb), WORLD_CLASSIC_FS(gb, false));
   const worldClassicMaskedProg = makeCachedProg(WORLD_VS(gb, gb), WORLD_CLASSIC_FS(gb, true));
   const worldPbrOpaqueProg = makeCachedProg(WORLD_VS(gb, true), WORLD_PBR_FS(gb, false));
@@ -1814,12 +1812,9 @@ export function createWebGL2Backend(
         if (prepass) {
           gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CCW);
           gl.colorMask(false, false, false, false);
-          gl.enable(gl.POLYGON_OFFSET_FILL);
-          gl.polygonOffset(0.0, 2.0);
           gl.useProgram(worldDepthProg.prog);
           gl.uniformMatrix4fv(worldDepthProg.mvp, false, mvp);
           gl.drawArrays(gl.TRIANGLES, 0, solidAndLiquid);
-          gl.disable(gl.POLYGON_OFFSET_FILL);
           gl.colorMask(true, true, true, true);
           gl.depthFunc(gl.LEQUAL);
           gl.depthMask(false);

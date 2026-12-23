@@ -1105,6 +1105,33 @@ export function createWebGL2Backend(
     return 'ok';
   }
 
+  // HUD material sets keyed by the manifests that actually supply them: an overlay
+  // that touches no HUD/weapon material (e.g. Christmas PBR) shares its base pack's
+  // set instead of uploading a second identical copy.
+  const hudPbrSets = new Map<string, Promise<PbrGlSet | null>>();
+  const getHudPbrSet = (
+    key: string,
+    reqs: PbrAssetRequest[],
+    baseLoader: PbrPackLoader,
+    overlayLoader: PbrPackLoader | null,
+  ): Promise<PbrGlSet | null> => {
+    let p = hudPbrSets.get(key);
+    if (!p) {
+      p = loadAndPackPbrLayered(hudReqs.length, reqs, baseLoader, overlayLoader).then((packed) => packed && {
+        key,
+        normalTex: uploadPackedAtlasTexture(packed.layout, packed.normalBitmaps, '#8080ff', false),
+        ormTex: uploadPackedAtlasTexture(packed.layout, packed.ormBitmaps, '#ffc000', false),
+        emiTex: packed.emissiveCount > 0
+          ? uploadPackedAtlasTexture(packed.layout, packed.emissiveBitmaps, '#000000', false)
+          : makeSolidArrayTex(0, 0, 0, 255),
+        infoData: packed.layout.infoData,
+      });
+      hudPbrSets.set(key, p);
+      void p.then((set) => { if (!set) hudPbrSets.delete(key); });
+    }
+    return p;
+  };
+
   async function ensureSharedPbrLoaded(cache: PbrGlCache): Promise<boolean> {
     if (cache.spriteSet && cache.hudSet) return true;
     if (!cache.sharedPromise) {
@@ -1129,11 +1156,14 @@ export function createWebGL2Backend(
             hudShade: true,
           });
         }
-        const [sprPacked, hudPacked] = await Promise.all([
+        const overlayHasHud = Boolean(overlayManifest) &&
+          hudPbrReqs.some((r) => overlayManifest!.categories[r.category]?.[r.name.toUpperCase()]);
+        const hudKey = `${cache.baseUrl}|${overlayHasHud ? cache.overlayUrl : ''}`;
+        const [sprPacked, hudSet] = await Promise.all([
           loadAndPackPbrLayered(sprTex.length, sprReqs, baseLoader, overlayLoader),
-          loadAndPackPbrLayered(hudReqs.length, hudPbrReqs, baseLoader, overlayLoader),
+          getHudPbrSet(hudKey, hudPbrReqs, baseLoader, overlayHasHud ? overlayLoader : null),
         ]);
-        if (!sprPacked || sprPacked.loadedCount === 0 || !hudPacked) return false;
+        if (!sprPacked || sprPacked.loadedCount === 0 || !hudSet) return false;
 
         cache.spriteSet = {
           key: cache.key,
@@ -1144,15 +1174,7 @@ export function createWebGL2Backend(
             : makeSolidArrayTex(0, 0, 0, 255),
           infoData: sprPacked.layout.infoData,
         };
-        cache.hudSet = {
-          key: cache.key,
-          normalTex: uploadPackedAtlasTexture(hudPacked.layout, hudPacked.normalBitmaps, '#8080ff', false),
-          ormTex: uploadPackedAtlasTexture(hudPacked.layout, hudPacked.ormBitmaps, '#ffc000', false),
-          emiTex: hudPacked.emissiveCount > 0
-            ? uploadPackedAtlasTexture(hudPacked.layout, hudPacked.emissiveBitmaps, '#000000', false)
-            : makeSolidArrayTex(0, 0, 0, 255),
-          infoData: hudPacked.layout.infoData,
-        };
+        cache.hudSet = hudSet;
         return true;
       })();
     }

@@ -439,7 +439,9 @@ void main(){
   vec2 duvdx = dFdx(v_uv), duvdy = dFdy(v_uv);
   vec4 hdRect = texelFetch(u_hdInfo, ivec2(v_layer * 2, 0), 0);
   vec4 hdMeta = texelFetch(u_hdInfo, ivec2(v_layer * 2 + 1, 0), 0);
-  if(u_useUpscaled != 0 && hdMeta.x >= 0.0) {
+  // Holiday Spectres have taller billboards than their WAD patch, so only they cut out
+  // with the upscaled alpha; every other pack keeps the original WAD silhouette.
+  if(u_holidayMode != 0 && u_useUpscaled != 0 && hdMeta.x >= 0.0) {
     vec2 halfTexel = vec2(0.5) / max(hdMeta.zw, vec2(1.0));
     vec2 sampleUV = hdRect.xy + clamp(v_uv, halfTexel, vec2(1.0) - halfTexel) * hdRect.zw;
     vec4 hdTex = textureGrad(u_hdAtlas, vec3(sampleUV, hdMeta.x), duvdx * hdRect.zw, duvdy * hdRect.zw);

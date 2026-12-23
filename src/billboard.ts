@@ -257,7 +257,9 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
   let duvdx = dpdx(in.uv);
   let duvdy = dpdy(in.uv);
   let hd = hdInfo[in.layer];
-  let useHdMask = g.useUpscaled != 0u && hd.info.x >= 0.0;
+  // Holiday Spectres have taller billboards than their WAD patch, so only they cut out
+  // with the upscaled alpha; every other pack keeps the original WAD silhouette.
+  let useHdMask = g.holidayMode != 0u && g.useUpscaled != 0u && hd.info.x >= 0.0;
   if (useHdMask) {
     let halfTexel = vec2f(0.5) / max(hd.info.zw, vec2f(1.0));
     let clampedUV = clamp(in.uv, halfTexel, vec2f(1.0) - halfTexel);

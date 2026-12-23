@@ -1535,32 +1535,20 @@ export function createWebGL2Backend(
         gl.drawArrays(gl.TRIANGLES, 0, christmasWireCount);
       }
 
-      const canBlend = !gb || Boolean(drawBuffersIndexed);
+      // Halos and snow are colour-only: with the post-process G-buffer bound, route
+      // them to attachment 0 alone so they never overwrite the normal/depth and
+      // metadata the post-process passes read. This needs no OES_draw_buffers_indexed,
+      // and with a single active draw buffer ordinary blending works everywhere.
       const beginTransparentPass = (additive: boolean): void => {
         gl.depthMask(false);
-        if (gb && drawBuffersIndexed) {
-          drawBuffersIndexed.enableiOES(gl.BLEND, 0);
-          drawBuffersIndexed.disableiOES(gl.BLEND, 1);
-          drawBuffersIndexed.disableiOES(gl.BLEND, 2);
-          drawBuffersIndexed.colorMaskiOES?.(1, false, false, false, false);
-          drawBuffersIndexed.colorMaskiOES?.(2, false, false, false, false);
-          if (additive) gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-          else gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-        } else if (gb) {
-          gl.disable(gl.BLEND);
-        } else {
-          gl.enable(gl.BLEND);
-          if (additive) gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-          else gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-        }
+        if (gb) gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.NONE, gl.NONE]);
+        gl.enable(gl.BLEND);
+        if (additive) gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        else gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       };
       const endTransparentPass = (): void => {
-        if (gb && drawBuffersIndexed) {
-          drawBuffersIndexed.disableiOES(gl.BLEND, 0);
-          drawBuffersIndexed.colorMaskiOES?.(1, true, true, true, true);
-          drawBuffersIndexed.colorMaskiOES?.(2, true, true, true, true);
-        }
         gl.disable(gl.BLEND);
+        if (gb) gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1, gl.COLOR_ATTACHMENT2]);
         gl.depthMask(true);
       };
 
@@ -1571,7 +1559,7 @@ export function createWebGL2Backend(
         gl.uniform3f(U(christmasHaloProg, 'u_camRight'), cameraRight[0], cameraRight[1], cameraRight[2]);
         gl.uniform3f(U(christmasHaloProg, 'u_camUp'), cameraUp[0], cameraUp[1], cameraUp[2]);
         gl.uniform1f(U(christmasHaloProg, 'u_time'), timeSec);
-        gl.uniform1i(U(christmasHaloProg, 'u_cutoutOnly'), canBlend ? 0 : 1);
+        gl.uniform1i(U(christmasHaloProg, 'u_cutoutOnly'), 0);
         gl.bindVertexArray(christmasHaloVao);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, christmasHaloCount);
         endTransparentPass();
@@ -1585,7 +1573,7 @@ export function createWebGL2Backend(
         gl.uniform3f(U(christmasSnowProg, 'u_camUp'), cameraUp[0], cameraUp[1], cameraUp[2]);
         gl.uniform1f(U(christmasSnowProg, 'u_time'), timeSec);
         gl.uniform1f(U(christmasSnowProg, 'u_retroMode'), retro ? 1.0 : 0.0);
-        gl.uniform1i(U(christmasSnowProg, 'u_cutoutOnly'), canBlend ? 0 : 1);
+        gl.uniform1i(U(christmasSnowProg, 'u_cutoutOnly'), 0);
         gl.bindVertexArray(christmasSnowVao);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, christmasSnowCount);
         endTransparentPass();

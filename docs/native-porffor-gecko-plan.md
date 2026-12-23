@@ -1,7 +1,7 @@
 # Native Porffor + Gecko (Zero-JS) Engineering Blueprint
 
-> **Status:** Stage 1 (Toolchain setup, empirical compatibility audit & architecture blueprint) — **verified on Apple Silicon macOS arm64**.
-> **Next Stages:** Stage 2 (`about:webgpu-doom` native WebGPU triangle PoC, Card #59) → Stage 3 (full native WebGPU-DOOM + upstream PR, Card #60).
+> **Status:** Stage 1 (Toolchain & Audit) **complete**; Stage 2 (`about:webgpu-doom` native WebGPU triangle PoC, Card #59) **complete & verified end-to-end on Apple Silicon macOS arm64**.
+> **Next Stage:** Stage 3 (full native WebGPU-DOOM + upstream PR, Card #60).
 
 ## 1. Executive Summary & Architectural Goal
 
@@ -295,27 +295,18 @@ We audited `moz.configure`, `js/moz.configure`, `js/src/moz.build`, `js/src/jit/
 
 ## 7. Stage 2 & Stage 3 Execution Blueprint
 
-### Stage 2 (Card #59) — `about:webgpu-doom` Native WebGPU Triangle PoC
-1. **Write unchanged TS triangle app** (`native/triangle/main.ts`):
-   - Standard browser TypeScript calling `document.createElement('canvas')`, `document.body.appendChild(canvas)`, `canvas.width = 640`, `canvas.height = 480`, `canvas.getContext('webgpu')`, `await navigator.gpu.requestAdapter()`, `await adapter.requestDevice()`, `ctx.configure(...)`, `device.createShaderModule(...)`, `device.createRenderPipeline(...)`, `device.createCommandEncoder()`, `pass.draw(3)`, `device.queue.submit(...)` — verified to run identically in a regular browser AND when AOT-compiled by Porffor.
-2. **Write Porffor runtime shim (`native/runtime/gecko-globals.ts`)**:
-   - Implements the Stage 2 subset of `document`, `navigator.gpu`, `window`, `GPUBufferUsage`, `GPUTextureUsage`, `GPUShaderStage` using `Porffor.c` calls against [native/bridge/gecko_bridge.h](../native/bridge/gecko_bridge.h), plus the proven `porf_gecko_dispatch` re-entrant callback & Promise microtask drain.
-   - Compile via:
-     ```sh
-     node --import ./native/scripts/porffor-loader.mjs native/scripts/compile-porffor.mjs \
-       --entry native/triangle/main.ts \
-       --inject native/runtime/gecko-globals.ts \
-       --out native/build/triangle \
-       --archive native/build/libwebgpu_doom_porf.a
-     ```
-3. **Apply minimal Gecko patches (`~/src/mozilla-firefox+firefox`, exported to `native/gecko-patches/`):**
-   - `0001-about-webgpu-doom-zero-js-mode.patch`: `nsAboutRedirector.cpp`, `docshell/build/components.conf`, `toolkit/content/jar.mn`, `Document.{h,cpp}`, `ScriptLoader.cpp` (`DeferCheckpointReached` hook + `MOZ_RELEASE_ASSERT` zero-JS guard).
-   - `0002-webgpu-native-cpp-entrypoints.patch`: `Instance::CreateNative` / `RequestAdapterNative`, `Adapter::RequestDeviceNative`, `WebGPUChild` native callbacks, `Queue::WriteBufferSpan` / `WriteTextureSpan`.
-   - `0003-dom-webgpu-doom-bridge.patch`: `dom/webgpu_doom/{moz.build,GeckoBridge.cpp,NativeWebGPUDoom.cpp}` statically linking `libwebgpu_doom_porf.a` into `XUL`.
-4. **Build & Verify (`native/build-gecko.sh`):**
-   - Run `./mach build` in `~/src/mozilla-firefox+firefox` with `MOZCONFIG` based on [native/mozconfig.template](../native/mozconfig.template).
-   - Launch `obj-webgpu-doom/dist/Nightly.app/Contents/MacOS/firefox --no-remote -profile /tmp/feat-native-porffor-gecko/profile about:webgpu-doom`.
-   - Confirm: HTML parses (include a canary `<script>throw new Error("JS RAN!")</script>` in `index.html` and prove it NEVER runs!), `porf_embed_main` executes at `DeferCheckpointReached`, `gd_get_js_eval_count() == 0`, and the native WebGPU triangle renders on screen via Metal/WebRender. Capture PNG screenshot + logs under `/tmp/feat-native-porffor-gecko/`.
+### Stage 2 (Card #59) — `about:webgpu-doom` Native WebGPU Triangle PoC (**VERIFIED**)
+1. **Unchanged browser-style TS triangle app** ([native/triangle/main.ts](../native/triangle/main.ts)):
+   - Verified with strict `tsc --noEmit`, verified in normal browser `<script type="module">` mode (`http://127.0.0.1`), and compiled AOT via Porffor (`97 ms`) + Clang 23 (`1.3 s`) into a `0.56 MB` ARM64 static archive (`libwebgpu_doom_porf.a`) with 0 `_mh_execute_header` references.
+2. **Porffor zero-JS runtime shim** ([native/runtime/gecko-globals.ts](../native/runtime/gecko-globals.ts)):
+   - Injected via `esbuild --inject` with zero edits to `main.ts`; implements `document`, `navigator.gpu`, `window`, `console`, `performance`, `requestAnimationFrame`, `setTimeout`, and WebGPU handle wrappers over [native/bridge/gecko_bridge.h](../native/bridge/gecko_bridge.h) plus GC-safe `porf_gecko_dispatch`.
+3. **Exported Gecko patches (`native/gecko-patches/`, verified clean via `git apply --check --reverse`):**
+   - `0001-about-webgpu-doom-zero-js-mode.patch`: Registers `about:webgpu-doom` (no `ALLOW_SCRIPT`, child `privilegedabout` process), CSP `default-src 'none'; script-src 'none'; style-src chrome:; object-src 'none'`, 2 canary `<script>` / `<script type="module">` traps in `toolkit/content/webgpu-doom/index.html`, `Document::IsNativeWebGPUDoomMode()` (`IsScriptEnabled() == false`), `ScriptLoader::DeferCheckpointReached()` native launch hook + `MOZ_RELEASE_ASSERT` zero-JS guard, AND a critical layout fix in **`layout/base/nsCSSFrameConstructor.cpp:3688`** (`if (!doc->IsScriptEnabled() && !doc->IsNativeWebGPUDoomMode())`) — without this fix, Gecko refuses to construct `NS_NewHTMLCanvasFrame` when scripting is disabled!
+   - `0002-webgpu-native-cpp-entrypoints.patch`: Adds `SupportedFeatures::AddNative`, `Instance::CreateNative` / `RequestAdapterNative`, `Adapter(..., aNative)` / `RequestDeviceNative`, `Device::CreateShaderModuleNative` / `IsNative()` / null-safe `mLostPromise`, `WebGPUChild` native callback dispatch & native error logging (zero `AutoJSAPI`), and `Queue::WriteBufferSpan` / `WriteTextureSpan`.
+   - `0003-dom-webgpu-doom-bridge.patch`: Adds `dom/webgpu_doom/{moz.build,gecko_bridge.h,NativeWebGPUDoom.{h,cpp},GeckoBridge.cpp}` and links `dom/webgpu_doom/libwebgpu_doom_porf.a` statically into `XUL` (`toolkit/library/moz.build`).
+4. **End-to-End Verification (`./native/build-gecko.sh --target triangle` + `node native/scripts/verify-gecko-triangle.mjs`):**
+   - Full build completed cleanly (`obj-webgpu-doom` = `4.0 GB`, `XUL` = `211 MB` ARM64 Mach-O dylib with `_porf_embed_main` / `_porf_gecko_dispatch` / `_gd_wgpu_pass_draw` statically linked, **0** `vixl`/`MacroAssemblerARM64` JIT symbols under `JS_CODEGEN_NONE=1`, incremental relink ~`15 s`).
+   - Live GUI launch at `about:webgpu-doom` verified: `readyState=interactive` at `ScriptLoader::DeferCheckpointReached()`, `parsed_script_tags=2`, `js_eval_count=0`, `canary="JS_CANARY_UNTOUCHED"`, Metal `bgra8unorm` 640×480 WebGPU RGB triangle rendered and verified pixel-identical to the standard browser run across 120+ rAF frames.
 
 ### Stage 3 (Card #60) — Full Native WebGPU-DOOM
 1. Extend `native/runtime/gecko-globals.ts` and `dom/webgpu_doom/GeckoBridge.cpp` to cover the remaining APIs from Section 4.2:

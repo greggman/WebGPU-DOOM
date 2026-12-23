@@ -41,6 +41,7 @@ void porf_gecko_dispatch(int32_t cb_id, int32_t status, gd_handle_t handle, doub
 void gd_console_log(int32_t level, const char* utf8, size_t len);
 uint64_t gd_get_js_eval_count(void); /* Must always return 0 on about:webgpu-doom */
 double gd_performance_now(void);
+void gd_release_handle(gd_handle_t handle);
 
 /* =========================================================================
  * 3. Porffor -> Gecko: Native DOM APIs (Document / Element / HTMLCanvasElement)
@@ -48,6 +49,7 @@ double gd_performance_now(void);
  * ========================================================================= */
 
 gd_handle_t gd_document_get_body(void);
+size_t gd_document_get_ready_state(char* out_buf, size_t cap);
 gd_handle_t gd_document_create_element(const char* tag_utf8, size_t tag_len);
 gd_handle_t gd_document_get_element_by_id(const char* id_utf8, size_t id_len);
 gd_handle_t gd_document_query_selector(const char* sel_utf8, size_t sel_len);
@@ -59,6 +61,7 @@ void gd_node_append_child(gd_handle_t parent, gd_handle_t child);
 void gd_node_remove_child(gd_handle_t parent, gd_handle_t child);
 void gd_element_set_attr(gd_handle_t el, const char* name, size_t nlen, const char* val, size_t vlen);
 void gd_element_set_text_content(gd_handle_t el, const char* utf8, size_t len);
+size_t gd_element_get_text_content(gd_handle_t el, char* out_buf, size_t cap);
 void gd_element_set_inner_html(gd_handle_t el, const char* utf8, size_t len);
 void gd_element_set_css_text(gd_handle_t el, const char* utf8, size_t len);
 void gd_element_get_bounding_rect(gd_handle_t el, double* out_xywh4);

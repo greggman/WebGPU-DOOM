@@ -54,6 +54,7 @@ const PBR_BINDINGS = /* wgsl */ `
 @group(0) @binding(13) var<storage, read> pbrInfo : array<HdEntry>;
 @group(0) @binding(14) var<uniform> pbr : PbrUniforms;
 @group(0) @binding(15) var pbrAttrSampler : sampler;
+@group(0) @binding(16) var pbrNormalSampler : sampler; // always linear+mips: albedo may be nearest (Christmas Retro)
 `;
 
 const makeVsBlock = (gb: boolean, needWorldPos: boolean): string => /* wgsl */ `
@@ -227,7 +228,7 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
     let pUv = pe.rect.xy + tiled * pe.rect.zw;
     let pDx = duvdx * pe.rect.zw;
     let pDy = duvdy * pe.rect.zw;
-    nSample = textureSampleGrad(pbrNormalAtlas, hdSampler, pUv, page, pDx, pDy).rgb;
+    nSample = textureSampleGrad(pbrNormalAtlas, pbrNormalSampler, pUv, page, pDx, pDy).rgb;
     ormSample = textureSampleGrad(pbrOrmAtlas, pbrAttrSampler, pUv, page, pDx, pDy).rgb;
     if ((u32(pe.info.y) & PBR_FLAG_EMISSIVE) != 0u) {
       emiSample = textureSampleGrad(pbrEmiAtlas, pbrAttrSampler, pUv, page, pDx, pDy).rgb;
@@ -312,6 +313,7 @@ export function createPass(device: GPUDevice, format: GPUTextureFormat, gbufferF
       { binding: 13, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
       { binding: 14, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
       { binding: 15, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 16, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
     ],
   });
   const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });

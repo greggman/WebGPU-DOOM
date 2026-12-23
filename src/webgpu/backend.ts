@@ -525,6 +525,7 @@ export async function createWebGPUBackend(
         { binding: 13, resource: { buffer: cur.worldPbrInfoBuf } },
         { binding: 14, resource: { buffer: pbrUniformBuf } },
         { binding: 15, resource: pbrAttrSampler },
+        { binding: 16, resource: hdSampler }, // material normals: never the nearest albedo sampler
       ],
     });
     cur.skyBindGroup = device.createBindGroup({
@@ -557,6 +558,7 @@ export async function createWebGPUBackend(
         { binding: 12, resource: { buffer: cur.spritePbrInfoBuf } },
         { binding: 13, resource: { buffer: pbrUniformBuf } },
         { binding: 14, resource: pbrAttrSampler },
+        { binding: 15, resource: hdSampler }, // material normals: never the nearest albedo sampler
       ],
     });
   }

@@ -228,6 +228,20 @@ npm run test:visual
 
 This builds the headless native Chocolate Doom runner (zero external dependencies beyond a C compiler and `zlib`), runs built-in demos (`DEMO1`–`DEMO3`), `TITLEPIC`, compiled vanilla `.lmp` demos, and scripted live-play scenarios (cheats, weapon switching, automap) in both engines, verifies visual metrics + bit-exact playsim telemetry, and writes side-by-side diff sheets and `test-results/visual-regression/report.html`. See [docs/visual-regression.md](docs/visual-regression.md) for CLI flags (`--scenario`, `--backend webgl2`, `--update-snapshots`) and how to author new regression scenarios.
 
+## Native Zero-JS Build (Porffor + Gecko)
+
+WebGPU-DOOM's unchanged `src/main.ts` TypeScript application can also be compiled ahead-of-time via **Porffor** to native ARM64 machine code (`libwebgpu_doom_porf.a`) and statically linked directly into **Gecko**'s native C++ DOM, Metal WebGPU, Event, Storage, and Web Audio subsystems at `about:webgpu-doom` with **zero JavaScript engine execution** (`js_eval_count=0`):
+
+```bash
+# Build full WebGPU-DOOM natively into Gecko (about:webgpu-doom)
+npm run build:native
+
+# Or build the minimal WebGPU triangle PoC target
+npm run build:native:triangle
+```
+
+See [docs/native-porffor-gecko.md](docs/native-porffor-gecko.md) and [native/README.md](native/README.md) for architecture details, reproducible Gecko & Porffor patches, verification harnesses (`verify-gecko-doom.mjs` / `verify-gecko-triangle.mjs`), and the SpiderMonkey pruning boundary.
+
 # [LICENSE](LICENSE.md)
 
 ## Footnotes:

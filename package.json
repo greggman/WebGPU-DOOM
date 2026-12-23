@@ -6,6 +6,8 @@
   "license": "GPL-2.0-only",
   "scripts": {
     "build": "node build.js",
+    "build:native": "./native/build-gecko.sh --target doom",
+    "build:native:triangle": "./native/build-gecko.sh --target triangle",
     "watch": "node build.js --watch",
     "serve": "node build.js --serve",
     "typecheck": "tsc --noEmit",

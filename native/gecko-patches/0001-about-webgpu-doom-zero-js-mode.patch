@@ -1,0 +1,287 @@
+diff --git a/docshell/base/nsAboutRedirector.cpp b/docshell/base/nsAboutRedirector.cpp
+index 7b9948adab..0ec5bf4495 100644
+--- a/docshell/base/nsAboutRedirector.cpp
++++ b/docshell/base/nsAboutRedirector.cpp
+@@ -234,6 +234,11 @@ static const RedirEntry kRedirMap[] = {
+ #endif
+     {"url-classifier", "chrome://global/content/aboutUrlClassifier.xhtml",
+      nsIAboutModule::ALLOW_SCRIPT},
++    // Native Porffor + Gecko Zero-JS mode (ALLOW_SCRIPT intentionally omitted).
++    {"webgpu-doom", "chrome://global/content/webgpu-doom/index.html",
++     nsIAboutModule::URI_SAFE_FOR_UNTRUSTED_CONTENT |
++         nsIAboutModule::URI_MUST_LOAD_IN_CHILD |
++         nsIAboutModule::URI_CAN_LOAD_IN_PRIVILEGEDABOUT_PROCESS},
+     {"webrtc", "chrome://global/content/aboutwebrtc/aboutWebrtc.html",
+      nsIAboutModule::ALLOW_SCRIPT},
+     {"crashparent", "about:blank", nsIAboutModule::HIDE_FROM_ABOUTABOUT},
+diff --git a/docshell/build/components.conf b/docshell/build/components.conf
+index 25e46c283d..2f9c645fda 100644
+--- a/docshell/build/components.conf
++++ b/docshell/build/components.conf
+@@ -31,6 +31,7 @@ about_pages = [
+     'sync-log',
+     'telemetry',
+     'url-classifier',
++    'webgpu-doom',
+     'webrtc',
+ ]
+ 
+diff --git a/dom/base/Document.cpp b/dom/base/Document.cpp
+index 311d453f80..f878c4082c 100644
+--- a/dom/base/Document.cpp
++++ b/dom/base/Document.cpp
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "mozilla/dom/Document.h"
++#include "mozilla/webgpu_doom/NativeWebGPUDoom.h"
+ 
+ #include <inttypes.h>
+ #include <stdlib.h>
+@@ -1514,6 +1515,7 @@ Document::Document(const char* aContentType,
+       mUpgradeInsecurePreloads(false),
+       mDevToolsWatchingDOMMutations(false),
+       mLoadedAsData(aLoadedAsData == LoadedAsData::AsData),
++      mIsNativeWebGPUDoomMode(false),
+       mRenderingSuppressedForViewTransitions(false),
+       mBidiEnabled(false),
+       mNeedsDirHandling(false),
+@@ -3794,6 +3796,21 @@ nsresult Document::StartDocumentLoad(const char* aCommand, nsIChannel* aChannel,
+     Reset(aChannel, aLoadGroup);
+   }
+ 
++  {
++    nsCOMPtr<nsIURI> origURI;
++    if (aChannel) {
++      aChannel->GetOriginalURI(getter_AddRefs(origURI));
++    }
++    nsIURI* checkURI = origURI ? origURI.get() : GetDocumentURI();
++    if (checkURI && checkURI->SchemeIs("about")) {
++      nsAutoCString aboutName;
++      if (NS_SUCCEEDED(NS_GetAboutModuleName(checkURI, aboutName)) &&
++          aboutName.EqualsLiteral("webgpu-doom")) {
++        mIsNativeWebGPUDoomMode = true;
++      }
++    }
++  }
++
+   nsAutoCString contentType;
+   nsCOMPtr<nsIPropertyBag2> bag = do_QueryInterface(aChannel);
+   if ((bag && NS_SUCCEEDED(bag->GetPropertyAsACString(u"contentType"_ns,
+@@ -12306,6 +12323,10 @@ void Document::RecomputeColorScheme() {
+ }
+ 
+ bool Document::IsScriptEnabled() const {
++  if (mIsNativeWebGPUDoomMode) {
++    return false;
++  }
++
+   // If this document is sandboxed without 'allow-scripts'
+   // script is not enabled
+   if (HasScriptsBlockedBySandbox()) {
+@@ -12835,6 +12856,10 @@ void Document::Destroy() {
+     return;
+   }
+ 
++  if (mIsNativeWebGPUDoomMode) {
++    mozilla::webgpu_doom::ShutdownNativeApp(this);
++  }
++
+   MaybeSkipActiveViewTransition(SkipTransitionReason::DocumentHidden);
+ 
+   RemoveCustomContentContainer();
+diff --git a/dom/base/Document.h b/dom/base/Document.h
+index c6e5e8bccc..469bda5f77 100644
+--- a/dom/base/Document.h
++++ b/dom/base/Document.h
+@@ -2492,6 +2492,7 @@ class Document : public nsINode,
+   }
+ 
+   bool IsScriptEnabled() const;
++  bool IsNativeWebGPUDoomMode() const { return mIsNativeWebGPUDoomMode; }
+ 
+   /**
+    * Returns true if this document was created from a nsXULPrototypeDocument.
+@@ -5280,6 +5281,11 @@ class Document : public nsINode,
+   // data as in XHR or DOMParser.
+   bool mLoadedAsData : 1;
+ 
++  // True for about:webgpu-doom native zero-JS mode (skips all <script> JS
++  // execution and invokes the statically linked Porffor entry point at
++  // ScriptLoader::DeferCheckpointReached).
++  bool mIsNativeWebGPUDoomMode : 1;
++
+   // https://drafts.csswg.org/css-view-transitions-1/#document-rendering-suppression-for-view-transitions
+   bool mRenderingSuppressedForViewTransitions : 1;
+ 
+diff --git a/dom/script/ScriptLoader.cpp b/dom/script/ScriptLoader.cpp
+index 0f9655f4ea..842c020e01 100644
+--- a/dom/script/ScriptLoader.cpp
++++ b/dom/script/ScriptLoader.cpp
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #include "ScriptLoader.h"
++#include "mozilla/webgpu_doom/NativeWebGPUDoom.h"
+ 
+ #include "GeckoProfiler.h"
+ #include "ModuleLoader.h"
+@@ -1505,6 +1506,10 @@ bool ScriptLoader::ProcessScriptElement(nsIScriptElement* aElement,
+ 
+   // Check to see if scripts has been turned off.
+   if (!mEnabled || !mDocument->IsScriptEnabled()) {
++    if (mDocument->IsNativeWebGPUDoomMode()) {
++      mozilla::webgpu_doom::RecordBlockedScriptTag(
++          aElement->GetScriptIsModule());
++    }
+     return false;
+   }
+ 
+@@ -3643,6 +3648,13 @@ nsresult ScriptLoader::EvaluateScriptElement(ScriptLoadRequest* aRequest) {
+   MOZ_ASSERT(aRequest->IsFinished());
+   MOZ_ASSERT(mDocument);
+ 
++  if (mDocument->IsNativeWebGPUDoomMode()) {
++    mozilla::webgpu_doom::RecordForbiddenJSEval();
++    MOZ_RELEASE_ASSERT(
++        false,
++        "SpiderMonkey EvaluateScriptElement attempted on about:webgpu-doom!");
++  }
++
+   // The window may have gone away by this point, in which case there's no point
+   // in trying to run the script.
+   if (!mDocument->GetInnerWindow()) {
+@@ -5719,6 +5731,11 @@ void ScriptLoader::DeferCheckpointReached() {
+   }
+ 
+   mDeferEnabled = false;
++  if (mDocument && mDocument->IsNativeWebGPUDoomMode()) {
++    MOZ_RELEASE_ASSERT(mDeferRequests.isEmpty());
++    mozilla::webgpu_doom::LaunchNativeApp(mDocument);
++    return;
++  }
+   ProcessPendingRequests();
+ }
+ 
+diff --git a/layout/base/nsCSSFrameConstructor.cpp b/layout/base/nsCSSFrameConstructor.cpp
+index 4e43f1076e..f31a087c18 100644
+--- a/layout/base/nsCSSFrameConstructor.cpp
++++ b/layout/base/nsCSSFrameConstructor.cpp
+@@ -3685,7 +3685,7 @@ nsCSSFrameConstructor::FindCanvasData(const Element& aElement,
+   if (doc->IsStaticDocument()) {
+     doc = doc->GetOriginalDocument();
+   }
+-  if (!doc->IsScriptEnabled()) {
++  if (!doc->IsScriptEnabled() && !doc->IsNativeWebGPUDoomMode()) {
+     return nullptr;
+   }
+ 
+diff --git a/toolkit/content/jar.mn b/toolkit/content/jar.mn
+index fee8126bcf..72f04c199b 100644
+--- a/toolkit/content/jar.mn
++++ b/toolkit/content/jar.mn
+@@ -51,6 +51,8 @@ toolkit.jar:
+    content/global/aboutUrlClassifier.js
+    content/global/aboutUrlClassifier.xhtml
+    content/global/aboutUrlClassifier.css
++   content/global/webgpu-doom/index.html         (webgpu-doom/index.html)
++   content/global/webgpu-doom/style.css          (webgpu-doom/style.css)
+ *   content/global/buildconfig.html
+    content/global/buildconfig.css
+    content/global/colorpicker.html
+diff --git a/toolkit/content/webgpu-doom/index.html b/toolkit/content/webgpu-doom/index.html
+new file mode 100644
+index 0000000000..60b6191c19
+--- /dev/null
++++ b/toolkit/content/webgpu-doom/index.html
+@@ -0,0 +1,36 @@
++<!doctype html>
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++<html lang="en">
++  <head>
++    <meta
++      http-equiv="Content-Security-Policy"
++      content="default-src 'none'; script-src 'none'; style-src chrome:; object-src 'none'"
++    />
++    <meta charset="utf-8" />
++    <title>about:webgpu-doom — Zero-JS Native Porffor + Gecko</title>
++    <link
++      rel="stylesheet"
++      href="chrome://global/content/webgpu-doom/style.css"
++    />
++  </head>
++  <body>
++    <header class="banner">
++      <h1>about:webgpu-doom — Zero-JS Native Porffor + Gecko</h1>
++      <div id="status">HTML parsed — waiting for native entry point...</div>
++      <div id="canary">JS_CANARY_UNTOUCHED</div>
++    </header>
++    <!-- Canary scripts: MUST NEVER EXECUTE in about:webgpu-doom zero-JS mode -->
++    <script>
++      document.getElementById("canary").textContent =
++        "FAIL: CLASSIC SCRIPT EXECUTED!";
++      throw new Error("FATAL: SpiderMonkey executed classic script on about:webgpu-doom");
++    </script>
++    <script type="module">
++      document.getElementById("canary").textContent =
++        "FAIL: MODULE SCRIPT EXECUTED!";
++      throw new Error("FATAL: SpiderMonkey executed module script on about:webgpu-doom");
++    </script>
++  </body>
++</html>
+diff --git a/toolkit/content/webgpu-doom/style.css b/toolkit/content/webgpu-doom/style.css
+new file mode 100644
+index 0000000000..b86dc1b79d
+--- /dev/null
++++ b/toolkit/content/webgpu-doom/style.css
+@@ -0,0 +1,48 @@
++html,
++body {
++  margin: 0;
++  padding: 0;
++  width: 100%;
++  height: 100%;
++  background: #0b0e17;
++  color: #e6edf7;
++  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
++  display: flex;
++  flex-direction: column;
++  align-items: center;
++  justify-content: center;
++  gap: 14px;
++}
++
++.banner {
++  text-align: center;
++  max-width: 720px;
++}
++
++.banner h1 {
++  margin: 0 0 8px 0;
++  font-size: 20px;
++  font-weight: 600;
++  letter-spacing: 0.02em;
++  color: #f8fafc;
++}
++
++#status {
++  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
++  font-size: 13px;
++  color: #7dd3fc;
++  margin-bottom: 4px;
++}
++
++#canary {
++  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
++  font-size: 12px;
++  color: #4ade80;
++}
++
++canvas {
++  display: block;
++  border: 2px solid #334155;
++  border-radius: 8px;
++  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.55);
++}

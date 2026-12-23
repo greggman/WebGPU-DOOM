@@ -97,6 +97,7 @@ import {
   parseHolidayGreetingFromSearch,
   resolveHolidayBannerState,
   sanitizeHolidayGreeting,
+  splitGraphemes,
   splitGreetingLines,
 } from '../src/christmas-greeting.js';
 import type { PostProcessControl, Renderer } from '../src/renderer.js';
@@ -759,4 +760,29 @@ test('Holiday greeting query params sanitize safely, cap length, default to Happ
   assert.ok(!holidayQuads.some((q) => q.name === 'M_DOOM'), 'Christmas mode replaces M_DOOM');
   const bannerQuad = holidayQuads.find((q) => q.name === HOLIDAY_BANNER_PATCH_NAME);
   assert.ok(bannerQuad && bannerQuad.w === HOLIDAY_BANNER_VIRT_W && bannerQuad.h === HOLIDAY_BANNER_VIRT_H);
+});
+
+test('Holiday greeting caps and splits by user-perceived character, never mid-emoji or mid-mark', () => {
+  const isWellFormed = (s: string): boolean => !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(s);
+
+  // 63 ASCII letters + an astral emoji straddling the old UTF-16 cut at 64.
+  const atLimit = sanitizeHolidayGreeting(`${'A'.repeat(63)}🎄🎅`)!;
+  assert.ok(isWellFormed(atLimit), 'cap must not split a surrogate pair');
+  assert.equal(splitGraphemes(atLimit).length, MAX_HOLIDAY_GREETING_LENGTH);
+  assert.ok(atLimit.endsWith('🎄'));
+
+  // All-emoji greeting: 64 emoji survive whole (128 UTF-16 units).
+  const emoji = sanitizeHolidayGreeting('🎄'.repeat(80))!;
+  assert.equal(splitGraphemes(emoji).length, MAX_HOLIDAY_GREETING_LENGTH);
+  assert.ok(isWellFormed(emoji));
+
+  // A long unspaced greeting splits into two well-formed lines.
+  const lines = splitGreetingLines('🎄🎅⛄'.repeat(7));
+  assert.equal(lines.length, 2);
+  for (const l of lines) assert.ok(isWellFormed(l), `line "${l}" must be well-formed`);
+  assert.equal(lines.join(''), '🎄🎅⛄'.repeat(7));
+
+  // Combining marks stay attached to their base letter at the cap.
+  const marked = sanitizeHolidayGreeting(`${'B'.repeat(63)}e\u0301x`)!;
+  assert.ok(marked.endsWith('e\u0301'), 'combining acute stays with its base letter');
 });

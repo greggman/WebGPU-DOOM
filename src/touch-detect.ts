@@ -25,12 +25,13 @@ import type { TouchMode } from './preferences.js';
  *  compatibility mouse events and accidental palm/trackpad brushes. */
 export const TOUCH_MOUSE_GUARD_MS = 1000;
 
-/** Cumulative CSS-pixel travel a mouse pointer must cover (outside the post-touch
- *  guard window) before switching from touch mode back to desktop mode. Prevents
- *  optical sensor jitter or resting mice from flapping the overlay. */
+/** CSS-pixel displacement a mouse pointer must cover from where it started moving
+ *  (outside the post-touch guard window) before switching from touch mode back to
+ *  desktop mode. Measured from an anchor, not summed along the path, so optical
+ *  sensor jitter or a resting mouse can't creep up to it and flap the overlay. */
 export const MOUSE_MOVE_SWITCH_PX = 24;
 
-/** Maximum gap (ms) between mouse move samples while accumulating travel distance. */
+/** Maximum gap (ms) between mouse move samples before the displacement anchor resets. */
 export const MOUSE_MOVE_WINDOW_MS = 600;
 
 export interface PointerCapabilities {
@@ -255,9 +256,8 @@ export function createTouchDetector(opts: TouchDetectorOptions = {}): TouchDetec
   let autoSource: TouchActivationSource = 'capability';
 
   let lastTouchMs = -Infinity;
-  let mouseTravelPx = 0;
-  let lastMouseX: number | null = null;
-  let lastMouseY: number | null = null;
+  let mouseAnchorX: number | null = null;
+  let mouseAnchorY: number | null = null;
   let lastMouseMoveMs = -Infinity;
 
   const listeners = new Set<(active: boolean) => void>();
@@ -279,9 +279,8 @@ export function createTouchDetector(opts: TouchDetectorOptions = {}): TouchDetec
   };
 
   const resetMouseTravel = (): void => {
-    mouseTravelPx = 0;
-    lastMouseX = null;
-    lastMouseY = null;
+    mouseAnchorX = null;
+    mouseAnchorY = null;
     lastMouseMoveMs = -Infinity;
   };
 
@@ -328,16 +327,13 @@ export function createTouchDetector(opts: TouchDetectorOptions = {}): TouchDetec
     const y = typeof e.clientY === 'number' ? e.clientY : null;
     if (x === null || y === null) return;
 
-    if (t - lastMouseMoveMs > MOUSE_MOVE_WINDOW_MS || lastMouseX === null || lastMouseY === null) {
-      mouseTravelPx = 0;
-    } else {
-      mouseTravelPx += Math.hypot(x - lastMouseX, y - lastMouseY);
+    if (t - lastMouseMoveMs > MOUSE_MOVE_WINDOW_MS || mouseAnchorX === null || mouseAnchorY === null) {
+      mouseAnchorX = x;
+      mouseAnchorY = y;
     }
-    lastMouseX = x;
-    lastMouseY = y;
     lastMouseMoveMs = t;
 
-    if (mouseTravelPx >= MOUSE_MOVE_SWITCH_PX) {
+    if (Math.hypot(x - mouseAnchorX, y - mouseAnchorY) >= MOUSE_MOVE_SWITCH_PX) {
       resetMouseTravel();
       autoActive = false;
       autoSource = 'mouse-input';

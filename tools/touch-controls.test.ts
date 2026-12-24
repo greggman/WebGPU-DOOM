@@ -28,7 +28,7 @@ import {
   clientToVirtualHud,
   computeStickAxes,
   defaultSaveName,
-  findAdjacentWeaponSlot,
+  findAdjacentWeapon,
   getWeaponSlotStates,
   sanitizeSaveName,
   weaponShortLabel,
@@ -37,7 +37,9 @@ import {
 import { FORWARD_MOVE, SIDE_MOVE } from '../src/g_input.js';
 import { ANGLE_TURN_TO_RAD, MOUSE_SENS_DEFAULT, mouseSensitivityFactor } from '../src/mouse_controls.js';
 import { WP } from '../src/info.js';
-import { WP_NOCHANGE } from '../src/p_pspr.js';
+import { WP_NOCHANGE, ps_weapon } from '../src/p_pspr.js';
+import { P_SetPendingWeapon, PST_LIVE } from '../src/p_user.js';
+import type { PPlayer } from '../src/p_local.js';
 import { Menu } from '../src/m_menu.js';
 import { createAutomapCore } from '../src/am_map.js';
 import { buildWebGL2FallbackHref, isWebGPUUnavailable } from '../src/webgpu-fallback.js';
@@ -225,6 +227,12 @@ describe('Touch-only device detection (src/touch-detect.ts)', () => {
     // Small 10px jitter does not flap.
     h.fireWin('pointermove', { pointerType: 'mouse', clientX: 100, clientY: 100 });
     h.fireWin('pointermove', { pointerType: 'mouse', clientX: 108, clientY: 104 });
+    assert.equal(h.detector.isActive(), true);
+
+    // Continuous back-and-forth jitter never adds up to a deliberate move.
+    for (let i = 0; i < 4 * MOUSE_MOVE_SWITCH_PX; i++) {
+      h.fireWin('pointermove', { pointerType: 'mouse', clientX: 100 + (i & 1), clientY: 100 });
+    }
     assert.equal(h.detector.isActive(), true);
 
     // Deliberate travel crossing MOUSE_MOVE_SWITCH_PX hides touch controls.
@@ -456,12 +464,22 @@ describe('Touch-to-DOOM input mapping (src/touch-input.ts)', () => {
     const player = { readyWeapon: WP.wp_pistol, pendingWeapon: WP_NOCHANGE, weaponOwned: owned, ammo };
     const avail = (wp: number) => wp !== WP.wp_plasma && wp !== WP.wp_bfg && wp !== WP.wp_supershotgun;
 
-    // Next from pistol skips empty shotgun -> chaingun (slot 3).
-    assert.equal(findAdjacentWeaponSlot(player, 1, avail, true), 3);
-    // Prev from pistol -> chainsaw (slot 0).
-    assert.equal(findAdjacentWeaponSlot(player, -1, avail, true), 0);
-    // Prev from chainsaw -> fist (slot 0 toggles to fist in P_SelectWeapon).
-    assert.equal(findAdjacentWeaponSlot({ ...player, readyWeapon: WP.wp_chainsaw }, -1, avail, true), 0);
+    // Next from pistol skips empty shotgun -> chaingun.
+    assert.equal(findAdjacentWeapon(player, 1, avail, true), WP.wp_chaingun);
+    // Prev from pistol -> chainsaw.
+    assert.equal(findAdjacentWeapon(player, -1, avail, true), WP.wp_chainsaw);
+    // Prev from chainsaw -> fist.
+    assert.equal(findAdjacentWeapon({ ...player, readyWeapon: WP.wp_chainsaw }, -1, avail, true), WP.wp_fist);
+
+    // An empty current weapon with a single usable alternative still switches.
+    const fistOnly = new Array<boolean>(WP.wp_nochange).fill(false);
+    fistOnly[WP.wp_fist] = true;
+    fistOnly[WP.wp_pistol] = true;
+    const emptyPistol = { readyWeapon: WP.wp_pistol, pendingWeapon: WP_NOCHANGE, weaponOwned: fistOnly, ammo: [0, 0, 0, 0] };
+    assert.equal(findAdjacentWeapon(emptyPistol, 1, avail, true), WP.wp_fist);
+    assert.equal(findAdjacentWeapon(emptyPistol, -1, avail, true), WP.wp_fist);
+    // Nothing to switch to when the current weapon is the only usable one.
+    assert.equal(findAdjacentWeapon({ ...emptyPistol, readyWeapon: WP.wp_fist }, 1, avail, true), null);
 
     const slots = getWeaponSlotStates(player, avail, true, false);
     assert.equal(slots.length, 7);
@@ -477,6 +495,37 @@ describe('Touch-to-DOOM input mapping (src/touch-input.ts)', () => {
     assert.equal(weaponToSlot(WP.wp_chainsaw), 0);
     assert.equal(weaponToSlot(WP.wp_supershotgun), 2);
     assert.equal(weaponShortLabel(WP.wp_shotgun), '3 SHTG');
+  });
+
+  it('cycles through both weapons of the fist/chainsaw and shotgun/SSG pairs', () => {
+    const owned = new Array<boolean>(WP.wp_nochange).fill(false);
+    for (const wp of [WP.wp_fist, WP.wp_chainsaw, WP.wp_pistol, WP.wp_shotgun, WP.wp_supershotgun]) owned[wp] = true;
+    const player = {
+      state: PST_LIVE,
+      health: 100,
+      readyWeapon: WP.wp_pistol,
+      pendingWeapon: WP_NOCHANGE,
+      weaponOwned: owned,
+      ammo: [50, 20, 0, 0],
+      psprites: [] as { state: unknown }[],
+    };
+    player.psprites[ps_weapon] = { state: null };
+    const avail = () => true;
+
+    const step = (dir: -1 | 1): number => {
+      const wp = findAdjacentWeapon(player, dir, avail, false);
+      assert.notEqual(wp, null);
+      assert.equal(P_SetPendingWeapon(player as unknown as PPlayer, wp!, 'commercial'), true);
+      // Pretend the switch finished so the next press cycles from the new weapon.
+      player.readyWeapon = player.pendingWeapon;
+      player.pendingWeapon = WP_NOCHANGE;
+      return player.readyWeapon;
+    };
+
+    const next = [step(1), step(1), step(1), step(1), step(1)];
+    assert.deepEqual(next, [WP.wp_shotgun, WP.wp_supershotgun, WP.wp_fist, WP.wp_chainsaw, WP.wp_pistol]);
+    const prev = [step(-1), step(-1), step(-1), step(-1), step(-1)];
+    assert.deepEqual(prev, [WP.wp_chainsaw, WP.wp_fist, WP.wp_supershotgun, WP.wp_shotgun, WP.wp_pistol]);
   });
 
   it('maps client coordinates accurately into centered 4:3 virtual HUD space in landscape & portrait', () => {

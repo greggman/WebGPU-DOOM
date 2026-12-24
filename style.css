@@ -682,12 +682,15 @@ body.touch-active #screen {
 .touch-hud[data-screen="play"] .th-play-layer {
   display: flex;
 }
-/* In automap with Follow Mode ON, keep left movement zone active so player can walk on map */
+/* In automap with Follow Mode ON, keep left movement zone active so player can walk on map.
+   The action half stays in the flex layout (hidden, not display:none) so the movement zone
+   keeps half the width and the map surface beneath stays reachable for pinch zoom. */
 .touch-hud[data-screen="automap"][data-am-follow="true"] .th-play-layer {
   display: flex;
 }
 .touch-hud[data-screen="automap"][data-am-follow="true"] .th-action-zone {
-  display: none;
+  visibility: hidden;
+  pointer-events: none;
 }
 .touch-hud[data-handed="left"] .th-play-layer {
   flex-direction: row-reverse;

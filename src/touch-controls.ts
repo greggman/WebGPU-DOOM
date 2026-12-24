@@ -29,6 +29,7 @@ import {
   type WeaponSlotInfo,
 } from './touch-input.js';
 import type { TouchPrefs } from './preferences.js';
+import { computeViewportLayout } from './view.js';
 
 export type TouchScreenMode =
   | 'title'
@@ -751,7 +752,10 @@ export function wireTouchControls(
       if (surfacePointers.size === 1) {
         if (!automapFollow && rect.width > 0 && rect.height > 0) {
           // Direct map drag: dragging finger right moves the map right (center moves left).
-          bindings.automapPan(-(dx / rect.width) * 2, (dy / rect.height) * 2);
+          // The automap is drawn into the view viewport (full width, but excluding
+          // portrait letterboxing and the status bar), so normalize to its height.
+          const { vpH } = computeViewportLayout(rect.width, rect.height, statusBarVisible);
+          bindings.automapPan(-(dx / rect.width) * 2, (dy / vpH) * 2);
         }
       } else if (surfacePointers.size >= 2) {
         const pts = [...surfacePointers.values()];

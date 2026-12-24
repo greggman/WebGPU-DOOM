@@ -17,7 +17,7 @@ npm run test:visual
 
 On the first run, the harness automatically:
 1. Builds WebGPU-DOOM (`dist/`).
-2. Clones Chocolate Doom `3.1.1` into `~/src/chocolate-doom+chocolate-doom` (overrideable via `CHOCOLATE_DOOM_SRC`) if not already present, and compiles the headless native binary into `.visual-regression/bin/doom-native-capture` using only your system C compiler (`clang`/`cc`/`gcc`), `-lz`, and `-lm` (no SDL2, CMake, or Homebrew libraries required).
+2. Clones Chocolate Doom `3.1.1` into `~/src/chocolate-doom+chocolate-doom` (overrideable via `CHOCOLATE_DOOM_SRC`) if not already present (an existing checkout must be an unmodified git checkout of the `chocolate-doom-3.1.1` tag, or the run stops with an error), and compiles the headless native binary into `.visual-regression/bin/doom-native-capture` using only your system C compiler (`clang`/`cc`/`gcc`), `-lz`, and `-lm` (no SDL2, CMake, or Homebrew libraries required).
 3. Runs all scenarios in both Original DOOM and WebGPU-DOOM, compares every frame, writes side-by-side 3-panel diff composites + an HTML/JSON report into `test-results/visual-regression/`, and exits `0` on pass or `1` on failure.
 
 ### Prerequisites

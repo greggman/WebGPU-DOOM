@@ -10,7 +10,8 @@ import { P_Ticker } from '../src/p_ticker.js';
 import { P_DamageMobj, P_KillMobj, P_TouchSpecialThing } from '../src/p_inter.js';
 import { P_PlayerThink, PST_DEAD, PST_LIVE, BT_ATTACK } from '../src/p_user.js';
 import { P_SpawnMobj, P_RemoveMobj, P_XYMovement, P_ZMovement, P_MobjThinker, P_SetMobjState, FRICTION } from '../src/p_mobj.js';
-import { P_CheckAmmo, P_FireWeapon, A_Saw, ps_weapon, ps_flash, WEAPONBOTTOM, WEAPONTOP } from '../src/p_pspr.js';
+import { P_CheckAmmo, P_FireWeapon, A_Saw, A_Punch, A_BFGSpray, P_SetPsprEnv, ps_weapon, ps_flash, WEAPONBOTTOM, WEAPONTOP } from '../src/p_pspr.js';
+import { lineTarget, lastShootTarget } from '../src/p_map.js';
 import {
   A_FaceTarget, A_PosAttack, P_CheckMissileRange, P_Move, P_SetEnemyEnv,
   A_VileChase, A_PainAttack, A_PainDie, DI_EAST,
@@ -19,7 +20,7 @@ import { weaponSpriteLumps, pspriteLump } from '../src/st_stuff.js';
 import { setSoundBackend, type SoundBackend } from '../src/s_sound.js';
 import { M_ClearRandom, P_Random, pRandomCount } from '../src/m_random.js';
 import { FRACUNIT, FixedMul } from '../src/m_fixed.js';
-import { R_PointToAngle2 } from '../src/r_point.js';
+import { R_PointToAngle2, ANG90, ANG180 } from '../src/r_point.js';
 import { finesine, finecosine } from '../src/tables.js';
 import { MF, MT, S, WP, AM, mobjInfo, weaponInfo } from '../src/info.js';
 import { FLOATSPEED, ONFLOORZ, type PMobj } from '../src/p_local.js';
@@ -122,6 +123,212 @@ test('A_Saw hitting an enemy sets MF_JUSTATTACKED, avoids knockback, and pulls p
   P_Ticker([player]);
   assert.equal(pmo.flags & MF.MF_JUSTATTACKED, 0, 'MF_JUSTATTACKED consumed on next tic');
   assert.ok(pmo.x > xBefore, 'player pulled forward into the Imp');
+});
+
+test('A_Saw and A_Punch in thin air never snap to stale lineTarget when autoAim is OFF', () => {
+  const { sounds, restore } = captureSounds();
+  try {
+    // Case A: prior auto-aim chainsaw hit leaves global lineTarget set, then player turns
+    // away into thin air with autoAim=false and saws/punches again.
+    {
+      const level = G_LoadLevel(wad, 'E1M1', 2);
+      const { player } = level;
+      const pmo = player.mo!;
+      pmo.angle = 0; // face east
+      const imp = P_SpawnMobj((pmo.x + 48 * FRACUNIT) | 0, pmo.y, ONFLOORZ, MT.MT_TROOP);
+      player.weaponOwned[WP.wp_chainsaw] = true;
+      player.readyWeapon = WP.wp_chainsaw;
+      player.autoAim = true;
+
+      A_Saw(player, player.psprites[ps_weapon]);
+      assert.equal(lineTarget, imp, 'autoAim hit populated global lineTarget');
+      pmo.flags &= ~MF.MF_JUSTATTACKED;
+
+      // Turn 180° away into thin air and disable auto-aim.
+      player.autoAim = false;
+      const awayAngle = ANG180;
+      pmo.angle = awayAngle;
+      sounds.length = 0;
+
+      A_Saw(player, player.psprites[ps_weapon]);
+      assert.equal(pmo.angle, awayAngle, 'A_Saw thin-air swing must NOT snap toward stale enemy lineTarget');
+      assert.equal(pmo.flags & MF.MF_JUSTATTACKED, 0, 'A_Saw thin-air swing must NOT set MF_JUSTATTACKED');
+      assert.deepEqual(sounds, ['sfx_sawful'], 'A_Saw thin-air swing plays sfx_sawful, not sfx_sawhit');
+
+      // Same check for A_Punch in thin air with autoAim=false while lineTarget is still stale.
+      sounds.length = 0;
+      A_Punch(player, player.psprites[ps_weapon]);
+      assert.equal(pmo.angle, awayAngle, 'A_Punch thin-air swing must NOT snap toward stale enemy lineTarget');
+      assert.equal(sounds.length, 0, 'A_Punch thin-air swing must stay silent');
+    }
+
+    // Case B: enemy hitscanner calls P_AimLineAttack (setting global lineTarget = player.mo!)
+    // while player has autoAim=false; sawing thin air must NOT snap to angle 0 (East).
+    {
+      const level = G_LoadLevel(wad, 'E1M1', 2);
+      const { player } = level;
+      const pmo = player.mo!;
+      player.autoAim = false;
+      player.weaponOwned[WP.wp_chainsaw] = true;
+      player.readyWeapon = WP.wp_chainsaw;
+
+      const zombie = P_SpawnMobj((pmo.x + 128 * FRACUNIT) | 0, pmo.y, ONFLOORZ, MT.MT_POSSESSED);
+      zombie.target = pmo;
+      A_PosAttack(zombie);
+      assert.equal(lineTarget, pmo, 'enemy A_PosAttack left global lineTarget pointing at player.mo');
+
+      const facingWest = 0xb82539cf;
+      pmo.angle = facingWest;
+      pmo.flags &= ~MF.MF_JUSTATTACKED;
+      sounds.length = 0;
+
+      A_Saw(player, player.psprites[ps_weapon]);
+      assert.equal(pmo.angle, facingWest, 'A_Saw must NOT snap to East (angle 0) from player.mo in lineTarget');
+      assert.equal(pmo.flags & MF.MF_JUSTATTACKED, 0, 'A_Saw miss must NOT set MF_JUSTATTACKED');
+      assert.deepEqual(sounds, ['sfx_sawful']);
+
+      sounds.length = 0;
+      A_Punch(player, player.psprites[ps_weapon]);
+      assert.equal(pmo.angle, facingWest, 'A_Punch must NOT snap to East from player.mo in lineTarget');
+      assert.equal(sounds.length, 0);
+    }
+
+    // Case C: with autoAim=false, a genuine chainsaw hit DOES turn toward target and set MF_JUSTATTACKED,
+    // and turning away afterwards stops snapping immediately.
+    {
+      const level = G_LoadLevel(wad, 'E1M1', 2);
+      const { player } = level;
+      const pmo = player.mo!;
+      player.autoAim = false;
+      player.weaponOwned[WP.wp_chainsaw] = true;
+      player.readyWeapon = WP.wp_chainsaw;
+      pmo.angle = 0;
+      const imp = P_SpawnMobj((pmo.x + 48 * FRACUNIT) | 0, pmo.y, ONFLOORZ, MT.MT_TROOP);
+      const hpBefore = imp.health;
+      sounds.length = 0;
+
+      A_Saw(player, player.psprites[ps_weapon]);
+      assert.ok(imp.health < hpBefore, 'autoAim=false chainsaw still damages target directly ahead');
+      assert.notEqual(pmo.flags & MF.MF_JUSTATTACKED, 0, 'autoAim=false chainsaw hit sets MF_JUSTATTACKED');
+      assert.deepEqual(sounds, ['sfx_sawhit']);
+
+      pmo.flags &= ~MF.MF_JUSTATTACKED;
+      const awayAngle = 0x80000000;
+      pmo.angle = awayAngle;
+      sounds.length = 0;
+      A_Saw(player, player.psprites[ps_weapon]);
+      assert.equal(pmo.angle, awayAngle, 'turning away after autoAim=false hit does not snap back');
+      assert.equal(pmo.flags & MF.MF_JUSTATTACKED, 0);
+      assert.deepEqual(sounds, ['sfx_sawful']);
+    }
+  } finally {
+    restore();
+  }
+});
+
+test('A_Saw uses exact C integer ANG90/20 and ANG90/21 unsigned BAM arithmetic across all 4 branches', () => {
+  const SAW_TURN = (ANG90 / 20) | 0; // 53687091
+  const SAW_SNAP = (ANG90 / 21) | 0; // 51130563
+  assert.equal(SAW_TURN, 53687091);
+  assert.equal(SAW_SNAP, 51130563);
+
+  const runCase = (startAngle: number, targetX: number, targetY: number): { actual: number; expected: number } => {
+    const mo = { x: 0, y: 0, z: 0, angle: startAngle >>> 0, flags: 0 } as PMobj;
+    const target = { x: targetX, y: targetY, z: 0 } as PMobj;
+    const player = { mo, pitch: 0, autoAim: true, readyWeapon: WP.wp_chainsaw } as unknown as Parameters<typeof A_Saw>[0];
+    P_SetPsprEnv({
+      aimLineAttack: () => 0,
+      lineAttack: () => {},
+      lineTarget: () => target,
+      lastShootTarget: () => target,
+      spawnPlayerMissile: () => null as never,
+      spawnMobj: () => null as never,
+      damageMobj: () => {},
+      noiseAlert: () => {},
+    });
+    A_Saw(player, { state: 0, tics: 0, sx: 0, sy: 0 });
+    const targetAngle = R_PointToAngle2(0, 0, targetX, targetY);
+    const delta = (targetAngle - (startAngle >>> 0)) >>> 0;
+    let expected: number;
+    if (delta > ANG180) {
+      if ((delta | 0) < -SAW_TURN) expected = (targetAngle + SAW_SNAP) >>> 0;
+      else expected = ((startAngle >>> 0) - SAW_TURN) >>> 0;
+    } else {
+      if (delta > SAW_TURN) expected = (targetAngle - SAW_SNAP) >>> 0;
+      else expected = ((startAngle >>> 0) + SAW_TURN) >>> 0;
+    }
+    return { actual: mo.angle, expected };
+  };
+
+  // Target due North (ANG90 = 0x40000000):
+  // 1. Target > 4.5° to the LEFT -> targetAngle - SAW_SNAP (previously off-by-1 due to float ANG90/21!)
+  {
+    const { actual, expected } = runCase(0x30000000, 0, 48 * FRACUNIT);
+    assert.equal(actual, expected, 'left snap branch must match C integer ANG90/21 exactly');
+  }
+  // 2. Target 0°..4.5° to the LEFT -> mo.angle + SAW_TURN
+  {
+    const { actual, expected } = runCase(0x3e000000, 0, 48 * FRACUNIT);
+    assert.equal(actual, expected, 'left wobble branch must match C integer ANG90/20 exactly');
+  }
+  // 3. Target > 4.5° to the RIGHT -> targetAngle + SAW_SNAP
+  {
+    const { actual, expected } = runCase(0x50000000, 0, 48 * FRACUNIT);
+    assert.equal(actual, expected, 'right snap branch must match C integer ANG90/21 exactly');
+  }
+  // 4. Target 0°..4.5° to the RIGHT -> mo.angle - SAW_TURN (previously off-by-1 due to float ANG90/20!)
+  {
+    const { actual, expected } = runCase(0x42000000, 0, 48 * FRACUNIT);
+    assert.equal(actual, expected, 'right wobble branch must match C integer ANG90/20 exactly');
+  }
+  // 5. Wraparound across 0° (target due East = 0):
+  {
+    const { actual, expected } = runCase(0x01000000, 48 * FRACUNIT, 0);
+    assert.equal(actual, expected, 'wraparound right wobble across 0° must wrap mod 2^32 identically to C');
+  }
+  // 6. Wraparound across 2^32 (target slightly south of East, player facing North-East):
+  {
+    const { actual, expected } = runCase(0x20000000, 48 * FRACUNIT, -1 * FRACUNIT);
+    assert.equal(actual, expected, 'wraparound right snap across 2^32 must wrap mod 2^32 identically to C');
+  }
+});
+
+test('A_BFGSpray uses exact C integer ANG90/40 ray spacing', () => {
+  const BFG_STEP = (ANG90 / 40) | 0; // 26843545
+  const seenAngles: number[] = [];
+  const source = { x: 0, y: 0, z: 0, angle: 0, player: { autoAim: true, pitch: 0 } } as unknown as PMobj;
+  const ball = { x: 0, y: 0, z: 0, angle: 0x40000000, target: source } as unknown as PMobj;
+  P_SetPsprEnv({
+    aimLineAttack: (_t1, an) => { seenAngles.push(an); return 0; },
+    lineAttack: () => {},
+    lineTarget: () => null,
+    spawnPlayerMissile: () => null as never,
+    spawnMobj: () => null as never,
+    damageMobj: () => {},
+    noiseAlert: () => {},
+  });
+  A_BFGSpray(ball);
+  assert.equal(seenAngles.length, 40);
+  for (let i = 0; i < 40; i++) {
+    assert.equal(seenAngles[i], ((ball.angle - (ANG90 / 2) + BFG_STEP * i) >>> 0), `BFG tracer #${i}`);
+  }
+});
+
+test('G_LoadLevel resets global lineTarget and lastShootTarget so targets never leak across levels', () => {
+  const level1 = G_LoadLevel(wad, 'E1M1', 2);
+  const mo1 = level1.player.mo!;
+  mo1.angle = 0;
+  const imp = P_SpawnMobj((mo1.x + 48 * FRACUNIT) | 0, mo1.y, ONFLOORZ, MT.MT_TROOP);
+  level1.player.weaponOwned[WP.wp_chainsaw] = true;
+  level1.player.readyWeapon = WP.wp_chainsaw;
+  A_Saw(level1.player, level1.player.psprites[ps_weapon]);
+  assert.equal(lineTarget, imp);
+  assert.equal(lastShootTarget, imp);
+
+  // Loading a new level must clear both globals immediately.
+  G_LoadLevel(wad, 'E1M1', 2);
+  assert.equal(lineTarget, null, 'lineTarget cleared on fresh G_LoadLevel');
+  assert.equal(lastShootTarget, null, 'lastShootTarget cleared on fresh G_LoadLevel');
 });
 
 // ---------------------------------------------------------------------------

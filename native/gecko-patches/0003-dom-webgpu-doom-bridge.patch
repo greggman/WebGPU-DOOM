@@ -1,0 +1,3472 @@
+diff --git a/dom/moz.build b/dom/moz.build
+index c0fac5b6ee..55fd95ac74 100644
+--- a/dom/moz.build
++++ b/dom/moz.build
+@@ -29,6 +29,7 @@ DIRS += [
+     "cache",
+     "canvas",
+     "webgpu",
++    "webgpu_doom",
+     "chrome-webidl",
+     "clients",
+     "closewatcher",
+diff --git a/dom/webgpu_doom/GeckoBridge.cpp b/dom/webgpu_doom/GeckoBridge.cpp
+new file mode 100644
+index 0000000000..18adacd74b
+--- /dev/null
++++ b/dom/webgpu_doom/GeckoBridge.cpp
+@@ -0,0 +1,2882 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#include "gecko_bridge.h"
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <string>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++#include "NativeWebGPUDoom.h"
++#include "mozilla/ErrorResult.h"
++#include "mozilla/EventListenerManager.h"
++#include "mozilla/FlushType.h"
++#include "mozilla/PointerLockManager.h"
++#include "mozilla/RefPtr.h"
++#include "mozilla/Span.h"
++#include "mozilla/TimeStamp.h"
++#include "mozilla/dom/AudioBuffer.h"
++#include "mozilla/dom/AudioBufferSourceNode.h"
++#include "mozilla/dom/AudioContext.h"
++#include "mozilla/dom/AudioDestinationNode.h"
++#include "mozilla/dom/AudioNode.h"
++#include "AudioNodeEngine.h"
++#include "mozilla/dom/AudioParam.h"
++#include "mozilla/dom/BaseAudioContextBinding.h"
++#include "mozilla/dom/DOMRect.h"
++#include "mozilla/dom/Document.h"
++#include "mozilla/dom/DocumentInlines.h"
++#include "mozilla/dom/Element.h"
++#include "mozilla/dom/ElementBinding.h"
++#include "mozilla/dom/Event.h"
++#include "mozilla/dom/EventTarget.h"
++#include "mozilla/dom/GainNode.h"
++#include "mozilla/dom/HTMLButtonElement.h"
++#include "mozilla/dom/HTMLCanvasElement.h"
++#include "mozilla/dom/HTMLElementBinding.h"
++#include "mozilla/dom/HTMLInputElement.h"
++#include "mozilla/dom/HTMLOptionElement.h"
++#include "mozilla/dom/HTMLSelectElement.h"
++#include "mozilla/dom/HTMLTextAreaElement.h"
++#include "mozilla/dom/KeyboardEvent.h"
++#include "mozilla/dom/MouseEvent.h"
++#include "mozilla/dom/StereoPannerNode.h"
++#include "mozilla/dom/Storage.h"
++#include "mozilla/dom/UIEvent.h"
++#include "mozilla/dom/WebGPUBinding.h"
++#include "mozilla/webgpu/Adapter.h"
++#include "mozilla/webgpu/BindGroup.h"
++#include "mozilla/webgpu/BindGroupLayout.h"
++#include "mozilla/webgpu/Buffer.h"
++#include "mozilla/webgpu/CanvasContext.h"
++#include "mozilla/webgpu/CommandBuffer.h"
++#include "mozilla/webgpu/CommandEncoder.h"
++#include "mozilla/webgpu/Device.h"
++#include "mozilla/webgpu/Instance.h"
++#include "mozilla/webgpu/PipelineLayout.h"
++#include "mozilla/webgpu/Queue.h"
++#include "mozilla/webgpu/RenderPassEncoder.h"
++#include "mozilla/webgpu/RenderPipeline.h"
++#include "mozilla/webgpu/Sampler.h"
++#include "mozilla/webgpu/ShaderModule.h"
++#include "mozilla/webgpu/SupportedLimits.h"
++#include "mozilla/webgpu/Texture.h"
++#include "mozilla/webgpu/TextureView.h"
++#include "nsCOMPtr.h"
++#include "nsContentUtils.h"
++#include "nsDOMCSSDeclaration.h"
++#include "nsGenericHTMLElement.h"
++#include "nsGlobalWindowInner.h"
++#include "nsICanvasRenderingContextInternal.h"
++#include "nsIDOMEventListener.h"
++#include "nsINode.h"
++#include "nsIStreamLoader.h"
++#include "nsITimer.h"
++#include "nsIURI.h"
++#include "nsNameSpaceManager.h"
++#include "nsNetUtil.h"
++#include "nsPresContext.h"
++#include "nsRefreshDriver.h"
++#include "nsString.h"
++#include "nsStyledElement.h"
++#include "nsTextNode.h"
++#include "nsThreadUtils.h"
++
++using namespace mozilla;
++
++namespace mozilla::webgpu_doom {
++
++namespace {
++
++enum class HandleKind : uint8_t {
++  Empty = 0,
++  Node,
++  CanvasContext,
++  Adapter,
++  Device,
++  Queue,
++  Buffer,
++  ShaderModule,
++  RenderPipeline,
++  PipelineLayout,
++  BindGroupLayout,
++  BindGroup,
++  Sampler,
++  CommandEncoder,
++  RenderPassEncoder,
++  CommandBuffer,
++  Texture,
++  TextureView,
++  Event,
++  ByteBuffer,
++  AudioContext,
++  AudioNode,
++  AudioBuffer,
++};
++
++enum class AudioNodeSubkind : uint8_t {
++  Destination = 0,
++  Gain = 1,
++  Panner = 2,
++  BufferSource = 3,
++};
++
++struct HandleSlot {
++  HandleKind kind = HandleKind::Empty;
++  AudioNodeSubkind audioSubkind = AudioNodeSubkind::Destination;
++  RefPtr<nsINode> node;
++  RefPtr<webgpu::CanvasContext> canvasContext;
++  RefPtr<webgpu::Adapter> adapter;
++  RefPtr<webgpu::Device> device;
++  RefPtr<webgpu::Queue> queue;
++  RefPtr<webgpu::Buffer> buffer;
++  RefPtr<webgpu::ShaderModule> shaderModule;
++  RefPtr<webgpu::RenderPipeline> renderPipeline;
++  RefPtr<webgpu::PipelineLayout> pipelineLayout;
++  RefPtr<webgpu::BindGroupLayout> bindGroupLayout;
++  RefPtr<webgpu::BindGroup> bindGroup;
++  RefPtr<webgpu::Sampler> sampler;
++  RefPtr<webgpu::CommandEncoder> commandEncoder;
++  RefPtr<webgpu::RenderPassEncoder> renderPassEncoder;
++  RefPtr<webgpu::CommandBuffer> commandBuffer;
++  RefPtr<webgpu::Texture> texture;
++  RefPtr<webgpu::TextureView> textureView;
++  webgpu::Texture* viewParentTexture = nullptr;
++  RefPtr<dom::Event> event;
++  std::vector<uint8_t> bytes;
++  RefPtr<dom::AudioContext> audioContext;
++  RefPtr<dom::AudioNode> audioNode;
++  RefPtr<dom::AudioBuffer> audioBuffer;
++
++  void Clear() {
++    kind = HandleKind::Empty;
++    audioSubkind = AudioNodeSubkind::Destination;
++    node = nullptr;
++    canvasContext = nullptr;
++    adapter = nullptr;
++    device = nullptr;
++    queue = nullptr;
++    buffer = nullptr;
++    shaderModule = nullptr;
++    renderPipeline = nullptr;
++    pipelineLayout = nullptr;
++    bindGroupLayout = nullptr;
++    bindGroup = nullptr;
++    sampler = nullptr;
++    commandEncoder = nullptr;
++    renderPassEncoder = nullptr;
++    commandBuffer = nullptr;
++    texture = nullptr;
++    textureView = nullptr;
++    viewParentTexture = nullptr;
++    event = nullptr;
++    bytes.clear();
++    bytes.shrink_to_fit();
++    audioContext = nullptr;
++    audioNode = nullptr;
++    audioBuffer = nullptr;
++  }
++};
++
++struct NativeRafObserver;
++class NativeEventListener;
++
++struct RegisteredListener {
++  gd_handle_t targetHandle;
++  std::string type;
++  bool capture;
++  int32_t cbId;
++  RefPtr<dom::EventTarget> target;
++  RefPtr<NativeEventListener> listener;
++};
++
++struct BridgeState {
++  RefPtr<dom::Document> document;
++  RefPtr<webgpu::Instance> gpuInstance;
++  TimeStamp startTime;
++
++  // Slot 0 is reserved for GD_HANDLE_NULL.
++  std::vector<HandleSlot> slots;
++  std::vector<gd_handle_t> freeList;
++  std::unordered_map<nsINode*, gd_handle_t> nodeToHandle;
++  std::unordered_map<webgpu::CanvasContext*, gd_handle_t>
++      swapChainTextureHandle;
++
++  // Native rAF, timers & event listeners.
++  RefPtr<NativeRafObserver> rafObserver;
++  int32_t nextRafId = 1;
++  int32_t nextTimerId = 1;
++  std::unordered_map<int32_t, nsCOMPtr<nsITimer>> timers;
++  std::vector<RegisteredListener> listeners;
++  std::unordered_map<std::string, std::string> fallbackStorage;
++  uint64_t submittedFrames = 0;
++  uint64_t dispatchedEvents = 0;
++  uint64_t audioSourcesStarted = 0;
++  bool loggedAudioResume = false;
++  bool loggedStorageSet = false;
++
++  BridgeState() : startTime(TimeStamp::Now()) { slots.resize(1); }
++
++  gd_handle_t AllocSlot() {
++    if (!freeList.empty()) {
++      gd_handle_t h = freeList.back();
++      freeList.pop_back();
++      return h;
++    }
++    gd_handle_t h = static_cast<gd_handle_t>(slots.size());
++    slots.emplace_back();
++    return h;
++  }
++
++  HandleSlot* GetSlot(gd_handle_t h, HandleKind expected) {
++    if (h <= 0 || static_cast<size_t>(h) >= slots.size()) {
++      return nullptr;
++    }
++    HandleSlot& slot = slots[h];
++    if (slot.kind != expected) {
++      return nullptr;
++    }
++    return &slot;
++  }
++
++  void ReleaseHandle(gd_handle_t h) {
++    if (h <= 0 || static_cast<size_t>(h) >= slots.size()) {
++      return;
++    }
++    HandleSlot& slot = slots[h];
++    if (slot.kind == HandleKind::Empty) {
++      return;
++    }
++    if (slot.kind == HandleKind::Node && slot.node) {
++      nodeToHandle.erase(slot.node.get());
++    }
++    slot.Clear();
++    freeList.push_back(h);
++  }
++
++  gd_handle_t InternNode(nsINode* aNode) {
++    if (!aNode) {
++      return GD_HANDLE_NULL;
++    }
++    auto it = nodeToHandle.find(aNode);
++    if (it != nodeToHandle.end()) {
++      return it->second;
++    }
++    gd_handle_t h = AllocSlot();
++    slots[h].kind = HandleKind::Node;
++    slots[h].node = aNode;
++    nodeToHandle[aNode] = h;
++    return h;
++  }
++
++  void ReleaseViewsForTexture(webgpu::Texture* aTex) {
++    if (!aTex) {
++      return;
++    }
++    for (size_t i = 1; i < slots.size(); ++i) {
++      if (slots[i].kind == HandleKind::TextureView &&
++          slots[i].viewParentTexture == aTex) {
++        ReleaseHandle(static_cast<gd_handle_t>(i));
++      }
++    }
++  }
++};
++
++static BridgeState* gState = nullptr;
++static bool gTrace = false;
++#define GD_TRACE(fmt, ...) \
++  do { if (gTrace) printf_stderr("[gd-trace] " fmt "\n", ##__VA_ARGS__); } while (0)
++
++// =========================================================================
++// Native rAF Observer (nsARefreshObserver — ZERO JS)
++// =========================================================================
++
++struct NativeRafObserver final : public nsARefreshObserver {
++  NS_INLINE_DECL_REFCOUNTING(NativeRafObserver, override)
++
++  struct PendingRaf {
++    int32_t rafId;
++    int32_t cbId;
++  };
++
++  nsRefreshDriver* mDriver = nullptr;
++  nsCOMPtr<nsITimer> mFallbackTimer;
++  std::vector<PendingRaf> mPending;
++
++ private:
++  ~NativeRafObserver() { Detach(); }
++
++ public:
++  void Detach() {
++    if (mDriver) {
++      mDriver->RemoveRefreshObserver(this, FlushType::Display);
++      mDriver = nullptr;
++    }
++    if (mFallbackTimer) {
++      mFallbackTimer->Cancel();
++      mFallbackTimer = nullptr;
++    }
++    mPending.clear();
++  }
++
++  void Schedule(dom::Document* aDoc, int32_t aRafId, int32_t aCbId) {
++    mPending.push_back({aRafId, aCbId});
++    AttachIfNeeded(aDoc);
++  }
++
++  void Cancel(int32_t aRafId) {
++    mPending.erase(std::remove_if(mPending.begin(), mPending.end(),
++                                  [aRafId](const PendingRaf& p) {
++                                    return p.rafId == aRafId;
++                                  }),
++                   mPending.end());
++  }
++
++  void AttachIfNeeded(dom::Document* aDoc) {
++    nsPresContext* pc = aDoc ? aDoc->GetPresContext() : nullptr;
++    nsRefreshDriver* driver = pc ? pc->RefreshDriver() : nullptr;
++    if (driver) {
++      if (mFallbackTimer) {
++        mFallbackTimer->Cancel();
++        mFallbackTimer = nullptr;
++      }
++      if (mDriver != driver) {
++        if (mDriver) {
++          mDriver->RemoveRefreshObserver(this, FlushType::Display);
++        }
++        mDriver = driver;
++        mDriver->AddRefreshObserver(this, FlushType::Display,
++                                    "WebGPUDoomNativeRaf");
++      }
++      return;
++    }
++    if (!mFallbackTimer) {
++      NS_NewTimerWithFuncCallback(
++          getter_AddRefs(mFallbackTimer),
++          [](nsITimer* /*aTimer*/, void* aClosure) {
++            auto* self = static_cast<NativeRafObserver*>(aClosure);
++            self->mFallbackTimer = nullptr;
++            self->WillRefresh(TimeStamp::Now());
++          },
++          this, 16, nsITimer::TYPE_ONE_SHOT, "WebGPUDoomNativeRafFallback"_ns);
++    }
++  }
++
++  void WillRefresh(TimeStamp aTime) override {
++    if (!gState || !gState->document) {
++      Detach();
++      return;
++    }
++    if (mPending.empty()) {
++      if (mDriver) {
++        mDriver->RemoveRefreshObserver(this, FlushType::Display);
++        mDriver = nullptr;
++      }
++      return;
++    }
++
++    std::vector<PendingRaf> batch;
++    batch.swap(mPending);
++    double tsMs = (aTime - gState->startTime).ToMilliseconds();
++
++    for (const auto& entry : batch) {
++      porf_gecko_dispatch(entry.cbId, 1, GD_HANDLE_NULL, tsMs, 0.0);
++    }
++
++    if (mPending.empty() && mDriver) {
++      mDriver->RemoveRefreshObserver(this, FlushType::Display);
++      mDriver = nullptr;
++    }
++  }
++};
++
++// =========================================================================
++// Native DOM Event Listener (nsIDOMEventListener — ZERO JS)
++// =========================================================================
++
++class NativeEventListener final : public nsIDOMEventListener {
++ public:
++  NS_DECL_ISUPPORTS
++  NS_DECL_NSIDOMEVENTLISTENER
++
++  explicit NativeEventListener(int32_t aCbId, bool aOneShot = false)
++      : mCbId(aCbId), mOneShot(aOneShot) {}
++
++ private:
++  ~NativeEventListener() = default;
++  int32_t mCbId;
++  bool mOneShot;
++};
++
++NS_IMPL_ISUPPORTS(NativeEventListener, nsIDOMEventListener)
++
++NS_IMETHODIMP NativeEventListener::HandleEvent(dom::Event* aEvent) {
++  if (!gState || !aEvent) {
++    return NS_OK;
++  }
++  gd_handle_t evHandle = gState->AllocSlot();
++  gState->slots[evHandle].kind = HandleKind::Event;
++  gState->slots[evHandle].event = aEvent;
++
++  gState->dispatchedEvents += 1;
++  if (gState->dispatchedEvents == 1) {
++    nsAutoString evType;
++    aEvent->GetType(evType);
++    printf_stderr(
++        "[webgpu-doom-native] NativeEventListener first DOM event \"%s\" "
++        "(js_eval_count=%llu)\n",
++        NS_ConvertUTF16toUTF8(evType).get(),
++        static_cast<unsigned long long>(GetJSEvalCount()));
++  }
++
++  porf_gecko_dispatch(mCbId, mOneShot ? 2 : 1, evHandle, 0.0, 0.0);
++
++  if (gState) {
++    gState->ReleaseHandle(evHandle);
++  }
++  return NS_OK;
++}
++
++// =========================================================================
++// Native Offline/Chrome Asset Fetch Loader (nsIStreamLoaderObserver — ZERO JS)
++// =========================================================================
++
++static bool TryReadLocalAssetFile(const std::string& aRelPath,
++                                  std::vector<uint8_t>& aOut) {
++  const char* assetDir = std::getenv("WEBGPU_DOOM_ASSET_DIR");
++  if (!assetDir || assetDir[0] == '\0') {
++    return false;
++  }
++  // Reject directory traversal.
++  if (aRelPath.find("..") != std::string::npos) {
++    return false;
++  }
++  std::string fullPath = std::string(assetDir) + "/" + aRelPath;
++  FILE* f = std::fopen(fullPath.c_str(), "rb");
++  if (!f) {
++    return false;
++  }
++  if (std::fseek(f, 0, SEEK_END) != 0) {
++    std::fclose(f);
++    return false;
++  }
++  long sz = std::ftell(f);
++  if (sz < 0) {
++    std::fclose(f);
++    return false;
++  }
++  std::rewind(f);
++  aOut.resize(static_cast<size_t>(sz));
++  if (sz > 0) {
++    size_t got = std::fread(aOut.data(), 1, aOut.size(), f);
++    aOut.resize(got);
++  }
++  std::fclose(f);
++  return true;
++}
++
++class NativeFetchObserver final : public nsIStreamLoaderObserver {
++ public:
++  NS_DECL_ISUPPORTS
++  NS_DECL_NSISTREAMLOADEROBSERVER
++
++  NativeFetchObserver(int32_t aCbId, std::string aRelPath)
++      : mCbId(aCbId), mRelPath(std::move(aRelPath)) {}
++
++ private:
++  ~NativeFetchObserver() = default;
++  int32_t mCbId;
++  std::string mRelPath;
++};
++
++NS_IMPL_ISUPPORTS(NativeFetchObserver, nsIStreamLoaderObserver)
++
++NS_IMETHODIMP NativeFetchObserver::OnStreamComplete(
++    nsIStreamLoader* /*aLoader*/, nsISupports* /*aContext*/, nsresult aStatus,
++    uint32_t aResultLength, const uint8_t* aResult) {
++  if (!gState) {
++    return NS_OK;
++  }
++  if (NS_SUCCEEDED(aStatus)) {
++    gd_handle_t h = gState->AllocSlot();
++    gState->slots[h].kind = HandleKind::ByteBuffer;
++    if (aResult && aResultLength > 0) {
++      gState->slots[h].bytes.assign(aResult, aResult + aResultLength);
++    }
++    printf_stderr(
++        "[webgpu-doom-native] fetch(%s) resolved via chrome:// (%u bytes, "
++        "js_eval_count=%llu)\n",
++        mRelPath.c_str(), aResultLength,
++        static_cast<unsigned long long>(GetJSEvalCount()));
++    porf_gecko_dispatch(mCbId, 200, h, static_cast<double>(aResultLength), 0.0);
++    return NS_OK;
++  }
++
++  std::vector<uint8_t> fallback;
++  if (TryReadLocalAssetFile(mRelPath, fallback)) {
++    gd_handle_t h = gState->AllocSlot();
++    gState->slots[h].kind = HandleKind::ByteBuffer;
++    size_t sz = fallback.size();
++    gState->slots[h].bytes = std::move(fallback);
++    printf_stderr(
++        "[webgpu-doom-native] fetch(%s) resolved via WEBGPU_DOOM_ASSET_DIR "
++        "(%zu bytes, js_eval_count=%llu)\n",
++        mRelPath.c_str(), sz,
++        static_cast<unsigned long long>(GetJSEvalCount()));
++    porf_gecko_dispatch(mCbId, 200, h, static_cast<double>(sz), 0.0);
++    return NS_OK;
++  }
++
++  porf_gecko_dispatch(mCbId, 404, GD_HANDLE_NULL, 0.0, 0.0);
++  return NS_OK;
++}
++
++// =========================================================================
++// WebGPU Enum Parsers
++// =========================================================================
++
++static dom::GPUTextureFormat ParseTextureFormat(const char* aFormat) {
++  if (!aFormat) return dom::GPUTextureFormat::Bgra8unorm;
++  if (strcmp(aFormat, "bgra8unorm") == 0) return dom::GPUTextureFormat::Bgra8unorm;
++  if (strcmp(aFormat, "bgra8unorm-srgb") == 0) return dom::GPUTextureFormat::Bgra8unorm_srgb;
++  if (strcmp(aFormat, "rgba8unorm") == 0) return dom::GPUTextureFormat::Rgba8unorm;
++  if (strcmp(aFormat, "rgba8unorm-srgb") == 0) return dom::GPUTextureFormat::Rgba8unorm_srgb;
++  if (strcmp(aFormat, "rgba8uint") == 0) return dom::GPUTextureFormat::Rgba8uint;
++  if (strcmp(aFormat, "rgba16float") == 0) return dom::GPUTextureFormat::Rgba16float;
++  if (strcmp(aFormat, "rgba16uint") == 0) return dom::GPUTextureFormat::Rgba16uint;
++  if (strcmp(aFormat, "depth24plus") == 0) return dom::GPUTextureFormat::Depth24plus;
++  if (strcmp(aFormat, "depth24plus-stencil8") == 0) return dom::GPUTextureFormat::Depth24plus_stencil8;
++  if (strcmp(aFormat, "depth32float") == 0) return dom::GPUTextureFormat::Depth32float;
++  if (strcmp(aFormat, "r8unorm") == 0) return dom::GPUTextureFormat::R8unorm;
++  if (strcmp(aFormat, "r8uint") == 0) return dom::GPUTextureFormat::R8uint;
++  if (strcmp(aFormat, "rg8unorm") == 0) return dom::GPUTextureFormat::Rg8unorm;
++  if (strcmp(aFormat, "rg8uint") == 0) return dom::GPUTextureFormat::Rg8uint;
++  if (strcmp(aFormat, "r16uint") == 0) return dom::GPUTextureFormat::R16uint;
++  if (strcmp(aFormat, "rg16uint") == 0) return dom::GPUTextureFormat::Rg16uint;
++  if (strcmp(aFormat, "r32float") == 0) return dom::GPUTextureFormat::R32float;
++  if (strcmp(aFormat, "rg32float") == 0) return dom::GPUTextureFormat::Rg32float;
++  if (strcmp(aFormat, "rgba32float") == 0) return dom::GPUTextureFormat::Rgba32float;
++  if (strcmp(aFormat, "r32uint") == 0) return dom::GPUTextureFormat::R32uint;
++  if (strcmp(aFormat, "rg32uint") == 0) return dom::GPUTextureFormat::Rg32uint;
++  if (strcmp(aFormat, "rgba32uint") == 0) return dom::GPUTextureFormat::Rgba32uint;
++  printf_stderr("[webgpu-doom-native] WARNING: unknown GPUTextureFormat '%s'\n", aFormat);
++  return dom::GPUTextureFormat::Bgra8unorm;
++}
++
++static dom::GPUTextureDimension ParseTextureDimension(int32_t aDim) {
++  switch (aDim) {
++    case 0: return dom::GPUTextureDimension::_1d;
++    case 2: return dom::GPUTextureDimension::_3d;
++    case 1:
++    default: return dom::GPUTextureDimension::_2d;
++  }
++}
++
++static dom::GPUPrimitiveTopology ParseTopology(int32_t aTopology) {
++  switch (aTopology) {
++    case 0: return dom::GPUPrimitiveTopology::Point_list;
++    case 1: return dom::GPUPrimitiveTopology::Line_list;
++    case 2: return dom::GPUPrimitiveTopology::Line_strip;
++    case 4: return dom::GPUPrimitiveTopology::Triangle_strip;
++    case 3:
++    default: return dom::GPUPrimitiveTopology::Triangle_list;
++  }
++}
++
++static dom::GPUCullMode ParseCullMode(int32_t aCullMode) {
++  switch (aCullMode) {
++    case 1: return dom::GPUCullMode::Front;
++    case 2: return dom::GPUCullMode::Back;
++    case 0:
++    default: return dom::GPUCullMode::None;
++  }
++}
++
++static dom::GPUTextureViewDimension ParseViewDimension(int32_t aDim) {
++  switch (aDim) {
++    case 0: return dom::GPUTextureViewDimension::_1d;
++    case 1: return dom::GPUTextureViewDimension::_2d;
++    case 2: return dom::GPUTextureViewDimension::_2d_array;
++    case 3: return dom::GPUTextureViewDimension::Cube;
++    case 4: return dom::GPUTextureViewDimension::Cube_array;
++    case 5: return dom::GPUTextureViewDimension::_3d;
++    default: return dom::GPUTextureViewDimension::_2d;
++  }
++}
++
++static dom::GPUAddressMode ParseAddressMode(int32_t aMode) {
++  switch (aMode) {
++    case 1: return dom::GPUAddressMode::Repeat;
++    case 2: return dom::GPUAddressMode::Mirror_repeat;
++    case 0:
++    default: return dom::GPUAddressMode::Clamp_to_edge;
++  }
++}
++
++static dom::GPUFilterMode ParseFilterMode(int32_t aMode) {
++  return (aMode == 1) ? dom::GPUFilterMode::Linear
++                      : dom::GPUFilterMode::Nearest;
++}
++
++static dom::GPUMipmapFilterMode ParseMipmapFilterMode(int32_t aMode) {
++  return (aMode == 1) ? dom::GPUMipmapFilterMode::Linear
++                      : dom::GPUMipmapFilterMode::Nearest;
++}
++
++static dom::GPUCompareFunction ParseCompareFunction(int32_t aCmp) {
++  switch (aCmp) {
++    case 0: return dom::GPUCompareFunction::Never;
++    case 1: return dom::GPUCompareFunction::Less;
++    case 2: return dom::GPUCompareFunction::Equal;
++    case 3: return dom::GPUCompareFunction::Less_equal;
++    case 4: return dom::GPUCompareFunction::Greater;
++    case 5: return dom::GPUCompareFunction::Not_equal;
++    case 6: return dom::GPUCompareFunction::Greater_equal;
++    case 7:
++    default: return dom::GPUCompareFunction::Always;
++  }
++}
++
++static dom::GPUVertexFormat ParseVertexFormat(int32_t aFmt) {
++  switch (aFmt) {
++    case 0: return dom::GPUVertexFormat::Float32;
++    case 1: return dom::GPUVertexFormat::Float32x2;
++    case 2: return dom::GPUVertexFormat::Float32x3;
++    case 3: return dom::GPUVertexFormat::Float32x4;
++    case 4: return dom::GPUVertexFormat::Uint32;
++    case 5: return dom::GPUVertexFormat::Sint32;
++    case 6: return dom::GPUVertexFormat::Unorm8x4;
++    case 7: return dom::GPUVertexFormat::Uint32x2;
++    case 8: return dom::GPUVertexFormat::Uint32x3;
++    case 9: return dom::GPUVertexFormat::Uint32x4;
++    default: return dom::GPUVertexFormat::Float32;
++  }
++}
++
++static dom::GPUBlendFactor ParseBlendFactor(int32_t aFactor) {
++  switch (aFactor) {
++    case 0: return dom::GPUBlendFactor::Zero;
++    case 1: return dom::GPUBlendFactor::One;
++    case 2: return dom::GPUBlendFactor::Src;
++    case 3: return dom::GPUBlendFactor::One_minus_src;
++    case 4: return dom::GPUBlendFactor::Src_alpha;
++    case 5: return dom::GPUBlendFactor::One_minus_src_alpha;
++    case 6: return dom::GPUBlendFactor::Dst;
++    case 7: return dom::GPUBlendFactor::One_minus_dst;
++    case 8: return dom::GPUBlendFactor::Dst_alpha;
++    case 9: return dom::GPUBlendFactor::One_minus_dst_alpha;
++    case 10: return dom::GPUBlendFactor::Src_alpha_saturated;
++    case 11: return dom::GPUBlendFactor::Constant;
++    case 12: return dom::GPUBlendFactor::One_minus_constant;
++    default: return dom::GPUBlendFactor::One;
++  }
++}
++
++static dom::GPUBlendOperation ParseBlendOperation(int32_t aOp) {
++  switch (aOp) {
++    case 1: return dom::GPUBlendOperation::Subtract;
++    case 2: return dom::GPUBlendOperation::Reverse_subtract;
++    case 3: return dom::GPUBlendOperation::Min;
++    case 4: return dom::GPUBlendOperation::Max;
++    case 0:
++    default: return dom::GPUBlendOperation::Add;
++  }
++}
++
++static dom::EventTarget* ResolveEventTarget(gd_handle_t aTarget) {
++  if (!gState || !gState->document) return nullptr;
++  if (aTarget == 0) {
++    nsPIDOMWindowInner* win = gState->document->GetInnerWindow();
++    return win ? nsGlobalWindowInner::Cast(win) : nullptr;
++  }
++  if (aTarget == -1) {
++    return gState->document.get();
++  }
++  HandleSlot* slot = gState->GetSlot(aTarget, HandleKind::Node);
++  return (slot && slot->node) ? slot->node.get() : nullptr;
++}
++
++static size_t CopyStringOut(const nsACString& aSrc, char* aOutBuf, size_t aCap) {
++  if (!aOutBuf || aCap == 0) return 0;
++  size_t n = std::min(aCap, static_cast<size_t>(aSrc.Length()));
++  if (n > 0) {
++    memcpy(aOutBuf, aSrc.BeginReading(), n);
++  }
++  return n;
++}
++
++static size_t CopyUTF16Out(const nsAString& aSrc, char* aOutBuf, size_t aCap) {
++  NS_ConvertUTF16toUTF8 u8(aSrc);
++  return CopyStringOut(u8, aOutBuf, aCap);
++}
++
++static dom::Storage* TryGetNativeLocalStorage() {
++  if (!gState || !gState->document) return nullptr;
++  nsPIDOMWindowInner* win = gState->document->GetInnerWindow();
++  if (!win) return nullptr;
++  IgnoredErrorResult rv;
++  dom::Storage* storage = nsGlobalWindowInner::Cast(win)->GetLocalStorage(rv);
++  return rv.Failed() ? nullptr : storage;
++}
++
++}  // namespace
++
++void TeardownBridgeForDocument(dom::Document* aDocument);
++
++void InitializeBridgeForDocument(dom::Document* aDocument) {
++  gTrace = (std::getenv("WEBGPU_DOOM_TRACE") != nullptr);
++  if (gState) {
++    TeardownBridgeForDocument(gState->document);
++  }
++  gState = new BridgeState();
++  gState->document = aDocument;
++  gState->rafObserver = new NativeRafObserver();
++
++  nsIGlobalObject* global = nullptr;
++  if (nsPIDOMWindowInner* win = aDocument->GetInnerWindow()) {
++    global = win->AsGlobal();
++  }
++  if (!global) {
++    global = aDocument->GetScopeObject();
++  }
++  gState->gpuInstance = webgpu::Instance::CreateNative(global);
++}
++
++void TeardownBridgeForDocument(dom::Document* aDocument) {
++  if (!gState || gState->document != aDocument) {
++    return;
++  }
++  printf_stderr(
++      "[webgpu-doom-native] TeardownBridgeForDocument "
++      "(submitted_frames=%llu, blocked_scripts=%llu, js_eval_count=%llu)\n",
++      static_cast<unsigned long long>(gState->submittedFrames),
++      static_cast<unsigned long long>(GetBlockedScriptTagCount()),
++      static_cast<unsigned long long>(GetJSEvalCount()));
++
++  for (auto& reg : gState->listeners) {
++    if (reg.target && reg.listener) {
++      if (auto* elm = reg.target->GetExistingListenerManager()) {
++        EventListenerFlags flags;
++        flags.mCapture = reg.capture;
++        flags.mInSystemGroup = false;
++        flags.mAllowUntrustedEvents = true;
++        nsAutoString t16;
++        CopyUTF8toUTF16(nsDependentCString(reg.type.c_str(), reg.type.size()),
++                        t16);
++        elm->RemoveEventListenerByType(reg.listener, t16, flags);
++      }
++    }
++  }
++  gState->listeners.clear();
++
++  if (gState->rafObserver) {
++    gState->rafObserver->Detach();
++  }
++  for (auto& kv : gState->timers) {
++    if (kv.second) {
++      kv.second->Cancel();
++    }
++  }
++  delete gState;
++  gState = nullptr;
++}
++
++}  // namespace mozilla::webgpu_doom
++
++// =========================================================================
++// C ABI Implementation (`gecko_bridge.h`) — ZERO SpiderMonkey / JSContext*
++// =========================================================================
++
++extern "C" {
++
++using mozilla::webgpu_doom::AudioNodeSubkind;
++using mozilla::webgpu_doom::BridgeState;
++using mozilla::webgpu_doom::CopyStringOut;
++using mozilla::webgpu_doom::CopyUTF16Out;
++using mozilla::webgpu_doom::GetJSEvalCount;
++using mozilla::webgpu_doom::gState;
++using mozilla::webgpu_doom::gTrace;
++using mozilla::webgpu_doom::HandleKind;
++using mozilla::webgpu_doom::HandleSlot;
++using mozilla::webgpu_doom::NativeEventListener;
++using mozilla::webgpu_doom::NativeFetchObserver;
++using mozilla::webgpu_doom::ParseAddressMode;
++using mozilla::webgpu_doom::ParseBlendFactor;
++using mozilla::webgpu_doom::ParseBlendOperation;
++using mozilla::webgpu_doom::ParseCompareFunction;
++using mozilla::webgpu_doom::ParseCullMode;
++using mozilla::webgpu_doom::ParseFilterMode;
++using mozilla::webgpu_doom::ParseMipmapFilterMode;
++using mozilla::webgpu_doom::ParseTextureDimension;
++using mozilla::webgpu_doom::ParseTextureFormat;
++using mozilla::webgpu_doom::ParseTopology;
++using mozilla::webgpu_doom::ParseVertexFormat;
++using mozilla::webgpu_doom::ParseViewDimension;
++using mozilla::webgpu_doom::ResolveEventTarget;
++using mozilla::webgpu_doom::TryGetNativeLocalStorage;
++
++void gd_console_log(int32_t level, const char* utf8, size_t len) {
++  const char* tag = (level == 2) ? "ERROR" : (level == 1 ? "WARN" : "LOG");
++  printf_stderr("[webgpu-doom-porf %s] %.*s\n", tag, static_cast<int>(len),
++                utf8 ? utf8 : "");
++}
++
++uint64_t gd_get_js_eval_count(void) { return GetJSEvalCount(); }
++
++double gd_performance_now(void) {
++  if (!gState) return 0.0;
++  return (TimeStamp::Now() - gState->startTime).ToMilliseconds();
++}
++
++void gd_release_handle(gd_handle_t handle) {
++  if (gState) gState->ReleaseHandle(handle);
++}
++
++// -------------------------------------------------------------------------
++// DOM APIs
++// -------------------------------------------------------------------------
++
++gd_handle_t gd_document_get_body(void) {
++  if (!gState || !gState->document) return GD_HANDLE_NULL;
++  return gState->InternNode(gState->document->GetBody());
++}
++
++size_t gd_document_get_ready_state(char* out_buf, size_t cap) {
++  if (!gState || !gState->document) return 0;
++  nsAutoString rs;
++  gState->document->GetReadyState(rs);
++  return CopyUTF16Out(rs, out_buf, cap);
++}
++
++gd_handle_t gd_document_create_element(const char* tag_utf8, size_t tag_len) {
++  GD_TRACE("create_element(%.*s)", (int)tag_len, tag_utf8 ? tag_utf8 : "");
++  if (!gState || !gState->document || !tag_utf8 || tag_len == 0) {
++    return GD_HANDLE_NULL;
++  }
++  nsAutoString tag, lcTag;
++  CopyUTF8toUTF16(nsDependentCSubstring(tag_utf8, tag_len), tag);
++  nsContentUtils::ASCIIToLower(tag, lcTag);
++  RefPtr<dom::Element> el =
++      gState->document->CreateElem(lcTag, nullptr, kNameSpaceID_XHTML);
++  return gState->InternNode(el.get());
++}
++
++gd_handle_t gd_document_create_text_node(const char* text_utf8,
++                                         size_t text_len) {
++  if (!gState || !gState->document) return GD_HANDLE_NULL;
++  nsAutoString text;
++  if (text_utf8 && text_len > 0) {
++    CopyUTF8toUTF16(nsDependentCSubstring(text_utf8, text_len), text);
++  }
++  RefPtr<nsTextNode> tn = gState->document->CreateTextNode(text);
++  return gState->InternNode(tn.get());
++}
++
++gd_handle_t gd_document_get_element_by_id(const char* id_utf8, size_t id_len) {
++  if (!gState || !gState->document || !id_utf8 || id_len == 0) {
++    return GD_HANDLE_NULL;
++  }
++  nsAutoString id;
++  CopyUTF8toUTF16(nsDependentCSubstring(id_utf8, id_len), id);
++  return gState->InternNode(gState->document->GetElementById(id));
++}
++
++gd_handle_t gd_document_query_selector(const char* sel_utf8, size_t sel_len) {
++  if (!gState || !gState->document || !sel_utf8 || sel_len == 0) {
++    return GD_HANDLE_NULL;
++  }
++  IgnoredErrorResult rv;
++  dom::Element* el = gState->document->QuerySelector(
++      nsDependentCSubstring(sel_utf8, sel_len), rv);
++  return rv.Failed() ? GD_HANDLE_NULL : gState->InternNode(el);
++}
++
++int32_t gd_document_is_hidden(void) {
++  if (!gState || !gState->document) return 0;
++  return gState->document->Hidden() ? 1 : 0;
++}
++
++gd_handle_t gd_document_get_active_element(void) {
++  if (!gState || !gState->document) return GD_HANDLE_NULL;
++  return gState->InternNode(gState->document->GetActiveElement());
++}
++
++gd_handle_t gd_document_get_pointer_lock_element(void) {
++  if (!gState || !gState->document) return GD_HANDLE_NULL;
++  return gState->InternNode(gState->document->GetPointerLockElement());
++}
++
++void gd_document_exit_pointer_lock(void) {
++  if (gState && gState->document) {
++    gState->document->ExitPointerLock();
++  }
++}
++
++void gd_node_append_child(gd_handle_t parent, gd_handle_t child) {
++  if (!gState) return;
++  HandleSlot* pSlot = gState->GetSlot(parent, HandleKind::Node);
++  HandleSlot* cSlot = gState->GetSlot(child, HandleKind::Node);
++  if (!pSlot || !cSlot || !pSlot->node || !cSlot->node ||
++      !cSlot->node->IsContent()) {
++    return;
++  }
++  IgnoredErrorResult rv;
++  pSlot->node->AppendChildTo(cSlot->node->AsContent(), /*aNotify=*/true, rv);
++}
++
++void gd_node_remove_child(gd_handle_t parent, gd_handle_t child) {
++  if (!gState) return;
++  HandleSlot* pSlot = gState->GetSlot(parent, HandleKind::Node);
++  HandleSlot* cSlot = gState->GetSlot(child, HandleKind::Node);
++  if (!pSlot || !cSlot || !pSlot->node || !cSlot->node ||
++      !cSlot->node->IsContent()) {
++    return;
++  }
++  pSlot->node->RemoveChildNode(cSlot->node->AsContent(), /*aNotify=*/true);
++}
++
++void gd_node_insert_before(gd_handle_t parent, gd_handle_t child,
++                           gd_handle_t ref_child) {
++  if (!gState) return;
++  HandleSlot* pSlot = gState->GetSlot(parent, HandleKind::Node);
++  HandleSlot* cSlot = gState->GetSlot(child, HandleKind::Node);
++  if (!pSlot || !cSlot || !pSlot->node || !cSlot->node) return;
++  nsINode* refNode = nullptr;
++  if (ref_child != GD_HANDLE_NULL) {
++    HandleSlot* rSlot = gState->GetSlot(ref_child, HandleKind::Node);
++    if (rSlot) refNode = rSlot->node.get();
++  }
++  IgnoredErrorResult rv;
++  pSlot->node->InsertBefore(*cSlot->node, refNode, rv);
++}
++
++void gd_node_replace_children(gd_handle_t parent) {
++  if (!gState) return;
++  HandleSlot* pSlot = gState->GetSlot(parent, HandleKind::Node);
++  if (!pSlot || !pSlot->node) return;
++  while (nsIContent* last = pSlot->node->GetLastChild()) {
++    pSlot->node->RemoveChildNode(last, /*aNotify=*/true);
++  }
++}
++
++int32_t gd_node_contains(gd_handle_t parent, gd_handle_t other) {
++  if (!gState) return 0;
++  HandleSlot* pSlot = gState->GetSlot(parent, HandleKind::Node);
++  HandleSlot* oSlot = gState->GetSlot(other, HandleKind::Node);
++  if (!pSlot || !oSlot || !pSlot->node || !oSlot->node) return 0;
++  return pSlot->node->Contains(oSlot->node) ? 1 : 0;
++}
++
++gd_handle_t gd_node_get_parent(gd_handle_t node) {
++  if (!gState) return GD_HANDLE_NULL;
++  HandleSlot* slot = gState->GetSlot(node, HandleKind::Node);
++  if (!slot || !slot->node) return GD_HANDLE_NULL;
++  return gState->InternNode(slot->node->GetParentNode());
++}
++
++uint32_t gd_node_get_child_element_count(gd_handle_t node) {
++  if (!gState) return 0;
++  HandleSlot* slot = gState->GetSlot(node, HandleKind::Node);
++  if (!slot || !slot->node) return 0;
++  uint32_t count = 0;
++  for (nsIContent* c = slot->node->GetFirstChild(); c;
++       c = c->GetNextSibling()) {
++    if (c->IsElement()) count++;
++  }
++  return count;
++}
++
++gd_handle_t gd_node_get_child_element_at(gd_handle_t node, uint32_t index) {
++  if (!gState) return GD_HANDLE_NULL;
++  HandleSlot* slot = gState->GetSlot(node, HandleKind::Node);
++  if (!slot || !slot->node) return GD_HANDLE_NULL;
++  uint32_t i = 0;
++  for (nsIContent* c = slot->node->GetFirstChild(); c;
++       c = c->GetNextSibling()) {
++    if (c->IsElement()) {
++      if (i == index) return gState->InternNode(c);
++      i++;
++    }
++  }
++  return GD_HANDLE_NULL;
++}
++
++size_t gd_element_get_tag_name(gd_handle_t el, char* out_buf, size_t cap) {
++  if (!gState) return 0;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node || !slot->node->IsElement()) return 0;
++  nsAutoString tag;
++  slot->node->AsElement()->GetTagName(tag);
++  return CopyUTF16Out(tag, out_buf, cap);
++}
++
++gd_handle_t gd_element_query_selector(gd_handle_t el, const char* sel_utf8,
++                                      size_t sel_len) {
++  if (!gState || !sel_utf8 || sel_len == 0) return GD_HANDLE_NULL;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node) return GD_HANDLE_NULL;
++  IgnoredErrorResult rv;
++  dom::Element* found =
++      slot->node->QuerySelector(nsDependentCSubstring(sel_utf8, sel_len), rv);
++  return rv.Failed() ? GD_HANDLE_NULL : gState->InternNode(found);
++}
++
++gd_handle_t gd_element_closest(gd_handle_t el, const char* sel_utf8,
++                               size_t sel_len) {
++  if (!gState || !sel_utf8 || sel_len == 0) return GD_HANDLE_NULL;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node || !slot->node->IsElement()) return GD_HANDLE_NULL;
++  IgnoredErrorResult rv;
++  dom::Element* found = slot->node->AsElement()->Closest(
++      nsDependentCSubstring(sel_utf8, sel_len), rv);
++  return rv.Failed() ? GD_HANDLE_NULL : gState->InternNode(found);
++}
++
++MOZ_CAN_RUN_SCRIPT_BOUNDARY
++void gd_element_set_attr(gd_handle_t el, const char* name, size_t nlen,
++                         const char* val, size_t vlen) {
++  if (!gState || !name || nlen == 0) return;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node || !slot->node->IsElement()) return;
++  nsAutoString n16, v16;
++  CopyUTF8toUTF16(nsDependentCSubstring(name, nlen), n16);
++  if (val && vlen > 0) {
++    CopyUTF8toUTF16(nsDependentCSubstring(val, vlen), v16);
++  }
++  IgnoredErrorResult rv;
++  slot->node->AsElement()->SetAttribute(n16, v16, rv);
++}
++
++size_t gd_element_get_attr(gd_handle_t el, const char* name, size_t nlen,
++                           char* out_buf, size_t cap, int32_t* out_found) {
++  if (out_found) *out_found = 0;
++  if (!gState || !name || nlen == 0) return 0;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node || !slot->node->IsElement()) return 0;
++  nsAutoString n16, v16;
++  CopyUTF8toUTF16(nsDependentCSubstring(name, nlen), n16);
++  if (!slot->node->AsElement()->HasAttribute(n16)) {
++    return 0;
++  }
++  if (out_found) *out_found = 1;
++  slot->node->AsElement()->GetAttribute(n16, v16);
++  return CopyUTF16Out(v16, out_buf, cap);
++}
++
++int32_t gd_element_has_attr(gd_handle_t el, const char* name, size_t nlen) {
++  if (!gState || !name || nlen == 0) return 0;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node || !slot->node->IsElement()) return 0;
++  nsAutoString n16;
++  CopyUTF8toUTF16(nsDependentCSubstring(name, nlen), n16);
++  return slot->node->AsElement()->HasAttribute(n16) ? 1 : 0;
++}
++
++MOZ_CAN_RUN_SCRIPT_BOUNDARY
++void gd_element_remove_attr(gd_handle_t el, const char* name, size_t nlen) {
++  if (!gState || !name || nlen == 0) return;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node || !slot->node->IsElement()) return;
++  nsAutoString n16;
++  CopyUTF8toUTF16(nsDependentCSubstring(name, nlen), n16);
++  IgnoredErrorResult rv;
++  slot->node->AsElement()->RemoveAttribute(n16, rv);
++}
++
++MOZ_CAN_RUN_SCRIPT_BOUNDARY
++void gd_element_set_text_content(gd_handle_t el, const char* utf8, size_t len) {
++  if (!gState) return;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node) return;
++  nsAutoString text;
++  if (utf8 && len > 0) {
++    CopyUTF8toUTF16(nsDependentCSubstring(utf8, len), text);
++  }
++  IgnoredErrorResult rv;
++  slot->node->SetTextContent(text, rv);
++}
++
++size_t gd_element_get_text_content(gd_handle_t el, char* out_buf, size_t cap) {
++  if (!gState) return 0;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node) return 0;
++  nsAutoString text;
++  IgnoredErrorResult rv;
++  slot->node->GetTextContent(text, rv);
++  return CopyUTF16Out(text, out_buf, cap);
++}
++
++MOZ_CAN_RUN_SCRIPT_BOUNDARY
++void gd_element_set_inner_html(gd_handle_t el, const char* utf8, size_t len) {
++  if (!gState) return;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node || !slot->node->IsElement()) return;
++  nsAutoString html;
++  if (utf8 && len > 0) {
++    CopyUTF8toUTF16(nsDependentCSubstring(utf8, len), html);
++  }
++  IgnoredErrorResult rv;
++  slot->node->AsElement()->SetInnerHTMLTrusted(html, nullptr, rv);
++}
++
++void gd_element_set_css_text(gd_handle_t el, const char* utf8, size_t len) {
++  if (!gState) return;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node || !slot->node->IsElement()) return;
++  if (auto* styled = nsStyledElement::FromNode(slot->node)) {
++    if (nsDOMCSSDeclaration* decl = styled->Style()) {
++      IgnoredErrorResult rv;
++      decl->SetCssText(
++          nsDependentCSubstring(utf8 && len > 0 ? utf8 : "",
++                                utf8 && len > 0 ? len : size_t(0)),
++          nullptr, rv);
++      return;
++    }
++  }
++  gd_element_set_attr(el, "style", 5, utf8, len);
++}
++
++void gd_element_set_style_prop(gd_handle_t el, const char* prop, size_t plen,
++                               const char* val, size_t vlen) {
++  if (!gState || !prop || plen == 0) return;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node) return;
++  if (auto* styled = nsStyledElement::FromNode(slot->node)) {
++    if (nsDOMCSSDeclaration* decl = styled->Style()) {
++      IgnoredErrorResult rv;
++      decl->SetProperty(nsDependentCSubstring(prop, plen),
++                        nsDependentCSubstring(val && vlen > 0 ? val : "",
++                                              val && vlen > 0 ? vlen : size_t(0)),
++                        ""_ns, nullptr, rv);
++    }
++  }
++}
++
++void gd_element_remove_style_prop(gd_handle_t el, const char* prop,
++                                  size_t plen) {
++  if (!gState || !prop || plen == 0) return;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node) return;
++  if (auto* styled = nsStyledElement::FromNode(slot->node)) {
++    if (nsDOMCSSDeclaration* decl = styled->Style()) {
++      nsAutoCString oldVal;
++      IgnoredErrorResult rv;
++      decl->RemoveProperty(nsDependentCSubstring(prop, plen), oldVal, rv);
++    }
++  }
++}
++
++size_t gd_element_get_style_prop(gd_handle_t el, const char* prop, size_t plen,
++                                 char* out_buf, size_t cap) {
++  if (!gState || !prop || plen == 0) return 0;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node) return 0;
++  if (auto* styled = nsStyledElement::FromNode(slot->node)) {
++    if (nsDOMCSSDeclaration* decl = styled->Style()) {
++      nsAutoCString val;
++      decl->GetPropertyValue(nsDependentCSubstring(prop, plen), val);
++      return CopyStringOut(val, out_buf, cap);
++    }
++  }
++  return 0;
++}
++
++MOZ_CAN_RUN_SCRIPT_BOUNDARY
++void gd_element_get_bounding_rect(gd_handle_t el, double* out_rect6) {
++  if (!out_rect6) return;
++  for (int i = 0; i < 6; ++i) out_rect6[i] = 0.0;
++  if (!gState) return;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node || !slot->node->IsElement()) return;
++  RefPtr<dom::DOMRect> rect = slot->node->AsElement()->GetBoundingClientRect();
++  if (!rect) return;
++  out_rect6[0] = rect->Left();
++  out_rect6[1] = rect->Top();
++  out_rect6[2] = rect->Right();
++  out_rect6[3] = rect->Bottom();
++  out_rect6[4] = rect->Width();
++  out_rect6[5] = rect->Height();
++}
++
++MOZ_CAN_RUN_SCRIPT_BOUNDARY
++int32_t gd_element_get_client_width(gd_handle_t el) {
++  if (!gState) return 0;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node || !slot->node->IsElement()) return 0;
++  return slot->node->AsElement()->ClientWidth();
++}
++
++MOZ_CAN_RUN_SCRIPT_BOUNDARY
++int32_t gd_element_get_client_height(gd_handle_t el) {
++  if (!gState) return 0;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node || !slot->node->IsElement()) return 0;
++  return slot->node->AsElement()->ClientHeight();
++}
++
++void gd_element_request_pointer_lock(gd_handle_t el,
++                                     int32_t unadjusted_movement) {
++  if (!gState) return;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node || !slot->node->IsElement()) return;
++  dom::PointerLockOptions opts;
++  opts.mUnadjustedMovement = (unadjusted_movement != 0);
++  PointerLockManager::RequestLock(slot->node->AsElement(), opts,
++                                  dom::CallerType::NonSystem, nullptr);
++}
++
++void gd_element_focus(gd_handle_t el) {
++  if (!gState) return;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node || !slot->node->IsElement()) return;
++  dom::FocusOptions opts;
++  opts.mPreventScroll = true;
++  IgnoredErrorResult rv;
++  slot->node->AsElement()->Focus(opts, dom::CallerType::NonSystem, rv);
++}
++
++void gd_element_blur(gd_handle_t el) {
++  if (!gState) return;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node || !slot->node->IsElement()) return;
++  IgnoredErrorResult rv;
++  slot->node->AsElement()->Blur(rv);
++}
++
++size_t gd_element_get_value(gd_handle_t el, char* out_buf, size_t cap) {
++  if (!gState) return 0;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node) return 0;
++  nsAutoString val;
++  if (auto* inp = dom::HTMLInputElement::FromNode(slot->node)) {
++    inp->GetValue(val, dom::CallerType::NonSystem);
++    return CopyUTF16Out(val, out_buf, cap);
++  }
++  if (auto* sel = dom::HTMLSelectElement::FromNode(slot->node)) {
++    sel->GetValue(val);
++    return CopyUTF16Out(val, out_buf, cap);
++  }
++  if (auto* opt = dom::HTMLOptionElement::FromNode(slot->node)) {
++    opt->GetValue(val);
++    return CopyUTF16Out(val, out_buf, cap);
++  }
++  if (auto* ta = dom::HTMLTextAreaElement::FromNode(slot->node)) {
++    ta->GetValue(val);
++    return CopyUTF16Out(val, out_buf, cap);
++  }
++  if (auto* btn = dom::HTMLButtonElement::FromNode(slot->node)) {
++    btn->GetValue(val);
++    return CopyUTF16Out(val, out_buf, cap);
++  }
++  return 0;
++}
++
++MOZ_CAN_RUN_SCRIPT_BOUNDARY
++void gd_element_set_value(gd_handle_t el, const char* val, size_t vlen) {
++  if (!gState) return;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node) return;
++  nsAutoString v16;
++  if (val && vlen > 0) {
++    CopyUTF8toUTF16(nsDependentCSubstring(val, vlen), v16);
++  }
++  IgnoredErrorResult rv;
++  if (auto* inp = dom::HTMLInputElement::FromNode(slot->node)) {
++    inp->SetValue(v16, dom::CallerType::NonSystem, rv);
++    return;
++  }
++  if (auto* sel = dom::HTMLSelectElement::FromNode(slot->node)) {
++    sel->SetValue(v16);
++    return;
++  }
++  if (auto* opt = dom::HTMLOptionElement::FromNode(slot->node)) {
++    opt->SetValue(v16, rv);
++    return;
++  }
++  if (auto* ta = dom::HTMLTextAreaElement::FromNode(slot->node)) {
++    ta->SetValue(v16, rv);
++    return;
++  }
++  if (auto* btn = dom::HTMLButtonElement::FromNode(slot->node)) {
++    btn->SetValue(v16, rv);
++    return;
++  }
++}
++
++int32_t gd_element_get_checked(gd_handle_t el) {
++  if (!gState) return 0;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node) return 0;
++  if (auto* inp = dom::HTMLInputElement::FromNode(slot->node)) {
++    return inp->Checked() ? 1 : 0;
++  }
++  return 0;
++}
++
++void gd_element_set_checked(gd_handle_t el, int32_t checked) {
++  if (!gState) return;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node) return;
++  if (auto* inp = dom::HTMLInputElement::FromNode(slot->node)) {
++    inp->SetChecked(checked != 0);
++  }
++}
++
++int32_t gd_element_get_disabled(gd_handle_t el) {
++  if (!gState) return 0;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node) return 0;
++  if (auto* inp = dom::HTMLInputElement::FromNode(slot->node)) {
++    return inp->Disabled() ? 1 : 0;
++  }
++  if (auto* btn = dom::HTMLButtonElement::FromNode(slot->node)) {
++    return btn->Disabled() ? 1 : 0;
++  }
++  if (auto* sel = dom::HTMLSelectElement::FromNode(slot->node)) {
++    return sel->Disabled() ? 1 : 0;
++  }
++  return gd_element_has_attr(el, "disabled", 8);
++}
++
++void gd_element_set_disabled(gd_handle_t el, int32_t disabled) {
++  if (!gState) return;
++  HandleSlot* slot = gState->GetSlot(el, HandleKind::Node);
++  if (!slot || !slot->node) return;
++  IgnoredErrorResult rv;
++  if (auto* inp = dom::HTMLInputElement::FromNode(slot->node)) {
++    inp->SetDisabled(disabled != 0, rv);
++    return;
++  }
++  if (auto* btn = dom::HTMLButtonElement::FromNode(slot->node)) {
++    btn->SetDisabled(disabled != 0, rv);
++    return;
++  }
++  if (auto* sel = dom::HTMLSelectElement::FromNode(slot->node)) {
++    sel->SetDisabled(disabled != 0, rv);
++    return;
++  }
++  if (disabled) {
++    gd_element_set_attr(el, "disabled", 8, "", 0);
++  } else {
++    gd_element_remove_attr(el, "disabled", 8);
++  }
++}
++
++uint32_t gd_canvas_get_width(gd_handle_t canvas) {
++  if (!gState) return 0;
++  HandleSlot* slot = gState->GetSlot(canvas, HandleKind::Node);
++  dom::HTMLCanvasElement* el =
++      slot ? dom::HTMLCanvasElement::FromNodeOrNull(slot->node) : nullptr;
++  return el ? el->Width() : 0;
++}
++
++uint32_t gd_canvas_get_height(gd_handle_t canvas) {
++  if (!gState) return 0;
++  HandleSlot* slot = gState->GetSlot(canvas, HandleKind::Node);
++  dom::HTMLCanvasElement* el =
++      slot ? dom::HTMLCanvasElement::FromNodeOrNull(slot->node) : nullptr;
++  return el ? el->Height() : 0;
++}
++
++void gd_canvas_set_width(gd_handle_t canvas, uint32_t width) {
++  if (!gState) return;
++  HandleSlot* slot = gState->GetSlot(canvas, HandleKind::Node);
++  dom::HTMLCanvasElement* el =
++      slot ? dom::HTMLCanvasElement::FromNodeOrNull(slot->node) : nullptr;
++  if (!el) return;
++  IgnoredErrorResult rv;
++  el->SetWidth(width, rv);
++}
++
++void gd_canvas_set_height(gd_handle_t canvas, uint32_t height) {
++  if (!gState) return;
++  HandleSlot* slot = gState->GetSlot(canvas, HandleKind::Node);
++  dom::HTMLCanvasElement* el =
++      slot ? dom::HTMLCanvasElement::FromNodeOrNull(slot->node) : nullptr;
++  if (!el) return;
++  IgnoredErrorResult rv;
++  el->SetHeight(height, rv);
++}
++
++gd_handle_t gd_canvas_get_webgpu_context(gd_handle_t canvas) {
++  GD_TRACE("canvas_get_webgpu_context(%d)", canvas);
++  if (!gState) return GD_HANDLE_NULL;
++  HandleSlot* slot = gState->GetSlot(canvas, HandleKind::Node);
++  dom::HTMLCanvasElement* el =
++      slot ? dom::HTMLCanvasElement::FromNodeOrNull(slot->node) : nullptr;
++  if (!el) {
++    printf_stderr("[webgpu-doom-native] getContext('webgpu'): not a canvas\n");
++    return GD_HANDLE_NULL;
++  }
++  nsCOMPtr<nsISupports> ctxSupports;
++  nsresult rv = el->GetContext(u"webgpu"_ns, getter_AddRefs(ctxSupports));
++  if (NS_FAILED(rv) || !ctxSupports) {
++    printf_stderr(
++        "[webgpu-doom-native] HTMLCanvasElement::GetContext('webgpu') failed: "
++        "0x%x\n",
++        static_cast<unsigned>(rv));
++    return GD_HANDLE_NULL;
++  }
++  nsCOMPtr<nsICanvasRenderingContextInternal> internal =
++      do_QueryInterface(ctxSupports);
++  if (!internal) return GD_HANDLE_NULL;
++  RefPtr<webgpu::CanvasContext> wgpuCtx =
++      static_cast<webgpu::CanvasContext*>(internal.get());
++  gd_handle_t h = gState->AllocSlot();
++  gState->slots[h].kind = HandleKind::CanvasContext;
++  gState->slots[h].canvasContext = std::move(wgpuCtx);
++  return h;
++}
++
++// -------------------------------------------------------------------------
++// WebGPU APIs (Direct C++ mozilla::webgpu::* over Metal/wgpu IPC)
++// -------------------------------------------------------------------------
++
++const char* gd_wgpu_get_preferred_canvas_format(void) {
++  if (gState && gState->gpuInstance) {
++    auto fmt = gState->gpuInstance->GetPreferredCanvasFormat();
++    if (fmt == dom::GPUTextureFormat::Rgba8unorm) return "rgba8unorm";
++  }
++  return "bgra8unorm";
++}
++
++void gd_wgpu_request_adapter(int32_t power_pref, int32_t cb_id) {
++  if (!gState || !gState->gpuInstance) {
++    porf_gecko_dispatch(cb_id, 0, GD_HANDLE_NULL, 0.0, 0.0);
++    return;
++  }
++  gState->gpuInstance->RequestAdapterNative(
++      power_pref, [cb_id](RefPtr<webgpu::Adapter> aAdapter) {
++        if (!gState || !aAdapter) {
++          porf_gecko_dispatch(cb_id, 0, GD_HANDLE_NULL, 0.0, 0.0);
++          return;
++        }
++        gd_handle_t h = gState->AllocSlot();
++        gState->slots[h].kind = HandleKind::Adapter;
++        gState->slots[h].adapter = std::move(aAdapter);
++        printf_stderr(
++            "[webgpu-doom-native] RequestAdapterNative resolved "
++            "(adapter_handle=%d, maxTextureArrayLayers=%llu, js_eval_count=%llu)\n",
++            h,
++            static_cast<unsigned long long>(
++                gState->slots[h].adapter->Limits()
++                    ? gState->slots[h].adapter->Limits()->MaxTextureArrayLayers()
++                    : 0u),
++            static_cast<unsigned long long>(GetJSEvalCount()));
++        porf_gecko_dispatch(cb_id, 1, h, 0.0, 0.0);
++      });
++}
++
++static uint64_t QueryLimit(const webgpu::SupportedLimits* aLimits,
++                           int32_t aLimitId) {
++  if (!aLimits) return 0;
++  switch (aLimitId) {
++    case 0: return aLimits->MaxTextureArrayLayers();
++    case 1: return aLimits->MinUniformBufferOffsetAlignment();
++    case 2: return aLimits->MaxTextureDimension2D();
++    case 3: return aLimits->MaxBufferSize();
++    case 4: return aLimits->MaxStorageBufferBindingSize();
++    default: return 0;
++  }
++}
++
++uint64_t gd_wgpu_adapter_get_limit(gd_handle_t adapter, int32_t limit_id) {
++  if (!gState) return 0;
++  HandleSlot* slot = gState->GetSlot(adapter, HandleKind::Adapter);
++  if (!slot || !slot->adapter) return 0;
++  return QueryLimit(slot->adapter->Limits(), limit_id);
++}
++
++uint64_t gd_wgpu_device_get_limit(gd_handle_t device, int32_t limit_id) {
++  if (!gState) return 0;
++  HandleSlot* slot = gState->GetSlot(device, HandleKind::Device);
++  if (!slot || !slot->device) return 0;
++  return QueryLimit(slot->device->Limits(), limit_id);
++}
++
++void gd_wgpu_adapter_request_device(gd_handle_t adapter,
++                                    uint32_t max_texture_array_layers,
++                                    int32_t cb_id) {
++  if (!gState) {
++    porf_gecko_dispatch(cb_id, 0, GD_HANDLE_NULL, 0.0, 0.0);
++    return;
++  }
++  HandleSlot* slot = gState->GetSlot(adapter, HandleKind::Adapter);
++  if (!slot || !slot->adapter) {
++    porf_gecko_dispatch(cb_id, 0, GD_HANDLE_NULL, 0.0, 0.0);
++    return;
++  }
++  slot->adapter->RequestDeviceNative(
++      max_texture_array_layers, [cb_id](RefPtr<webgpu::Device> aDevice) {
++        if (!gState || !aDevice) {
++          porf_gecko_dispatch(cb_id, 0, GD_HANDLE_NULL, 0.0, 0.0);
++          return;
++        }
++        gd_handle_t h = gState->AllocSlot();
++        gState->slots[h].kind = HandleKind::Device;
++        gState->slots[h].device = std::move(aDevice);
++        printf_stderr(
++            "[webgpu-doom-native] RequestDeviceNative resolved "
++            "(device_handle=%d, maxTextureArrayLayers=%llu, js_eval_count=%llu)\n",
++            h,
++            static_cast<unsigned long long>(
++                gState->slots[h].device->Limits()
++                    ? gState->slots[h].device->Limits()->MaxTextureArrayLayers()
++                    : 0u),
++            static_cast<unsigned long long>(GetJSEvalCount()));
++        porf_gecko_dispatch(cb_id, 1, h, 0.0, 0.0);
++      });
++}
++
++gd_handle_t gd_wgpu_device_get_queue(gd_handle_t device) {
++  if (!gState) return GD_HANDLE_NULL;
++  HandleSlot* slot = gState->GetSlot(device, HandleKind::Device);
++  if (!slot || !slot->device || !slot->device->GetQueue()) {
++    return GD_HANDLE_NULL;
++  }
++  gd_handle_t h = gState->AllocSlot();
++  gState->slots[h].kind = HandleKind::Queue;
++  gState->slots[h].queue = slot->device->GetQueue();
++  return h;
++}
++
++void gd_wgpu_context_configure(gd_handle_t ctx, gd_handle_t device,
++                               const char* format, int32_t alpha_mode) {
++  GD_TRACE("wgpu_context_configure(ctx=%d, dev=%d, fmt=%s)", ctx, device, format ? format : "");
++  if (!gState) return;
++  HandleSlot* cSlot = gState->GetSlot(ctx, HandleKind::CanvasContext);
++  HandleSlot* dSlot = gState->GetSlot(device, HandleKind::Device);
++  if (!cSlot || !dSlot || !cSlot->canvasContext || !dSlot->device) return;
++  dom::GPUCanvasConfiguration cfg;
++  cfg.mDevice = *dSlot->device;
++  cfg.mFormat = ParseTextureFormat(format);
++  cfg.mUsage = dom::GPUTextureUsage_Binding::RENDER_ATTACHMENT;
++  cfg.mAlphaMode = (alpha_mode == 1) ? dom::GPUCanvasAlphaMode::Premultiplied
++                                     : dom::GPUCanvasAlphaMode::Opaque;
++  IgnoredErrorResult rv;
++  cSlot->canvasContext->Configure(cfg, rv);
++  if (rv.Failed()) {
++    printf_stderr("[webgpu-doom-native] CanvasContext::Configure failed\n");
++  }
++}
++
++gd_handle_t gd_wgpu_context_get_current_texture(gd_handle_t ctx) {
++  if (!gState) return GD_HANDLE_NULL;
++  HandleSlot* cSlot = gState->GetSlot(ctx, HandleKind::CanvasContext);
++  if (!cSlot || !cSlot->canvasContext) return GD_HANDLE_NULL;
++  IgnoredErrorResult rv;
++  RefPtr<webgpu::Texture> tex = cSlot->canvasContext->GetCurrentTexture(rv);
++  if (rv.Failed() || !tex) return GD_HANDLE_NULL;
++
++  webgpu::CanvasContext* rawCtx = cSlot->canvasContext.get();
++  auto it = gState->swapChainTextureHandle.find(rawCtx);
++  if (it != gState->swapChainTextureHandle.end()) {
++    gd_handle_t existingH = it->second;
++    HandleSlot* tSlot = gState->GetSlot(existingH, HandleKind::Texture);
++    if (tSlot && tSlot->texture.get() == tex.get()) {
++      return existingH;
++    }
++    if (tSlot && tSlot->texture) {
++      gState->ReleaseViewsForTexture(tSlot->texture.get());
++    }
++    gState->ReleaseHandle(existingH);
++  }
++  gd_handle_t h = gState->AllocSlot();
++  gState->slots[h].kind = HandleKind::Texture;
++  gState->slots[h].texture = std::move(tex);
++  gState->swapChainTextureHandle[rawCtx] = h;
++  return h;
++}
++
++gd_handle_t gd_wgpu_device_create_buffer(gd_handle_t device, const char* label,
++                                         uint64_t size, uint32_t usage,
++                                         int32_t mapped_at_creation) {
++  GD_TRACE("wgpu_create_buffer(%s, size=%llu)", label ? label : "", (unsigned long long)size);
++  if (!gState) return GD_HANDLE_NULL;
++  HandleSlot* dSlot = gState->GetSlot(device, HandleKind::Device);
++  if (!dSlot || !dSlot->device) return GD_HANDLE_NULL;
++  dom::GPUBufferDescriptor desc;
++  if (label) CopyUTF8toUTF16(nsDependentCString(label), desc.mLabel);
++  desc.mSize = size;
++  desc.mUsage = usage;
++  desc.mMappedAtCreation = mapped_at_creation != 0;
++  IgnoredErrorResult rv;
++  RefPtr<webgpu::Buffer> buf = dSlot->device->CreateBuffer(desc, rv);
++  if (rv.Failed() || !buf) return GD_HANDLE_NULL;
++  gd_handle_t h = gState->AllocSlot();
++  gState->slots[h].kind = HandleKind::Buffer;
++  gState->slots[h].buffer = std::move(buf);
++  return h;
++}
++
++void gd_wgpu_buffer_destroy(gd_handle_t buffer) {
++  if (!gState) return;
++  HandleSlot* slot = gState->GetSlot(buffer, HandleKind::Buffer);
++  if (!slot || !slot->buffer) return;
++  IgnoredErrorResult rv;
++  slot->buffer->Destroy(nullptr, rv);
++  gState->ReleaseHandle(buffer);
++}
++
++gd_handle_t gd_wgpu_device_create_texture(
++    gd_handle_t device, const char* label, uint32_t width, uint32_t height,
++    uint32_t depth_or_layers, uint32_t mip_level_count, uint32_t sample_count,
++    int32_t dimension, const char* format, uint32_t usage) {
++  GD_TRACE("wgpu_create_texture(%s, %ux%ux%u, fmt=%s)", label ? label : "", width, height, depth_or_layers, format ? format : "");
++  if (!gState) return GD_HANDLE_NULL;
++  HandleSlot* dSlot = gState->GetSlot(device, HandleKind::Device);
++  if (!dSlot || !dSlot->device) return GD_HANDLE_NULL;
++
++  dom::GPUTextureDescriptor desc;
++  if (label) CopyUTF8toUTF16(nsDependentCString(label), desc.mLabel);
++  auto& ext = desc.mSize.SetAsGPUExtent3DDict();
++  ext.mWidth = std::max(1u, width);
++  ext.mHeight = std::max(1u, height);
++  ext.mDepthOrArrayLayers = std::max(1u, depth_or_layers);
++  desc.mMipLevelCount = std::max(1u, mip_level_count);
++  desc.mSampleCount = std::max(1u, sample_count);
++  desc.mDimension = ParseTextureDimension(dimension);
++  desc.mFormat = ParseTextureFormat(format);
++  desc.mUsage = usage;
++
++  RefPtr<webgpu::Texture> tex = dSlot->device->CreateTexture(desc);
++  if (!tex) return GD_HANDLE_NULL;
++  gd_handle_t h = gState->AllocSlot();
++  gState->slots[h].kind = HandleKind::Texture;
++  gState->slots[h].texture = std::move(tex);
++  return h;
++}
++
++gd_handle_t gd_wgpu_device_create_sampler(gd_handle_t device,
++                                          const gd_wgpu_sampler_desc_t* desc) {
++  if (!gState || !desc) return GD_HANDLE_NULL;
++  HandleSlot* dSlot = gState->GetSlot(device, HandleKind::Device);
++  if (!dSlot || !dSlot->device) return GD_HANDLE_NULL;
++
++  dom::GPUSamplerDescriptor sd;
++  if (desc->label) CopyUTF8toUTF16(nsDependentCString(desc->label), sd.mLabel);
++  sd.mAddressModeU = ParseAddressMode(desc->address_mode_u);
++  sd.mAddressModeV = ParseAddressMode(desc->address_mode_v);
++  sd.mAddressModeW = ParseAddressMode(desc->address_mode_w);
++  sd.mMagFilter = ParseFilterMode(desc->mag_filter);
++  sd.mMinFilter = ParseFilterMode(desc->min_filter);
++  sd.mMipmapFilter = ParseMipmapFilterMode(desc->mipmap_filter);
++  sd.mLodMinClamp = desc->lod_min_clamp;
++  sd.mLodMaxClamp = desc->lod_max_clamp;
++  sd.mMaxAnisotropy = std::max<uint16_t>(1u, desc->max_anisotropy);
++  if (desc->compare >= 0) {
++    sd.mCompare.Construct(ParseCompareFunction(desc->compare));
++  }
++
++  RefPtr<webgpu::Sampler> samp = dSlot->device->CreateSampler(sd);
++  if (!samp) return GD_HANDLE_NULL;
++  gd_handle_t h = gState->AllocSlot();
++  gState->slots[h].kind = HandleKind::Sampler;
++  gState->slots[h].sampler = std::move(samp);
++  return h;
++}
++
++gd_handle_t gd_wgpu_device_create_bind_group_layout(
++    gd_handle_t device, const char* label, const gd_wgpu_bgl_entry_t* entries,
++    size_t entry_count) {
++  if (!gState) return GD_HANDLE_NULL;
++  HandleSlot* dSlot = gState->GetSlot(device, HandleKind::Device);
++  if (!dSlot || !dSlot->device) return GD_HANDLE_NULL;
++
++  dom::GPUBindGroupLayoutDescriptor desc;
++  if (label) CopyUTF8toUTF16(nsDependentCString(label), desc.mLabel);
++  for (size_t i = 0; i < entry_count; ++i) {
++    const auto& src = entries[i];
++    auto* dst = desc.mEntries.AppendElement(fallible);
++    if (!dst) break;
++    dst->mBinding = src.binding;
++    dst->mVisibility = src.visibility;
++    if (src.kind == 0) {
++      auto& b = dst->mBuffer.Construct();
++      switch (src.buffer_type) {
++        case 1: b.mType = dom::GPUBufferBindingType::Storage; break;
++        case 2: b.mType = dom::GPUBufferBindingType::Read_only_storage; break;
++        case 0:
++        default: b.mType = dom::GPUBufferBindingType::Uniform; break;
++      }
++      b.mHasDynamicOffset = (src.buffer_has_dyn_offset != 0);
++      b.mMinBindingSize = src.buffer_min_binding_size;
++    } else if (src.kind == 1) {
++      auto& s = dst->mSampler.Construct();
++      switch (src.sampler_type) {
++        case 1: s.mType = dom::GPUSamplerBindingType::Non_filtering; break;
++        case 2: s.mType = dom::GPUSamplerBindingType::Comparison; break;
++        case 0:
++        default: s.mType = dom::GPUSamplerBindingType::Filtering; break;
++      }
++    } else if (src.kind == 2) {
++      auto& t = dst->mTexture.Construct();
++      switch (src.texture_sample_type) {
++        case 1: t.mSampleType = dom::GPUTextureSampleType::Unfilterable_float; break;
++        case 2: t.mSampleType = dom::GPUTextureSampleType::Depth; break;
++        case 3: t.mSampleType = dom::GPUTextureSampleType::Sint; break;
++        case 4: t.mSampleType = dom::GPUTextureSampleType::Uint; break;
++        case 0:
++        default: t.mSampleType = dom::GPUTextureSampleType::Float; break;
++      }
++      t.mViewDimension = ParseViewDimension(src.texture_view_dim);
++      t.mMultisampled = (src.texture_multisampled != 0);
++    }
++  }
++
++  RefPtr<webgpu::BindGroupLayout> bgl =
++      dSlot->device->CreateBindGroupLayout(desc);
++  if (!bgl) return GD_HANDLE_NULL;
++  gd_handle_t h = gState->AllocSlot();
++  gState->slots[h].kind = HandleKind::BindGroupLayout;
++  gState->slots[h].bindGroupLayout = std::move(bgl);
++  return h;
++}
++
++gd_handle_t gd_wgpu_device_create_pipeline_layout(
++    gd_handle_t device, const char* label, const gd_handle_t* bgl_handles,
++    size_t bgl_count) {
++  if (!gState) return GD_HANDLE_NULL;
++  HandleSlot* dSlot = gState->GetSlot(device, HandleKind::Device);
++  if (!dSlot || !dSlot->device) return GD_HANDLE_NULL;
++
++  dom::GPUPipelineLayoutDescriptor desc;
++  if (label) CopyUTF8toUTF16(nsDependentCString(label), desc.mLabel);
++  for (size_t i = 0; i < bgl_count; ++i) {
++    HandleSlot* bSlot =
++        gState->GetSlot(bgl_handles[i], HandleKind::BindGroupLayout);
++    if (!desc.mBindGroupLayouts.AppendElement(
++            bSlot ? bSlot->bindGroupLayout : nullptr, fallible)) {
++      break;
++    }
++  }
++
++  RefPtr<webgpu::PipelineLayout> pl = dSlot->device->CreatePipelineLayout(desc);
++  if (!pl) return GD_HANDLE_NULL;
++  gd_handle_t h = gState->AllocSlot();
++  gState->slots[h].kind = HandleKind::PipelineLayout;
++  gState->slots[h].pipelineLayout = std::move(pl);
++  return h;
++}
++
++gd_handle_t gd_wgpu_device_create_bind_group(gd_handle_t device,
++                                             const char* label,
++                                             gd_handle_t layout,
++                                             const gd_wgpu_bg_entry_t* entries,
++                                             size_t entry_count) {
++  if (!gState) return GD_HANDLE_NULL;
++  HandleSlot* dSlot = gState->GetSlot(device, HandleKind::Device);
++  HandleSlot* lSlot = gState->GetSlot(layout, HandleKind::BindGroupLayout);
++  if (!dSlot || !dSlot->device || !lSlot || !lSlot->bindGroupLayout) {
++    return GD_HANDLE_NULL;
++  }
++
++  dom::GPUBindGroupDescriptor desc;
++  if (label) CopyUTF8toUTF16(nsDependentCString(label), desc.mLabel);
++  desc.mLayout = *lSlot->bindGroupLayout;
++
++  for (size_t i = 0; i < entry_count; ++i) {
++    const auto& src = entries[i];
++    auto* dst = desc.mEntries.AppendElement(fallible);
++    if (!dst) break;
++    dst->mBinding = src.binding;
++    if (src.kind == 0) {
++      HandleSlot* bSlot = gState->GetSlot(src.handle, HandleKind::Buffer);
++      if (!bSlot || !bSlot->buffer) return GD_HANDLE_NULL;
++      auto& bb = dst->mResource.SetAsGPUBufferBinding();
++      bb.mBuffer = *bSlot->buffer;
++      bb.mOffset = src.offset;
++      if (src.size > 0) {
++        bb.mSize.Construct(src.size);
++      }
++    } else if (src.kind == 1) {
++      HandleSlot* sSlot = gState->GetSlot(src.handle, HandleKind::Sampler);
++      if (!sSlot || !sSlot->sampler) return GD_HANDLE_NULL;
++      dst->mResource.SetAsGPUSampler() = *sSlot->sampler;
++    } else if (src.kind == 2) {
++      HandleSlot* vSlot = gState->GetSlot(src.handle, HandleKind::TextureView);
++      if (!vSlot || !vSlot->textureView) return GD_HANDLE_NULL;
++      dst->mResource.SetAsGPUTextureView() = *vSlot->textureView;
++    }
++  }
++
++  RefPtr<webgpu::BindGroup> bg = dSlot->device->CreateBindGroup(desc);
++  if (!bg) return GD_HANDLE_NULL;
++  gd_handle_t h = gState->AllocSlot();
++  gState->slots[h].kind = HandleKind::BindGroup;
++  gState->slots[h].bindGroup = std::move(bg);
++  return h;
++}
++
++gd_handle_t gd_wgpu_device_create_shader_module(gd_handle_t device,
++                                                const char* label,
++                                                const char* wgsl_utf8,
++                                                size_t wgsl_len) {
++  GD_TRACE("wgpu_create_shader_module(%s, len=%zu)", label ? label : "", wgsl_len);
++  if (!gState || !wgsl_utf8) return GD_HANDLE_NULL;
++  HandleSlot* dSlot = gState->GetSlot(device, HandleKind::Device);
++  if (!dSlot || !dSlot->device) return GD_HANDLE_NULL;
++  dom::GPUShaderModuleDescriptor desc;
++  if (label) CopyUTF8toUTF16(nsDependentCString(label), desc.mLabel);
++  desc.mCode.Assign(wgsl_utf8, wgsl_len);
++  RefPtr<webgpu::ShaderModule> mod =
++      dSlot->device->CreateShaderModuleNative(desc);
++  if (!mod) return GD_HANDLE_NULL;
++  gd_handle_t h = gState->AllocSlot();
++  gState->slots[h].kind = HandleKind::ShaderModule;
++  gState->slots[h].shaderModule = std::move(mod);
++  return h;
++}
++
++gd_handle_t gd_wgpu_device_create_render_pipeline(
++    gd_handle_t device, const gd_wgpu_render_pipeline_desc_t* desc) {
++  GD_TRACE("wgpu_create_render_pipeline(%s)", desc && desc->label ? desc->label : "");
++  if (!gState || !desc) return GD_HANDLE_NULL;
++  HandleSlot* dSlot = gState->GetSlot(device, HandleKind::Device);
++  HandleSlot* vsSlot =
++      gState->GetSlot(desc->vertex_module, HandleKind::ShaderModule);
++  if (!dSlot || !dSlot->device || !vsSlot || !vsSlot->shaderModule) {
++    return GD_HANDLE_NULL;
++  }
++
++  dom::GPURenderPipelineDescriptor rp;
++  if (desc->label) CopyUTF8toUTF16(nsDependentCString(desc->label), rp.mLabel);
++  if (desc->layout != GD_HANDLE_NULL) {
++    HandleSlot* lSlot =
++        gState->GetSlot(desc->layout, HandleKind::PipelineLayout);
++    if (lSlot && lSlot->pipelineLayout) {
++      rp.mLayout.SetAsGPUPipelineLayout() = *lSlot->pipelineLayout;
++    } else {
++      rp.mLayout.SetAsGPUAutoLayoutMode() = dom::GPUAutoLayoutMode::Auto;
++    }
++  } else {
++    rp.mLayout.SetAsGPUAutoLayoutMode() = dom::GPUAutoLayoutMode::Auto;
++  }
++
++  rp.mVertex.mModule = *vsSlot->shaderModule;
++  if (desc->vertex_entry) {
++    rp.mVertex.mEntryPoint.Construct(NS_ConvertUTF8toUTF16(desc->vertex_entry));
++  }
++  for (size_t i = 0; i < desc->vertex_buffer_count; ++i) {
++    const auto& srcVb = desc->vertex_buffers[i];
++    auto* slot = rp.mVertex.mBuffers.AppendElement(fallible);
++    if (!slot) break;
++    auto& vb = slot->SetValue();
++    vb.mArrayStride = srcVb.array_stride;
++    vb.mStepMode = (srcVb.step_mode == 1) ? dom::GPUVertexStepMode::Instance
++                                          : dom::GPUVertexStepMode::Vertex;
++    for (size_t j = 0; j < srcVb.attr_count; ++j) {
++      auto* attr = vb.mAttributes.AppendElement(fallible);
++      if (!attr) break;
++      attr->mShaderLocation = srcVb.attrs[j].shader_location;
++      attr->mOffset = srcVb.attrs[j].offset;
++      attr->mFormat = ParseVertexFormat(srcVb.attrs[j].format);
++    }
++  }
++
++  if (desc->fragment_module != GD_HANDLE_NULL) {
++    HandleSlot* fsSlot =
++        gState->GetSlot(desc->fragment_module, HandleKind::ShaderModule);
++    if (fsSlot && fsSlot->shaderModule) {
++      auto& frag = rp.mFragment.Construct();
++      frag.mModule = *fsSlot->shaderModule;
++      if (desc->fragment_entry) {
++        frag.mEntryPoint.Construct(NS_ConvertUTF8toUTF16(desc->fragment_entry));
++      }
++      for (size_t i = 0; i < desc->target_count; ++i) {
++        const auto& srcT = desc->targets[i];
++        auto* targetSlot = frag.mTargets.AppendElement(fallible);
++        if (!targetSlot) break;
++        auto& ct = targetSlot->SetValue();
++        ct.mFormat = ParseTextureFormat(srcT.format);
++        ct.mWriteMask = srcT.write_mask;
++        if (srcT.has_blend) {
++          auto& bl = ct.mBlend.Construct();
++          bl.mColor.mSrcFactor = ParseBlendFactor(srcT.color_src_factor);
++          bl.mColor.mDstFactor = ParseBlendFactor(srcT.color_dst_factor);
++          bl.mColor.mOperation = ParseBlendOperation(srcT.color_op);
++          bl.mAlpha.mSrcFactor = ParseBlendFactor(srcT.alpha_src_factor);
++          bl.mAlpha.mDstFactor = ParseBlendFactor(srcT.alpha_dst_factor);
++          bl.mAlpha.mOperation = ParseBlendOperation(srcT.alpha_op);
++        }
++      }
++    }
++  }
++
++  rp.mPrimitive.mTopology = ParseTopology(desc->topology);
++  rp.mPrimitive.mFrontFace = (desc->front_face == 1) ? dom::GPUFrontFace::Cw
++                                                     : dom::GPUFrontFace::Ccw;
++  rp.mPrimitive.mCullMode = ParseCullMode(desc->cull_mode);
++
++  if (desc->has_depth_stencil) {
++    auto& ds = rp.mDepthStencil.Construct();
++    ds.mFormat = ParseTextureFormat(desc->depth_format);
++    ds.mDepthWriteEnabled.Construct(desc->depth_write_enabled != 0);
++    ds.mDepthCompare.Construct(ParseCompareFunction(desc->depth_compare));
++    ds.mDepthBias = desc->depth_bias;
++  }
++
++  RefPtr<webgpu::RenderPipeline> pipe = dSlot->device->CreateRenderPipeline(rp);
++  if (!pipe) return GD_HANDLE_NULL;
++  gd_handle_t h = gState->AllocSlot();
++  gState->slots[h].kind = HandleKind::RenderPipeline;
++  gState->slots[h].renderPipeline = std::move(pipe);
++  return h;
++}
++
++gd_handle_t gd_wgpu_pipeline_get_bind_group_layout(gd_handle_t pipeline,
++                                                   uint32_t index) {
++  if (!gState) return GD_HANDLE_NULL;
++  HandleSlot* pSlot = gState->GetSlot(pipeline, HandleKind::RenderPipeline);
++  if (!pSlot || !pSlot->renderPipeline) return GD_HANDLE_NULL;
++  RefPtr<webgpu::BindGroupLayout> bgl =
++      pSlot->renderPipeline->GetBindGroupLayout(index);
++  if (!bgl) return GD_HANDLE_NULL;
++  gd_handle_t h = gState->AllocSlot();
++  gState->slots[h].kind = HandleKind::BindGroupLayout;
++  gState->slots[h].bindGroupLayout = std::move(bgl);
++  return h;
++}
++
++gd_handle_t gd_wgpu_device_create_command_encoder(gd_handle_t device,
++                                                  const char* label) {
++  if (!gState) return GD_HANDLE_NULL;
++  HandleSlot* dSlot = gState->GetSlot(device, HandleKind::Device);
++  if (!dSlot || !dSlot->device) return GD_HANDLE_NULL;
++  dom::GPUCommandEncoderDescriptor desc;
++  if (label) CopyUTF8toUTF16(nsDependentCString(label), desc.mLabel);
++  RefPtr<webgpu::CommandEncoder> enc = dSlot->device->CreateCommandEncoder(desc);
++  if (!enc) return GD_HANDLE_NULL;
++  gd_handle_t h = gState->AllocSlot();
++  gState->slots[h].kind = HandleKind::CommandEncoder;
++  gState->slots[h].commandEncoder = std::move(enc);
++  return h;
++}
++
++gd_handle_t gd_wgpu_texture_create_view(gd_handle_t texture, int32_t dimension,
++                                        uint32_t base_mip, uint32_t mip_count,
++                                        uint32_t base_layer,
++                                        uint32_t layer_count) {
++  if (!gState) return GD_HANDLE_NULL;
++  HandleSlot* tSlot = gState->GetSlot(texture, HandleKind::Texture);
++  if (!tSlot || !tSlot->texture) return GD_HANDLE_NULL;
++  dom::GPUTextureViewDescriptor desc;
++  if (dimension >= 0) {
++    desc.mDimension.Construct(ParseViewDimension(dimension));
++  }
++  desc.mBaseMipLevel = base_mip;
++  if (mip_count > 0) desc.mMipLevelCount.Construct(mip_count);
++  desc.mBaseArrayLayer = base_layer;
++  if (layer_count > 0) desc.mArrayLayerCount.Construct(layer_count);
++
++  IgnoredErrorResult rv;
++  webgpu::Texture* parentTex = tSlot->texture.get();
++  RefPtr<webgpu::TextureView> view = parentTex->CreateView(desc, rv);
++  if (rv.Failed() || !view) return GD_HANDLE_NULL;
++  gd_handle_t h = gState->AllocSlot();
++  gState->slots[h].kind = HandleKind::TextureView;
++  gState->slots[h].textureView = std::move(view);
++  gState->slots[h].viewParentTexture = parentTex;
++  return h;
++}
++
++void gd_wgpu_texture_destroy(gd_handle_t texture) {
++  if (!gState) return;
++  HandleSlot* tSlot = gState->GetSlot(texture, HandleKind::Texture);
++  if (!tSlot || !tSlot->texture) return;
++  tSlot->texture->Destroy();
++  gState->ReleaseViewsForTexture(tSlot->texture.get());
++  gState->ReleaseHandle(texture);
++}
++
++gd_handle_t gd_wgpu_encoder_begin_render_pass(
++    gd_handle_t encoder, const gd_wgpu_color_attachment_t* color_attachments,
++    size_t color_attachment_count,
++    const gd_wgpu_depth_attachment_t* depth_attachment) {
++  if (!gState) return GD_HANDLE_NULL;
++  HandleSlot* eSlot = gState->GetSlot(encoder, HandleKind::CommandEncoder);
++  if (!eSlot || !eSlot->commandEncoder) return GD_HANDLE_NULL;
++
++  dom::GPURenderPassDescriptor desc;
++  for (size_t i = 0; i < color_attachment_count; ++i) {
++    const auto& src = color_attachments[i];
++    HandleSlot* vSlot = gState->GetSlot(src.view, HandleKind::TextureView);
++    auto* slot = desc.mColorAttachments.AppendElement(fallible);
++    if (!slot) break;
++    if (!vSlot || !vSlot->textureView) {
++      slot->SetNull();
++      continue;
++    }
++    auto& ca = slot->SetValue();
++    ca.mView.SetAsGPUTextureView() = *vSlot->textureView;
++    ca.mLoadOp = (src.load_op == 1) ? dom::GPULoadOp::Clear
++                                    : dom::GPULoadOp::Load;
++    ca.mStoreOp = (src.store_op == 1) ? dom::GPUStoreOp::Discard
++                                      : dom::GPUStoreOp::Store;
++    if (src.load_op == 1) {
++      auto& cv = ca.mClearValue.Construct().SetAsGPUColorDict();
++      cv.mR = src.r;
++      cv.mG = src.g;
++      cv.mB = src.b;
++      cv.mA = src.a;
++    }
++  }
++
++  if (depth_attachment && depth_attachment->view != GD_HANDLE_NULL) {
++    HandleSlot* dvSlot =
++        gState->GetSlot(depth_attachment->view, HandleKind::TextureView);
++    if (dvSlot && dvSlot->textureView) {
++      auto& da = desc.mDepthStencilAttachment.Construct();
++      da.mView.SetAsGPUTextureView() = *dvSlot->textureView;
++      da.mDepthLoadOp.Construct(depth_attachment->depth_load_op == 1
++                                    ? dom::GPULoadOp::Clear
++                                    : dom::GPULoadOp::Load);
++      da.mDepthStoreOp.Construct(depth_attachment->depth_store_op == 1
++                                     ? dom::GPUStoreOp::Discard
++                                     : dom::GPUStoreOp::Store);
++      if (depth_attachment->depth_load_op == 1) {
++        da.mDepthClearValue.Construct(depth_attachment->depth_clear_value);
++      }
++    }
++  }
++
++  RefPtr<webgpu::RenderPassEncoder> pass =
++      eSlot->commandEncoder->BeginRenderPass(desc);
++  if (!pass) return GD_HANDLE_NULL;
++  gd_handle_t h = gState->AllocSlot();
++  gState->slots[h].kind = HandleKind::RenderPassEncoder;
++  gState->slots[h].renderPassEncoder = std::move(pass);
++  return h;
++}
++
++void gd_wgpu_encoder_copy_texture_to_texture(
++    gd_handle_t encoder, gd_handle_t src_tex, uint32_t src_mip, uint32_t sx,
++    uint32_t sy, uint32_t sz, gd_handle_t dst_tex, uint32_t dst_mip,
++    uint32_t dx, uint32_t dy, uint32_t dz, uint32_t width, uint32_t height,
++    uint32_t depth_or_layers) {
++  if (!gState) return;
++  HandleSlot* eSlot = gState->GetSlot(encoder, HandleKind::CommandEncoder);
++  HandleSlot* sSlot = gState->GetSlot(src_tex, HandleKind::Texture);
++  HandleSlot* dSlot = gState->GetSlot(dst_tex, HandleKind::Texture);
++  if (!eSlot || !sSlot || !dSlot || !eSlot->commandEncoder || !sSlot->texture ||
++      !dSlot->texture) {
++    return;
++  }
++  dom::GPUTexelCopyTextureInfo srcInfo;
++  srcInfo.mTexture = *sSlot->texture;
++  srcInfo.mMipLevel = src_mip;
++  auto& sOrig = srcInfo.mOrigin.SetAsGPUOrigin3DDict();
++  sOrig.mX = sx;
++  sOrig.mY = sy;
++  sOrig.mZ = sz;
++
++  dom::GPUTexelCopyTextureInfo dstInfo;
++  dstInfo.mTexture = *dSlot->texture;
++  dstInfo.mMipLevel = dst_mip;
++  auto& dOrig = dstInfo.mOrigin.SetAsGPUOrigin3DDict();
++  dOrig.mX = dx;
++  dOrig.mY = dy;
++  dOrig.mZ = dz;
++
++  dom::GPUExtent3D extent;
++  auto& ext = extent.SetAsGPUExtent3DDict();
++  ext.mWidth = width;
++  ext.mHeight = height;
++  ext.mDepthOrArrayLayers = std::max(1u, depth_or_layers);
++
++  eSlot->commandEncoder->CopyTextureToTexture(srcInfo, dstInfo, extent);
++}
++
++void gd_wgpu_pass_set_pipeline(gd_handle_t pass, gd_handle_t pipeline) {
++  if (!gState) return;
++  HandleSlot* pSlot = gState->GetSlot(pass, HandleKind::RenderPassEncoder);
++  HandleSlot* plSlot = gState->GetSlot(pipeline, HandleKind::RenderPipeline);
++  if (!pSlot || !plSlot || !pSlot->renderPassEncoder ||
++      !plSlot->renderPipeline) {
++    return;
++  }
++  pSlot->renderPassEncoder->SetPipeline(*plSlot->renderPipeline);
++}
++
++void gd_wgpu_pass_set_bind_group(gd_handle_t pass, uint32_t slot,
++                                 gd_handle_t bind_group,
++                                 const uint32_t* dynamic_offsets,
++                                 size_t dynamic_offset_count) {
++  if (!gState) return;
++  HandleSlot* pSlot = gState->GetSlot(pass, HandleKind::RenderPassEncoder);
++  if (!pSlot || !pSlot->renderPassEncoder) return;
++  webgpu::BindGroup* bg = nullptr;
++  if (bind_group != GD_HANDLE_NULL) {
++    HandleSlot* bgSlot = gState->GetSlot(bind_group, HandleKind::BindGroup);
++    if (bgSlot) bg = bgSlot->bindGroup.get();
++  }
++  dom::Sequence<uint32_t> dynSeq;
++  for (size_t i = 0; i < dynamic_offset_count && dynamic_offsets; ++i) {
++    if (!dynSeq.AppendElement(dynamic_offsets[i], fallible)) break;
++  }
++  IgnoredErrorResult rv;
++  pSlot->renderPassEncoder->SetBindGroup(slot, bg, dynSeq, rv);
++}
++
++void gd_wgpu_pass_set_vertex_buffer(gd_handle_t pass, uint32_t slot,
++                                    gd_handle_t buffer, uint64_t offset,
++                                    uint64_t size) {
++  if (!gState) return;
++  HandleSlot* pSlot = gState->GetSlot(pass, HandleKind::RenderPassEncoder);
++  HandleSlot* bSlot = gState->GetSlot(buffer, HandleKind::Buffer);
++  if (!pSlot || !pSlot->renderPassEncoder) return;
++  dom::Optional<uint64_t> optSize;
++  if (size > 0) optSize.Construct(size);
++  pSlot->renderPassEncoder->SetVertexBuffer(
++      slot, bSlot ? bSlot->buffer.get() : nullptr, offset, optSize);
++}
++
++void gd_wgpu_pass_set_viewport(gd_handle_t pass, float x, float y, float w,
++                               float h, float min_depth, float max_depth) {
++  if (!gState) return;
++  HandleSlot* pSlot = gState->GetSlot(pass, HandleKind::RenderPassEncoder);
++  if (!pSlot || !pSlot->renderPassEncoder) return;
++  pSlot->renderPassEncoder->SetViewport(x, y, w, h, min_depth, max_depth);
++}
++
++void gd_wgpu_pass_set_scissor_rect(gd_handle_t pass, uint32_t x, uint32_t y,
++                                   uint32_t w, uint32_t h) {
++  if (!gState) return;
++  HandleSlot* pSlot = gState->GetSlot(pass, HandleKind::RenderPassEncoder);
++  if (!pSlot || !pSlot->renderPassEncoder) return;
++  pSlot->renderPassEncoder->SetScissorRect(x, y, w, h);
++}
++
++void gd_wgpu_pass_draw(gd_handle_t pass, uint32_t vertex_count,
++                       uint32_t instance_count, uint32_t first_vertex,
++                       uint32_t first_instance) {
++  if (!gState) return;
++  HandleSlot* pSlot = gState->GetSlot(pass, HandleKind::RenderPassEncoder);
++  if (!pSlot || !pSlot->renderPassEncoder) return;
++  pSlot->renderPassEncoder->Draw(vertex_count, instance_count, first_vertex,
++                                 first_instance);
++}
++
++void gd_wgpu_pass_end(gd_handle_t pass) {
++  if (!gState) return;
++  HandleSlot* pSlot = gState->GetSlot(pass, HandleKind::RenderPassEncoder);
++  if (!pSlot || !pSlot->renderPassEncoder) return;
++  pSlot->renderPassEncoder->End();
++  gState->ReleaseHandle(pass);
++}
++
++gd_handle_t gd_wgpu_encoder_finish(gd_handle_t encoder) {
++  if (!gState) return GD_HANDLE_NULL;
++  HandleSlot* eSlot = gState->GetSlot(encoder, HandleKind::CommandEncoder);
++  if (!eSlot || !eSlot->commandEncoder) return GD_HANDLE_NULL;
++  dom::GPUCommandBufferDescriptor desc;
++  RefPtr<webgpu::CommandBuffer> cb = eSlot->commandEncoder->Finish(desc);
++  gState->ReleaseHandle(encoder);
++  if (!cb) return GD_HANDLE_NULL;
++  gd_handle_t h = gState->AllocSlot();
++  gState->slots[h].kind = HandleKind::CommandBuffer;
++  gState->slots[h].commandBuffer = std::move(cb);
++  return h;
++}
++
++void gd_wgpu_queue_write_buffer(gd_handle_t queue, gd_handle_t buffer,
++                                uint64_t dst_offset, const uint8_t* data,
++                                size_t byte_len) {
++  if (!gState || !data || byte_len == 0) return;
++  HandleSlot* qSlot = gState->GetSlot(queue, HandleKind::Queue);
++  HandleSlot* bSlot = gState->GetSlot(buffer, HandleKind::Buffer);
++  if (!qSlot || !bSlot || !qSlot->queue || !bSlot->buffer) return;
++  IgnoredErrorResult rv;
++  qSlot->queue->WriteBufferSpan(*bSlot->buffer, dst_offset,
++                                Span<const uint8_t>(data, byte_len), rv);
++}
++
++void gd_wgpu_queue_write_texture(
++    gd_handle_t queue, gd_handle_t texture, uint32_t mip_level,
++    uint32_t origin_x, uint32_t origin_y, uint32_t origin_z,
++    const uint8_t* data, size_t data_byte_len, uint64_t data_offset,
++    uint32_t bytes_per_row, uint32_t rows_per_image, uint32_t copy_w,
++    uint32_t copy_h, uint32_t copy_depth) {
++  if (!gState || !data) return;
++  HandleSlot* qSlot = gState->GetSlot(queue, HandleKind::Queue);
++  HandleSlot* tSlot = gState->GetSlot(texture, HandleKind::Texture);
++  if (!qSlot || !tSlot || !qSlot->queue || !tSlot->texture) return;
++
++  dom::GPUTexelCopyTextureInfo dest;
++  dest.mTexture = *tSlot->texture;
++  dest.mMipLevel = mip_level;
++  auto& orig = dest.mOrigin.SetAsGPUOrigin3DDict();
++  orig.mX = origin_x;
++  orig.mY = origin_y;
++  orig.mZ = origin_z;
++
++  dom::GPUTexelCopyBufferLayout layout;
++  layout.mOffset = data_offset;
++  if (bytes_per_row > 0) layout.mBytesPerRow.Construct(bytes_per_row);
++  if (rows_per_image > 0) layout.mRowsPerImage.Construct(rows_per_image);
++
++  dom::GPUExtent3D extent;
++  auto& ext = extent.SetAsGPUExtent3DDict();
++  ext.mWidth = copy_w;
++  ext.mHeight = std::max(1u, copy_h);
++  ext.mDepthOrArrayLayers = std::max(1u, copy_depth);
++
++  IgnoredErrorResult rv;
++  qSlot->queue->WriteTextureSpan(dest, Span<const uint8_t>(data, data_byte_len),
++                                 layout, extent, rv);
++}
++
++void gd_wgpu_queue_submit(gd_handle_t queue, const gd_handle_t* cmd_buffers,
++                          size_t count) {
++  if (!gState || !cmd_buffers || count == 0) return;
++  HandleSlot* qSlot = gState->GetSlot(queue, HandleKind::Queue);
++  if (!qSlot || !qSlot->queue) return;
++
++  dom::Sequence<OwningNonNull<webgpu::CommandBuffer>> seq;
++  for (size_t i = 0; i < count; ++i) {
++    HandleSlot* cSlot =
++        gState->GetSlot(cmd_buffers[i], HandleKind::CommandBuffer);
++    if (cSlot && cSlot->commandBuffer) {
++      if (!seq.AppendElement(*cSlot->commandBuffer, fallible)) break;
++    }
++  }
++  qSlot->queue->Submit(seq);
++  for (size_t i = 0; i < count; ++i) {
++    gState->ReleaseHandle(cmd_buffers[i]);
++  }
++  gState->submittedFrames += 1;
++  if (gState->submittedFrames == 1 || gState->submittedFrames == 60 ||
++      gState->submittedFrames == 180) {
++    printf_stderr(
++        "[webgpu-doom-native] Queue::Submit frame #%llu "
++        "(blocked_scripts=%llu, js_eval_count=%llu)\n",
++        static_cast<unsigned long long>(gState->submittedFrames),
++        static_cast<unsigned long long>(
++            mozilla::webgpu_doom::GetBlockedScriptTagCount()),
++        static_cast<unsigned long long>(GetJSEvalCount()));
++  }
++}
++
++// -------------------------------------------------------------------------
++// Frame Loop, Window, Timers, Events, Fetch & Storage
++// -------------------------------------------------------------------------
++
++int32_t gd_window_request_animation_frame(int32_t cb_id) {
++  if (!gState || !gState->rafObserver) return 0;
++  int32_t rafId = gState->nextRafId++;
++  gState->rafObserver->Schedule(gState->document, rafId, cb_id);
++  return rafId;
++}
++
++void gd_window_cancel_animation_frame(int32_t raf_id) {
++  if (!gState || !gState->rafObserver) return;
++  gState->rafObserver->Cancel(raf_id);
++}
++
++double gd_window_get_device_pixel_ratio(void) {
++  if (!gState || !gState->document) return 1.0;
++  if (nsPIDOMWindowInner* win = gState->document->GetInnerWindow()) {
++    IgnoredErrorResult rv;
++    double dpr = nsGlobalWindowInner::Cast(win)->GetDevicePixelRatio(
++        dom::CallerType::NonSystem, rv);
++    if (!rv.Failed() && dpr > 0.0) return dpr;
++  }
++  return 1.0;
++}
++
++MOZ_CAN_RUN_SCRIPT_BOUNDARY
++void gd_window_get_inner_size(double* out_wh2) {
++  if (!out_wh2) return;
++  out_wh2[0] = 960.0;
++  out_wh2[1] = 600.0;
++  if (!gState || !gState->document) return;
++  if (nsPIDOMWindowInner* win = gState->document->GetInnerWindow()) {
++    auto* inner = nsGlobalWindowInner::Cast(win);
++    IgnoredErrorResult rv1, rv2;
++    double w = inner->GetInnerWidth(dom::CallerType::NonSystem, rv1);
++    double h = inner->GetInnerHeight(dom::CallerType::NonSystem, rv2);
++    if (!rv1.Failed() && w > 0.0) out_wh2[0] = w;
++    if (!rv2.Failed() && h > 0.0) out_wh2[1] = h;
++  }
++}
++
++size_t gd_window_get_location(char* out_buf, size_t cap) {
++  if (!gState || !gState->document) return 0;
++  nsIURI* uri = gState->document->GetDocumentURI();
++  if (!uri) return 0;
++  nsAutoCString spec;
++  if (NS_FAILED(uri->GetSpec(spec))) return 0;
++  return CopyStringOut(spec, out_buf, cap);
++}
++
++struct NativeTimerClosure {
++  int32_t timerId;
++  int32_t cbId;
++};
++
++int32_t gd_set_timeout(int32_t cb_id, double delay_ms) {
++  if (!gState) return 0;
++  int32_t timerId = gState->nextTimerId++;
++  uint32_t delay = delay_ms > 0.0 ? static_cast<uint32_t>(delay_ms) : 0u;
++  auto* closure = new NativeTimerClosure{timerId, cb_id};
++  nsCOMPtr<nsITimer> timer;
++  nsresult rv = NS_NewTimerWithFuncCallback(
++      getter_AddRefs(timer),
++      [](nsITimer* /*aTimer*/, void* aClosure) {
++        std::unique_ptr<NativeTimerClosure> c(
++            static_cast<NativeTimerClosure*>(aClosure));
++        if (gState) {
++          gState->timers.erase(c->timerId);
++          porf_gecko_dispatch(c->cbId, 1, GD_HANDLE_NULL, 0.0, 0.0);
++        }
++      },
++      closure, delay, nsITimer::TYPE_ONE_SHOT, "WebGPUDoomNativeTimeout"_ns);
++  if (NS_FAILED(rv)) {
++    delete closure;
++    return 0;
++  }
++  gState->timers[timerId] = std::move(timer);
++  return timerId;
++}
++
++void gd_clear_timeout(int32_t timer_id) {
++  if (!gState) return;
++  auto it = gState->timers.find(timer_id);
++  if (it != gState->timers.end()) {
++    if (it->second) it->second->Cancel();
++    gState->timers.erase(it);
++  }
++}
++
++void gd_add_event_listener(gd_handle_t target, const char* type,
++                           size_t type_len, int32_t capture, int32_t cb_id) {
++  GD_TRACE("add_event_listener(target=%d, type=%.*s, cap=%d)", target, (int)type_len, type ? type : "", capture);
++  if (!gState || !type || type_len == 0) return;
++  dom::EventTarget* et = ResolveEventTarget(target);
++  if (!et) return;
++  EventListenerManager* elm = et->GetOrCreateListenerManager();
++  if (!elm) return;
++
++  RefPtr<NativeEventListener> listener = new NativeEventListener(cb_id, false);
++  nsAutoString type16;
++  CopyUTF8toUTF16(nsDependentCSubstring(type, type_len), type16);
++  EventListenerFlags flags;
++  flags.mCapture = (capture != 0);
++  flags.mInSystemGroup = false;
++  flags.mAllowUntrustedEvents = true;
++  elm->AddEventListenerByType(listener, type16, flags);
++
++  gState->listeners.push_back(
++      {target, std::string(type, type_len), capture != 0, cb_id, et, listener});
++}
++
++void gd_remove_event_listener(gd_handle_t target, const char* type,
++                              size_t type_len, int32_t capture, int32_t cb_id) {
++  if (!gState || !type || type_len == 0) return;
++  std::string typeStr(type, type_len);
++  nsAutoString type16;
++  CopyUTF8toUTF16(nsDependentCSubstring(type, type_len), type16);
++  EventListenerFlags flags;
++  flags.mCapture = (capture != 0);
++  flags.mInSystemGroup = false;
++  flags.mAllowUntrustedEvents = true;
++
++  for (auto it = gState->listeners.begin(); it != gState->listeners.end();) {
++    if (it->targetHandle == target && it->type == typeStr &&
++        it->capture == (capture != 0) && it->cbId == cb_id) {
++      if (it->target && it->listener) {
++        if (auto* elm = it->target->GetExistingListenerManager()) {
++          elm->RemoveEventListenerByType(it->listener, type16, flags);
++        }
++      }
++      it = gState->listeners.erase(it);
++    } else {
++      ++it;
++    }
++  }
++}
++
++void gd_event_prevent_default(gd_handle_t ev) {
++  if (!gState) return;
++  HandleSlot* slot = gState->GetSlot(ev, HandleKind::Event);
++  if (slot && slot->event) slot->event->PreventDefault();
++}
++
++void gd_event_stop_propagation(gd_handle_t ev) {
++  if (!gState) return;
++  HandleSlot* slot = gState->GetSlot(ev, HandleKind::Event);
++  if (slot && slot->event) slot->event->StopPropagation();
++}
++
++void gd_event_stop_immediate_propagation(gd_handle_t ev) {
++  if (!gState) return;
++  HandleSlot* slot = gState->GetSlot(ev, HandleKind::Event);
++  if (slot && slot->event) slot->event->StopImmediatePropagation();
++}
++
++gd_handle_t gd_event_get_target(gd_handle_t ev) {
++  if (!gState) return GD_HANDLE_NULL;
++  HandleSlot* slot = gState->GetSlot(ev, HandleKind::Event);
++  if (!slot || !slot->event) return GD_HANDLE_NULL;
++  dom::EventTarget* target = slot->event->GetTarget();
++  if (!target) return GD_HANDLE_NULL;
++  if (nsINode* node = nsINode::FromEventTargetOrNull(target)) {
++    return gState->InternNode(node);
++  }
++  return GD_HANDLE_NULL;
++}
++
++void gd_event_get_key_info(gd_handle_t ev, char* code_buf, size_t code_cap,
++                           size_t* out_code_len, char* key_buf, size_t key_cap,
++                           size_t* out_key_len, int32_t* out_flags) {
++  if (out_code_len) *out_code_len = 0;
++  if (out_key_len) *out_key_len = 0;
++  if (out_flags) *out_flags = 0;
++  if (!gState) return;
++  HandleSlot* slot = gState->GetSlot(ev, HandleKind::Event);
++  if (!slot || !slot->event) return;
++  dom::KeyboardEvent* ke = slot->event->AsKeyboardEvent();
++  if (!ke) return;
++
++  nsAutoString code16, key16;
++  ke->GetCode(code16, dom::CallerType::NonSystem);
++  ke->GetKey(key16);
++  size_t clen = CopyUTF16Out(code16, code_buf, code_cap);
++  size_t klen = CopyUTF16Out(key16, key_buf, key_cap);
++  if (out_code_len) *out_code_len = clen;
++  if (out_key_len) *out_key_len = klen;
++
++  int32_t flags = 0;
++  if (ke->Repeat()) flags |= 1;
++  if (ke->AltKey(dom::CallerType::NonSystem)) flags |= 2;
++  if (ke->CtrlKey(dom::CallerType::NonSystem)) flags |= 4;
++  if (ke->ShiftKey(dom::CallerType::NonSystem)) flags |= 8;
++  if (ke->MetaKey()) flags |= 16;
++  if (out_flags) *out_flags = flags;
++}
++
++void gd_event_get_mouse_info(gd_handle_t ev, double* out_doubles4,
++                             int32_t* out_ints3) {
++  if (out_doubles4) {
++    out_doubles4[0] = out_doubles4[1] = out_doubles4[2] = out_doubles4[3] = 0.0;
++  }
++  if (out_ints3) {
++    out_ints3[0] = out_ints3[1] = out_ints3[2] = 0;
++  }
++  if (!gState) return;
++  HandleSlot* slot = gState->GetSlot(ev, HandleKind::Event);
++  if (!slot || !slot->event) return;
++  if (dom::MouseEvent* me = slot->event->AsMouseEvent()) {
++    if (out_doubles4) {
++      out_doubles4[0] = me->ClientX();
++      out_doubles4[1] = me->ClientY();
++      out_doubles4[2] = static_cast<double>(me->MovementX());
++      out_doubles4[3] = static_cast<double>(me->MovementY());
++    }
++    if (out_ints3) {
++      out_ints3[0] = static_cast<int32_t>(me->Button());
++      out_ints3[1] = static_cast<int32_t>(me->Buttons());
++      out_ints3[2] = me->Detail();
++    }
++  } else if (dom::UIEvent* ue = slot->event->AsUIEvent()) {
++    if (out_ints3) {
++      out_ints3[2] = ue->Detail();
++    }
++  }
++}
++
++void gd_fetch_bytes(const char* url_utf8, size_t url_len, int32_t cb_id) {
++  if (!gState || !gState->document || !url_utf8 || url_len == 0) {
++    porf_gecko_dispatch(cb_id, 404, GD_HANDLE_NULL, 0.0, 0.0);
++    return;
++  }
++  std::string raw(url_utf8, url_len);
++  // Strip query string / fragment.
++  size_t qpos = raw.find_first_of("?#");
++  if (qpos != std::string::npos) raw.resize(qpos);
++  // Normalize leading "./" or "/".
++  while (raw.rfind("./", 0) == 0) raw.erase(0, 2);
++  while (!raw.empty() && raw[0] == '/') raw.erase(0, 1);
++
++  nsAutoCString chromeUrl("chrome://global/content/webgpu-doom/");
++  chromeUrl.Append(raw.c_str(), raw.size());
++
++  nsCOMPtr<nsIURI> uri;
++  nsresult rv = NS_NewURI(getter_AddRefs(uri), chromeUrl);
++  if (NS_FAILED(rv) || !uri) {
++    NS_DispatchToCurrentThread(NS_NewRunnableFunction(
++        "WebGPUDoomFetchFail",
++        [cb_id]() { porf_gecko_dispatch(cb_id, 404, GD_HANDLE_NULL, 0.0, 0.0); }));
++    return;
++  }
++
++  nsCOMPtr<nsIChannel> channel;
++  rv = NS_NewChannel(getter_AddRefs(channel), uri,
++                     nsContentUtils::GetSystemPrincipal(),
++                     nsILoadInfo::SEC_ALLOW_CROSS_ORIGIN_SEC_CONTEXT_IS_NULL,
++                     nsIContentPolicy::TYPE_OTHER);
++  if (NS_FAILED(rv) || !channel) {
++    NS_DispatchToCurrentThread(NS_NewRunnableFunction(
++        "WebGPUDoomFetchFail",
++        [cb_id]() { porf_gecko_dispatch(cb_id, 404, GD_HANDLE_NULL, 0.0, 0.0); }));
++    return;
++  }
++
++  RefPtr<NativeFetchObserver> observer = new NativeFetchObserver(cb_id, raw);
++  nsCOMPtr<nsIStreamLoader> loader;
++  rv = NS_NewStreamLoader(getter_AddRefs(loader), observer);
++  if (NS_FAILED(rv) || !loader) {
++    NS_DispatchToCurrentThread(NS_NewRunnableFunction(
++        "WebGPUDoomFetchFail",
++        [cb_id]() { porf_gecko_dispatch(cb_id, 404, GD_HANDLE_NULL, 0.0, 0.0); }));
++    return;
++  }
++
++  rv = channel->AsyncOpen(loader);
++  if (NS_FAILED(rv)) {
++    NS_DispatchToCurrentThread(NS_NewRunnableFunction(
++        "WebGPUDoomFetchFail",
++        [cb_id]() { porf_gecko_dispatch(cb_id, 404, GD_HANDLE_NULL, 0.0, 0.0); }));
++  }
++}
++
++void gd_bytes_copy(gd_handle_t bytes_handle, uint8_t* dst, size_t dst_len) {
++  if (!gState) return;
++  HandleSlot* slot = gState->GetSlot(bytes_handle, HandleKind::ByteBuffer);
++  if (!slot) return;
++  if (dst && dst_len > 0 && !slot->bytes.empty()) {
++    size_t n = std::min(dst_len, slot->bytes.size());
++    memcpy(dst, slot->bytes.data(), n);
++  }
++  gState->ReleaseHandle(bytes_handle);
++}
++
++size_t gd_storage_get_item(const char* key, size_t klen, char* out_buf,
++                           size_t cap, int32_t* out_found) {
++  if (out_found) *out_found = 0;
++  if (!gState || !key) return 0;
++  if (dom::Storage* st = TryGetNativeLocalStorage()) {
++    nsAutoString k16, v16;
++    CopyUTF8toUTF16(nsDependentCSubstring(key, klen), k16);
++    IgnoredErrorResult rv;
++    st->GetItem(k16, v16, *gState->document->NodePrincipal(), rv);
++    if (!rv.Failed() && !v16.IsVoid()) {
++      if (out_found) *out_found = 1;
++      return CopyUTF16Out(v16, out_buf, cap);
++    }
++    if (!rv.Failed()) return 0;
++  }
++  auto it = gState->fallbackStorage.find(std::string(key, klen));
++  if (it == gState->fallbackStorage.end()) return 0;
++  if (out_found) *out_found = 1;
++  return CopyStringOut(
++      nsDependentCSubstring(it->second.data(), it->second.size()), out_buf, cap);
++}
++
++void gd_storage_set_item(const char* key, size_t klen, const char* val,
++                         size_t vlen) {
++  if (!gState || !key) return;
++  if (!gState->loggedStorageSet) {
++    gState->loggedStorageSet = true;
++    printf_stderr(
++        "[webgpu-doom-native] localStorage.setItem(\"%.*s\") "
++        "(js_eval_count=%llu)\n",
++        static_cast<int>(klen), key,
++        static_cast<unsigned long long>(GetJSEvalCount()));
++  }
++  if (dom::Storage* st = TryGetNativeLocalStorage()) {
++    nsAutoString k16, v16;
++    CopyUTF8toUTF16(nsDependentCSubstring(key, klen), k16);
++    if (val && vlen > 0) {
++      CopyUTF8toUTF16(nsDependentCSubstring(val, vlen), v16);
++    }
++    IgnoredErrorResult rv;
++    st->SetItem(k16, v16, *gState->document->NodePrincipal(), rv);
++    if (!rv.Failed()) return;
++  }
++  gState->fallbackStorage[std::string(key, klen)] =
++      val ? std::string(val, vlen) : std::string();
++}
++
++void gd_storage_remove_item(const char* key, size_t klen) {
++  if (!gState || !key) return;
++  if (dom::Storage* st = TryGetNativeLocalStorage()) {
++    nsAutoString k16;
++    CopyUTF8toUTF16(nsDependentCSubstring(key, klen), k16);
++    IgnoredErrorResult rv;
++    st->RemoveItem(k16, *gState->document->NodePrincipal(), rv);
++    if (!rv.Failed()) return;
++  }
++  gState->fallbackStorage.erase(std::string(key, klen));
++}
++
++void gd_storage_clear(void) {
++  if (!gState) return;
++  if (dom::Storage* st = TryGetNativeLocalStorage()) {
++    IgnoredErrorResult rv;
++    st->Clear(*gState->document->NodePrincipal(), rv);
++    if (!rv.Failed()) return;
++  }
++  gState->fallbackStorage.clear();
++}
++
++// -------------------------------------------------------------------------
++// Native Web Audio (mozilla::dom::AudioContext — ZERO JS)
++// -------------------------------------------------------------------------
++
++gd_handle_t gd_audio_create_context(void) {
++  GD_TRACE("audio_create_context()");
++  if (!gState || !gState->document) return GD_HANDLE_NULL;
++  nsPIDOMWindowInner* win = gState->document->GetInnerWindow();
++  if (!win) return GD_HANDLE_NULL;
++  RefPtr<dom::AudioContext> ctx = dom::AudioContext::CreateNative(win);
++  if (!ctx) return GD_HANDLE_NULL;
++  gd_handle_t h = gState->AllocSlot();
++  gState->slots[h].kind = HandleKind::AudioContext;
++  gState->slots[h].audioContext = std::move(ctx);
++  printf_stderr(
++      "[webgpu-doom-native] AudioContext::CreateNative created "
++      "(sampleRate=%.0f, js_eval_count=%llu)\n",
++      gState->slots[h].audioContext->SampleRate(),
++      static_cast<unsigned long long>(GetJSEvalCount()));
++  return h;
++}
++
++gd_handle_t gd_audio_get_destination(gd_handle_t ctx) {
++  if (!gState) return GD_HANDLE_NULL;
++  HandleSlot* slot = gState->GetSlot(ctx, HandleKind::AudioContext);
++  if (!slot || !slot->audioContext || !slot->audioContext->Destination()) {
++    return GD_HANDLE_NULL;
++  }
++  gd_handle_t h = gState->AllocSlot();
++  gState->slots[h].kind = HandleKind::AudioNode;
++  gState->slots[h].audioSubkind = AudioNodeSubkind::Destination;
++  gState->slots[h].audioNode = slot->audioContext->Destination();
++  return h;
++}
++
++float gd_audio_get_sample_rate(gd_handle_t ctx) {
++  if (!gState) return 48000.0f;
++  HandleSlot* slot = gState->GetSlot(ctx, HandleKind::AudioContext);
++  return (slot && slot->audioContext) ? slot->audioContext->SampleRate()
++                                      : 48000.0f;
++}
++
++double gd_audio_get_current_time(gd_handle_t ctx) {
++  if (!gState) return 0.0;
++  HandleSlot* slot = gState->GetSlot(ctx, HandleKind::AudioContext);
++  return (slot && slot->audioContext) ? slot->audioContext->CurrentTime() : 0.0;
++}
++
++int32_t gd_audio_get_state(gd_handle_t ctx) {
++  if (!gState) return 0;
++  HandleSlot* slot = gState->GetSlot(ctx, HandleKind::AudioContext);
++  if (!slot || !slot->audioContext) return 0;
++  switch (slot->audioContext->State()) {
++    case dom::AudioContextState::Running: return 1;
++    case dom::AudioContextState::Closed: return 2;
++    case dom::AudioContextState::Suspended:
++    default: return 0;
++  }
++}
++
++void gd_audio_resume(gd_handle_t ctx) {
++  if (!gState) return;
++  HandleSlot* slot = gState->GetSlot(ctx, HandleKind::AudioContext);
++  if (slot && slot->audioContext) {
++    slot->audioContext->ResumeNative();
++    if (!gState->loggedAudioResume) {
++      gState->loggedAudioResume = true;
++      printf_stderr(
++          "[webgpu-doom-native] AudioContext::ResumeNative called "
++          "(js_eval_count=%llu)\n",
++          static_cast<unsigned long long>(GetJSEvalCount()));
++    }
++  }
++}
++
++void gd_audio_suspend(gd_handle_t ctx) {
++  if (!gState) return;
++  HandleSlot* slot = gState->GetSlot(ctx, HandleKind::AudioContext);
++  if (slot && slot->audioContext) slot->audioContext->SuspendNative();
++}
++
++gd_handle_t gd_audio_create_gain(gd_handle_t ctx) {
++  if (!gState) return GD_HANDLE_NULL;
++  HandleSlot* slot = gState->GetSlot(ctx, HandleKind::AudioContext);
++  if (!slot || !slot->audioContext) return GD_HANDLE_NULL;
++  IgnoredErrorResult rv;
++  RefPtr<dom::GainNode> node = slot->audioContext->CreateGain(rv);
++  if (rv.Failed() || !node) return GD_HANDLE_NULL;
++  gd_handle_t h = gState->AllocSlot();
++  gState->slots[h].kind = HandleKind::AudioNode;
++  gState->slots[h].audioSubkind = AudioNodeSubkind::Gain;
++  gState->slots[h].audioNode = std::move(node);
++  return h;
++}
++
++gd_handle_t gd_audio_create_panner(gd_handle_t ctx) {
++  if (!gState) return GD_HANDLE_NULL;
++  HandleSlot* slot = gState->GetSlot(ctx, HandleKind::AudioContext);
++  if (!slot || !slot->audioContext) return GD_HANDLE_NULL;
++  IgnoredErrorResult rv;
++  RefPtr<dom::StereoPannerNode> node =
++      slot->audioContext->CreateStereoPanner(rv);
++  if (rv.Failed() || !node) return GD_HANDLE_NULL;
++  gd_handle_t h = gState->AllocSlot();
++  gState->slots[h].kind = HandleKind::AudioNode;
++  gState->slots[h].audioSubkind = AudioNodeSubkind::Panner;
++  gState->slots[h].audioNode = std::move(node);
++  return h;
++}
++
++gd_handle_t gd_audio_create_buffer_source(gd_handle_t ctx) {
++  if (!gState) return GD_HANDLE_NULL;
++  HandleSlot* slot = gState->GetSlot(ctx, HandleKind::AudioContext);
++  if (!slot || !slot->audioContext) return GD_HANDLE_NULL;
++  RefPtr<dom::AudioBufferSourceNode> node =
++      slot->audioContext->CreateBufferSource();
++  if (!node) return GD_HANDLE_NULL;
++  gd_handle_t h = gState->AllocSlot();
++  gState->slots[h].kind = HandleKind::AudioNode;
++  gState->slots[h].audioSubkind = AudioNodeSubkind::BufferSource;
++  gState->slots[h].audioNode = std::move(node);
++  return h;
++}
++
++gd_handle_t gd_audio_create_buffer(gd_handle_t ctx, uint32_t channels,
++                                   uint32_t length, float sample_rate,
++                                   const float* samples_ch0) {
++  if (!gState || !gState->document || channels == 0 || length == 0) {
++    return GD_HANDLE_NULL;
++  }
++  HandleSlot* slot = gState->GetSlot(ctx, HandleKind::AudioContext);
++  if (!slot || !slot->audioContext) return GD_HANDLE_NULL;
++  nsPIDOMWindowInner* win = gState->document->GetInnerWindow();
++  if (!win) return GD_HANDLE_NULL;
++
++  RefPtr<ThreadSharedFloatArrayBufferList> shared =
++      ThreadSharedFloatArrayBufferList::Create(channels, length, fallible);
++  if (!shared) return GD_HANDLE_NULL;
++  if (samples_ch0) {
++    for (uint32_t ch = 0; ch < channels; ++ch) {
++      memcpy(shared->GetDataForWrite(ch), samples_ch0, length * sizeof(float));
++    }
++  }
++  IgnoredErrorResult rv;
++  RefPtr<dom::AudioBuffer> buf = dom::AudioBuffer::Create(
++      win, channels, length, sample_rate, shared.forget(), rv);
++  if (rv.Failed() || !buf) return GD_HANDLE_NULL;
++  gd_handle_t h = gState->AllocSlot();
++  gState->slots[h].kind = HandleKind::AudioBuffer;
++  gState->slots[h].audioBuffer = std::move(buf);
++  return h;
++}
++
++void gd_audio_param_set_value(gd_handle_t node, int32_t param_kind, float val) {
++  if (!gState) return;
++  HandleSlot* slot = gState->GetSlot(node, HandleKind::AudioNode);
++  if (!slot || !slot->audioNode) return;
++  IgnoredErrorResult rv;
++  if (param_kind == 0 && slot->audioSubkind == AudioNodeSubkind::Gain) {
++    static_cast<dom::GainNode*>(slot->audioNode.get())->Gain()->SetValue(val, rv);
++  } else if (param_kind == 1 && slot->audioSubkind == AudioNodeSubkind::Panner) {
++    static_cast<dom::StereoPannerNode*>(slot->audioNode.get())
++        ->Pan()
++        ->SetValue(val, rv);
++  }
++}
++
++void gd_audio_node_connect(gd_handle_t src, gd_handle_t dst) {
++  if (!gState) return;
++  HandleSlot* sSlot = gState->GetSlot(src, HandleKind::AudioNode);
++  HandleSlot* dSlot = gState->GetSlot(dst, HandleKind::AudioNode);
++  if (!sSlot || !dSlot || !sSlot->audioNode || !dSlot->audioNode) return;
++  IgnoredErrorResult rv;
++  sSlot->audioNode->Connect(*dSlot->audioNode, 0, 0, rv);
++}
++
++void gd_audio_node_disconnect(gd_handle_t node) {
++  if (!gState) return;
++  HandleSlot* slot = gState->GetSlot(node, HandleKind::AudioNode);
++  if (!slot || !slot->audioNode) return;
++  IgnoredErrorResult rv;
++  slot->audioNode->Disconnect(rv);
++}
++
++void gd_audio_source_set_buffer(gd_handle_t src, gd_handle_t audio_buf) {
++  if (!gState) return;
++  HandleSlot* sSlot = gState->GetSlot(src, HandleKind::AudioNode);
++  if (!sSlot || !sSlot->audioNode ||
++      sSlot->audioSubkind != AudioNodeSubkind::BufferSource) {
++    return;
++  }
++  dom::AudioBuffer* buf = nullptr;
++  if (audio_buf != GD_HANDLE_NULL) {
++    HandleSlot* bSlot = gState->GetSlot(audio_buf, HandleKind::AudioBuffer);
++    if (bSlot) buf = bSlot->audioBuffer.get();
++  }
++  IgnoredErrorResult rv;
++  // mSharedChannels is already populated natively -> zero JSContext* touch!
++  static_cast<dom::AudioBufferSourceNode*>(sSlot->audioNode.get())
++      ->SetBuffer(nullptr, buf, rv);
++}
++
++void gd_audio_source_start(gd_handle_t src, double when) {
++  if (!gState) return;
++  HandleSlot* sSlot = gState->GetSlot(src, HandleKind::AudioNode);
++  if (!sSlot || !sSlot->audioNode ||
++      sSlot->audioSubkind != AudioNodeSubkind::BufferSource) {
++    return;
++  }
++  IgnoredErrorResult rv;
++  static_cast<dom::AudioBufferSourceNode*>(sSlot->audioNode.get())
++      ->Start(when, rv);
++  gState->audioSourcesStarted += 1;
++  if (gState->audioSourcesStarted == 1 || gState->audioSourcesStarted == 5) {
++    printf_stderr(
++        "[webgpu-doom-native] AudioBufferSourceNode::Start #%llu "
++        "(js_eval_count=%llu)\n",
++        static_cast<unsigned long long>(gState->audioSourcesStarted),
++        static_cast<unsigned long long>(GetJSEvalCount()));
++  }
++}
++
++void gd_audio_source_stop(gd_handle_t src) {
++  if (!gState) return;
++  HandleSlot* sSlot = gState->GetSlot(src, HandleKind::AudioNode);
++  if (!sSlot || !sSlot->audioNode ||
++      sSlot->audioSubkind != AudioNodeSubkind::BufferSource) {
++    return;
++  }
++  IgnoredErrorResult rv;
++  static_cast<dom::AudioBufferSourceNode*>(sSlot->audioNode.get())
++      ->Stop(0.0, rv);
++}
++
++void gd_audio_source_set_onended(gd_handle_t src, int32_t cb_id) {
++  if (!gState) return;
++  HandleSlot* sSlot = gState->GetSlot(src, HandleKind::AudioNode);
++  if (!sSlot || !sSlot->audioNode ||
++      sSlot->audioSubkind != AudioNodeSubkind::BufferSource) {
++    return;
++  }
++  EventListenerManager* elm = sSlot->audioNode->GetOrCreateListenerManager();
++  if (!elm) return;
++  RefPtr<NativeEventListener> listener = new NativeEventListener(cb_id, true);
++  EventListenerFlags flags;
++  flags.mCapture = false;
++  flags.mInSystemGroup = false;
++  flags.mAllowUntrustedEvents = true;
++  flags.mOnce = true;
++  elm->AddEventListenerByType(listener, u"ended"_ns, flags);
++}
++
++}  // extern "C"
+diff --git a/dom/webgpu_doom/NativeWebGPUDoom.cpp b/dom/webgpu_doom/NativeWebGPUDoom.cpp
+new file mode 100644
+index 0000000000..b6658d4082
+--- /dev/null
++++ b/dom/webgpu_doom/NativeWebGPUDoom.cpp
+@@ -0,0 +1,107 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#include "NativeWebGPUDoom.h"
++
++#include <atomic>
++#include <cstdio>
++
++#include "gecko_bridge.h"
++#include "mozilla/Assertions.h"
++#include "mozilla/dom/ContentList.h"
++#include "mozilla/dom/Document.h"
++#include "mozilla/dom/Element.h"
++#include "nsString.h"
++
++namespace mozilla::webgpu_doom {
++
++// Defined in GeckoBridge.cpp.
++void InitializeBridgeForDocument(dom::Document* aDocument);
++void TeardownBridgeForDocument(dom::Document* aDocument);
++
++static std::atomic<uint64_t> gJSEvalCount{0};
++static std::atomic<uint64_t> gBlockedScriptTagCount{0};
++static dom::Document* gLaunchedDocument = nullptr;
++static bool gPorfInitialized = false;
++
++void RecordBlockedScriptTag(bool aIsModule) {
++  uint64_t count = gBlockedScriptTagCount.fetch_add(1) + 1;
++  printf_stderr(
++      "[webgpu-doom-native] Blocked <%s> tag during HTML parse "
++      "(blocked_scripts=%llu, js_eval_count=%llu)\n",
++      aIsModule ? "script type=\"module\"" : "script",
++      static_cast<unsigned long long>(count),
++      static_cast<unsigned long long>(gJSEvalCount.load()));
++}
++
++void RecordForbiddenJSEval() { gJSEvalCount.fetch_add(1); }
++
++uint64_t GetJSEvalCount() { return gJSEvalCount.load(); }
++
++uint64_t GetBlockedScriptTagCount() { return gBlockedScriptTagCount.load(); }
++
++void LaunchNativeApp(dom::Document* aDocument) {
++  if (!aDocument || aDocument->IsLoadedAsData()) {
++    return;
++  }
++  if (gLaunchedDocument == aDocument) {
++    return;
++  }
++  gLaunchedDocument = aDocument;
++
++  nsAutoString readyState;
++  aDocument->GetReadyState(readyState);
++
++  nsAutoString canaryText;
++  if (dom::Element* canary = aDocument->GetElementById(u"canary"_ns)) {
++    mozilla::IgnoredErrorResult rv;
++    canary->GetTextContent(canaryText, rv);
++  }
++
++  uint32_t parsedScriptTags = 0;
++  if (RefPtr<dom::ContentList> scripts =
++          aDocument->GetElementsByTagName(u"script"_ns)) {
++    parsedScriptTags = scripts->Length();
++  }
++
++  printf_stderr(
++      "[webgpu-doom-native] LaunchNativeApp at "
++      "ScriptLoader::DeferCheckpointReached() "
++      "(readyState=%s, parsed_script_tags=%u, blocked_scripts=%llu, "
++      "js_eval_count=%llu, canary=\"%s\")\n",
++      NS_ConvertUTF16toUTF8(readyState).get(), parsedScriptTags,
++      static_cast<unsigned long long>(gBlockedScriptTagCount.load()),
++      static_cast<unsigned long long>(gJSEvalCount.load()),
++      NS_ConvertUTF16toUTF8(canaryText).get());
++
++  MOZ_RELEASE_ASSERT(gJSEvalCount.load() == 0,
++                     "Zero JS evaluations required on about:webgpu-doom");
++
++  InitializeBridgeForDocument(aDocument);
++
++  if (gPorfInitialized) {
++    printf_stderr(
++        "[webgpu-doom-native] Porffor runtime already initialized in this "
++        "content process; skipping second porf_embed_main.\n");
++    return;
++  }
++  gPorfInitialized = true;
++
++  int rc = porf_embed_main(0, nullptr);
++  printf_stderr(
++      "[webgpu-doom-native] porf_embed_main returned %d (js_eval_count=%llu)\n",
++      rc, static_cast<unsigned long long>(gJSEvalCount.load()));
++}
++
++void ShutdownNativeApp(dom::Document* aDocument) {
++  if (!aDocument) {
++    return;
++  }
++  if (gLaunchedDocument == aDocument) {
++    gLaunchedDocument = nullptr;
++  }
++  TeardownBridgeForDocument(aDocument);
++}
++
++}  // namespace mozilla::webgpu_doom
+diff --git a/dom/webgpu_doom/NativeWebGPUDoom.h b/dom/webgpu_doom/NativeWebGPUDoom.h
+new file mode 100644
+index 0000000000..2eed8f0c93
+--- /dev/null
++++ b/dom/webgpu_doom/NativeWebGPUDoom.h
+@@ -0,0 +1,33 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#ifndef MOZILLA_WEBGPU_DOOM_NATIVE_WEBGPU_DOOM_H_
++#define MOZILLA_WEBGPU_DOOM_NATIVE_WEBGPU_DOOM_H_
++
++#include <cstdint>
++
++namespace mozilla {
++namespace dom {
++class Document;
++}  // namespace dom
++
++namespace webgpu_doom {
++
++// Called from ScriptLoader::DeferCheckpointReached() for about:webgpu-doom,
++// matching exact <script type="module"> timing with zero JS execution.
++void LaunchNativeApp(dom::Document* aDocument);
++
++// Called from Document::Destroy() to tear down native observers/handles.
++void ShutdownNativeApp(dom::Document* aDocument);
++
++// Instrumentation proving zero JS script evaluations on about:webgpu-doom.
++void RecordBlockedScriptTag(bool aIsModule);
++void RecordForbiddenJSEval();
++uint64_t GetJSEvalCount();
++uint64_t GetBlockedScriptTagCount();
++
++}  // namespace webgpu_doom
++}  // namespace mozilla
++
++#endif  // MOZILLA_WEBGPU_DOOM_NATIVE_WEBGPU_DOOM_H_
+diff --git a/dom/webgpu_doom/gecko_bridge.h b/dom/webgpu_doom/gecko_bridge.h
+new file mode 100644
+index 0000000000..95bf2bb124
+--- /dev/null
++++ b/dom/webgpu_doom/gecko_bridge.h
+@@ -0,0 +1,363 @@
++/*
++ * C ABI contract between Porffor AOT-compiled TypeScript (via Porffor.c)
++ * and Gecko's native C++ DOM/WebGPU/Events/Audio/Fetch bridge (dom/webgpu_doom/).
++ *
++ * ZERO JavaScript engine / SpiderMonkey / JSContext* / JSObject usage crosses this boundary.
++ * All Gecko DOM, WebGPU, Event, ByteBuffer, and Web Audio objects are represented as opaque
++ * 32-bit integer handles owned by a per-Document handle table in Gecko C++ (RefPtr<nsINode>,
++ * RefPtr<webgpu::Device>, RefPtr<dom::AudioContext>, etc.).
++ */
++#ifndef WEBGPU_DOOM_GECKO_BRIDGE_H_
++#define WEBGPU_DOOM_GECKO_BRIDGE_H_
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef int32_t gd_handle_t;
++#define GD_HANDLE_NULL ((gd_handle_t)0)
++
++/* =========================================================================
++ * 1. Gecko -> Porffor Entry Points (exported by Porffor-compiled archive)
++ * ========================================================================= */
++
++/* Called once by Gecko at ScriptLoader::DeferCheckpointReached() on about:webgpu-doom. */
++int porf_embed_main(int argc, char** argv);
++
++/* Re-entrant async/event callback dispatcher exported by native/runtime/gecko-globals.ts.
++ * Saves/restores porf_c_stack_top, invokes the registered Porffor closure, and drains
++ * __Porffor_promise_runReactions() + __Porffor_promise_runJobs(). */
++void porf_gecko_dispatch(int32_t cb_id, int32_t status, gd_handle_t handle, double num0, double num1);
++
++/* =========================================================================
++ * 2. Porffor -> Gecko: Diagnostics & Zero-JS Verification
++ * ========================================================================= */
++
++void gd_console_log(int32_t level, const char* utf8, size_t len);
++uint64_t gd_get_js_eval_count(void); /* Must always return 0 on about:webgpu-doom */
++double gd_performance_now(void);
++void gd_release_handle(gd_handle_t handle);
++
++/* =========================================================================
++ * 3. Porffor -> Gecko: Native DOM APIs (Document / Element / HTMLCanvasElement)
++ *    Direct C++ calls into mozilla::dom::{Document, Element, HTMLCanvasElement, ...}
++ * ========================================================================= */
++
++gd_handle_t gd_document_get_body(void);
++size_t gd_document_get_ready_state(char* out_buf, size_t cap);
++gd_handle_t gd_document_create_element(const char* tag_utf8, size_t tag_len);
++gd_handle_t gd_document_create_text_node(const char* text_utf8, size_t text_len);
++gd_handle_t gd_document_get_element_by_id(const char* id_utf8, size_t id_len);
++gd_handle_t gd_document_query_selector(const char* sel_utf8, size_t sel_len);
++int32_t gd_document_is_hidden(void);
++gd_handle_t gd_document_get_active_element(void);
++gd_handle_t gd_document_get_pointer_lock_element(void);
++void gd_document_exit_pointer_lock(void);
++
++void gd_node_append_child(gd_handle_t parent, gd_handle_t child);
++void gd_node_remove_child(gd_handle_t parent, gd_handle_t child);
++void gd_node_insert_before(gd_handle_t parent, gd_handle_t child, gd_handle_t ref_child);
++void gd_node_replace_children(gd_handle_t parent);
++int32_t gd_node_contains(gd_handle_t parent, gd_handle_t other);
++gd_handle_t gd_node_get_parent(gd_handle_t node);
++uint32_t gd_node_get_child_element_count(gd_handle_t node);
++gd_handle_t gd_node_get_child_element_at(gd_handle_t node, uint32_t index);
++
++size_t gd_element_get_tag_name(gd_handle_t el, char* out_buf, size_t cap);
++gd_handle_t gd_element_query_selector(gd_handle_t el, const char* sel_utf8, size_t sel_len);
++gd_handle_t gd_element_closest(gd_handle_t el, const char* sel_utf8, size_t sel_len);
++void gd_element_set_attr(gd_handle_t el, const char* name, size_t nlen, const char* val, size_t vlen);
++size_t gd_element_get_attr(gd_handle_t el, const char* name, size_t nlen, char* out_buf, size_t cap, int32_t* out_found);
++int32_t gd_element_has_attr(gd_handle_t el, const char* name, size_t nlen);
++void gd_element_remove_attr(gd_handle_t el, const char* name, size_t nlen);
++void gd_element_set_text_content(gd_handle_t el, const char* utf8, size_t len);
++size_t gd_element_get_text_content(gd_handle_t el, char* out_buf, size_t cap);
++void gd_element_set_inner_html(gd_handle_t el, const char* utf8, size_t len);
++void gd_element_set_css_text(gd_handle_t el, const char* utf8, size_t len);
++void gd_element_set_style_prop(gd_handle_t el, const char* prop, size_t plen, const char* val, size_t vlen);
++void gd_element_remove_style_prop(gd_handle_t el, const char* prop, size_t plen);
++size_t gd_element_get_style_prop(gd_handle_t el, const char* prop, size_t plen, char* out_buf, size_t cap);
++/* Writes 6 doubles: [left, top, right, bottom, width, height] */
++void gd_element_get_bounding_rect(gd_handle_t el, double* out_rect6);
++int32_t gd_element_get_client_width(gd_handle_t el);
++int32_t gd_element_get_client_height(gd_handle_t el);
++void gd_element_request_pointer_lock(gd_handle_t el, int32_t unadjusted_movement);
++void gd_element_focus(gd_handle_t el);
++void gd_element_blur(gd_handle_t el);
++
++/* Form controls (HTMLInputElement, HTMLSelectElement, HTMLOptionElement, HTMLButtonElement) */
++size_t gd_element_get_value(gd_handle_t el, char* out_buf, size_t cap);
++void gd_element_set_value(gd_handle_t el, const char* val, size_t vlen);
++int32_t gd_element_get_checked(gd_handle_t el);
++void gd_element_set_checked(gd_handle_t el, int32_t checked);
++int32_t gd_element_get_disabled(gd_handle_t el);
++void gd_element_set_disabled(gd_handle_t el, int32_t disabled);
++
++uint32_t gd_canvas_get_width(gd_handle_t canvas);
++uint32_t gd_canvas_get_height(gd_handle_t canvas);
++void gd_canvas_set_width(gd_handle_t canvas, uint32_t width);
++void gd_canvas_set_height(gd_handle_t canvas, uint32_t height);
++/* Calls HTMLCanvasElement::GetContext(u"webgpu"_ns, ...) with ZERO JSContext* */
++gd_handle_t gd_canvas_get_webgpu_context(gd_handle_t canvas);
++
++/* =========================================================================
++ * 4. Porffor -> Gecko: Native WebGPU APIs (mozilla::webgpu::* over Metal/wgpu)
++ *    Zero dom::Promise, zero JSContext*, zero SpiderMonkey TypedArray wrappers
++ * ========================================================================= */
++
++const char* gd_wgpu_get_preferred_canvas_format(void);
++void gd_wgpu_request_adapter(int32_t power_pref, int32_t cb_id);
++
++/* limit_id: 0=maxTextureArrayLayers, 1=minUniformBufferOffsetAlignment,
++ *           2=maxTextureDimension2D, 3=maxBufferSize, 4=maxStorageBufferBindingSize */
++uint64_t gd_wgpu_adapter_get_limit(gd_handle_t adapter, int32_t limit_id);
++uint64_t gd_wgpu_device_get_limit(gd_handle_t device, int32_t limit_id);
++
++void gd_wgpu_adapter_request_device(gd_handle_t adapter, uint32_t max_texture_array_layers, int32_t cb_id);
++
++gd_handle_t gd_wgpu_device_get_queue(gd_handle_t device);
++void gd_wgpu_context_configure(gd_handle_t ctx, gd_handle_t device, const char* format, int32_t alpha_mode);
++gd_handle_t gd_wgpu_context_get_current_texture(gd_handle_t ctx);
++
++gd_handle_t gd_wgpu_device_create_buffer(gd_handle_t device, const char* label, uint64_t size, uint32_t usage, int32_t mapped_at_creation);
++void gd_wgpu_buffer_destroy(gd_handle_t buffer);
++
++gd_handle_t gd_wgpu_device_create_texture(
++    gd_handle_t device,
++    const char* label,
++    uint32_t width,
++    uint32_t height,
++    uint32_t depth_or_layers,
++    uint32_t mip_level_count,
++    uint32_t sample_count,
++    int32_t dimension, /* 0=1d, 1=2d, 2=3d */
++    const char* format,
++    uint32_t usage);
++
++typedef struct gd_wgpu_sampler_desc {
++  const char* label;
++  int32_t address_mode_u; /* 0=clamp-to-edge, 1=repeat, 2=mirror-repeat */
++  int32_t address_mode_v;
++  int32_t address_mode_w;
++  int32_t mag_filter;     /* 0=nearest, 1=linear */
++  int32_t min_filter;     /* 0=nearest, 1=linear */
++  int32_t mipmap_filter;  /* 0=nearest, 1=linear */
++  float lod_min_clamp;
++  float lod_max_clamp;
++  uint16_t max_anisotropy;
++  int32_t compare;        /* -1=none, else 0..7 GPUCompareFunction */
++} gd_wgpu_sampler_desc_t;
++
++gd_handle_t gd_wgpu_device_create_sampler(gd_handle_t device, const gd_wgpu_sampler_desc_t* desc);
++
++typedef struct gd_wgpu_bgl_entry {
++  uint32_t binding;
++  uint32_t visibility;
++  int32_t kind;                  /* 0=buffer, 1=sampler, 2=texture */
++  int32_t buffer_type;           /* 0=uniform, 1=storage, 2=read-only-storage */
++  int32_t buffer_has_dyn_offset;
++  uint64_t buffer_min_binding_size;
++  int32_t sampler_type;          /* 0=filtering, 1=non-filtering, 2=comparison */
++  int32_t texture_sample_type;   /* 0=float, 1=unfilterable-float, 2=depth, 3=sint, 4=uint */
++  int32_t texture_view_dim;      /* 0=1d, 1=2d, 2=2d-array, 3=cube, 4=cube-array, 5=3d */
++  int32_t texture_multisampled;
++} gd_wgpu_bgl_entry_t;
++
++gd_handle_t gd_wgpu_device_create_bind_group_layout(
++    gd_handle_t device,
++    const char* label,
++    const gd_wgpu_bgl_entry_t* entries,
++    size_t entry_count);
++
++gd_handle_t gd_wgpu_device_create_pipeline_layout(
++    gd_handle_t device,
++    const char* label,
++    const gd_handle_t* bgl_handles,
++    size_t bgl_count);
++
++typedef struct gd_wgpu_bg_entry {
++  uint32_t binding;
++  int32_t kind;        /* 0=buffer, 1=sampler, 2=textureView */
++  gd_handle_t handle;
++  uint64_t offset;
++  uint64_t size;       /* 0 => omit (bind to end of buffer) */
++} gd_wgpu_bg_entry_t;
++
++gd_handle_t gd_wgpu_device_create_bind_group(
++    gd_handle_t device,
++    const char* label,
++    gd_handle_t layout,
++    const gd_wgpu_bg_entry_t* entries,
++    size_t entry_count);
++
++gd_handle_t gd_wgpu_device_create_shader_module(gd_handle_t device, const char* label, const char* wgsl_utf8, size_t wgsl_len);
++
++typedef struct gd_wgpu_color_target_desc {
++  const char* format;
++  int32_t has_blend;
++  int32_t color_src_factor;
++  int32_t color_dst_factor;
++  int32_t color_op;
++  int32_t alpha_src_factor;
++  int32_t alpha_dst_factor;
++  int32_t alpha_op;
++  uint32_t write_mask;
++} gd_wgpu_color_target_desc_t;
++
++typedef struct gd_wgpu_vertex_attr_desc {
++  uint32_t shader_location;
++  uint64_t offset;
++  int32_t format; /* 0=float32, 1=float32x2, 2=float32x3, 3=float32x4, 4=uint32, 5=sint32, 6=unorm8x4 */
++} gd_wgpu_vertex_attr_desc_t;
++
++typedef struct gd_wgpu_vertex_buf_layout_desc {
++  uint64_t array_stride;
++  int32_t step_mode; /* 0=vertex, 1=instance */
++  const gd_wgpu_vertex_attr_desc_t* attrs;
++  size_t attr_count;
++} gd_wgpu_vertex_buf_layout_desc_t;
++
++typedef struct gd_wgpu_render_pipeline_desc {
++  const char* label;
++  gd_handle_t layout; /* GD_HANDLE_NULL => auto layout */
++  gd_handle_t vertex_module;
++  const char* vertex_entry;
++  const gd_wgpu_vertex_buf_layout_desc_t* vertex_buffers;
++  size_t vertex_buffer_count;
++  gd_handle_t fragment_module;
++  const char* fragment_entry;
++  const gd_wgpu_color_target_desc_t* targets;
++  size_t target_count;
++  int32_t topology;
++  int32_t front_face; /* 0=ccw, 1=cw */
++  int32_t cull_mode;
++  int32_t has_depth_stencil;
++  const char* depth_format;
++  int32_t depth_write_enabled;
++  int32_t depth_compare;
++  int32_t depth_bias;
++} gd_wgpu_render_pipeline_desc_t;
++
++gd_handle_t gd_wgpu_device_create_render_pipeline(gd_handle_t device, const gd_wgpu_render_pipeline_desc_t* desc);
++gd_handle_t gd_wgpu_pipeline_get_bind_group_layout(gd_handle_t pipeline, uint32_t index);
++gd_handle_t gd_wgpu_device_create_command_encoder(gd_handle_t device, const char* label);
++
++gd_handle_t gd_wgpu_texture_create_view(gd_handle_t texture, int32_t dimension, uint32_t base_mip, uint32_t mip_count, uint32_t base_layer, uint32_t layer_count);
++void gd_wgpu_texture_destroy(gd_handle_t texture);
++
++typedef struct gd_wgpu_color_attachment {
++  gd_handle_t view;
++  int32_t load_op;   /* 0=load, 1=clear */
++  int32_t store_op;  /* 0=store, 1=discard */
++  double r, g, b, a;
++} gd_wgpu_color_attachment_t;
++
++typedef struct gd_wgpu_depth_attachment {
++  gd_handle_t view;
++  int32_t depth_load_op;
++  int32_t depth_store_op;
++  float depth_clear_value;
++} gd_wgpu_depth_attachment_t;
++
++gd_handle_t gd_wgpu_encoder_begin_render_pass(
++    gd_handle_t encoder,
++    const gd_wgpu_color_attachment_t* color_attachments,
++    size_t color_attachment_count,
++    const gd_wgpu_depth_attachment_t* depth_attachment);
++void gd_wgpu_encoder_copy_texture_to_texture(
++    gd_handle_t encoder,
++    gd_handle_t src_tex, uint32_t src_mip, uint32_t sx, uint32_t sy, uint32_t sz,
++    gd_handle_t dst_tex, uint32_t dst_mip, uint32_t dx, uint32_t dy, uint32_t dz,
++    uint32_t width, uint32_t height, uint32_t depth_or_layers);
++void gd_wgpu_pass_set_pipeline(gd_handle_t pass, gd_handle_t pipeline);
++void gd_wgpu_pass_set_bind_group(gd_handle_t pass, uint32_t slot, gd_handle_t bind_group, const uint32_t* dynamic_offsets, size_t dynamic_offset_count);
++void gd_wgpu_pass_set_vertex_buffer(gd_handle_t pass, uint32_t slot, gd_handle_t buffer, uint64_t offset, uint64_t size);
++void gd_wgpu_pass_set_viewport(gd_handle_t pass, float x, float y, float w, float h, float min_depth, float max_depth);
++void gd_wgpu_pass_set_scissor_rect(gd_handle_t pass, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
++void gd_wgpu_pass_draw(gd_handle_t pass, uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex, uint32_t first_instance);
++void gd_wgpu_pass_end(gd_handle_t pass);
++
++gd_handle_t gd_wgpu_encoder_finish(gd_handle_t encoder);
++void gd_wgpu_queue_write_buffer(gd_handle_t queue, gd_handle_t buffer, uint64_t dst_offset, const uint8_t* data, size_t byte_len);
++void gd_wgpu_queue_write_texture(
++    gd_handle_t queue,
++    gd_handle_t texture,
++    uint32_t mip_level,
++    uint32_t origin_x, uint32_t origin_y, uint32_t origin_z,
++    const uint8_t* data, size_t data_byte_len,
++    uint64_t data_offset,
++    uint32_t bytes_per_row,
++    uint32_t rows_per_image,
++    uint32_t copy_w, uint32_t copy_h, uint32_t copy_depth);
++void gd_wgpu_queue_submit(gd_handle_t queue, const gd_handle_t* cmd_buffers, size_t count);
++
++/* =========================================================================
++ * 5. Porffor -> Gecko: Frame Loop, Timers, Window, Events, Fetch & Storage
++ * ========================================================================= */
++
++int32_t gd_window_request_animation_frame(int32_t cb_id);
++void gd_window_cancel_animation_frame(int32_t raf_id);
++double gd_window_get_device_pixel_ratio(void);
++void gd_window_get_inner_size(double* out_wh2);
++size_t gd_window_get_location(char* out_buf, size_t cap);
++int32_t gd_set_timeout(int32_t cb_id, double delay_ms);
++void gd_clear_timeout(int32_t timer_id);
++
++/* Native nsIDOMEventListener registration (target: 0=window, -1=document, >0=DOM element). */
++void gd_add_event_listener(gd_handle_t target, const char* type, size_t type_len, int32_t capture, int32_t cb_id);
++void gd_remove_event_listener(gd_handle_t target, const char* type, size_t type_len, int32_t capture, int32_t cb_id);
++
++void gd_event_prevent_default(gd_handle_t ev);
++void gd_event_stop_propagation(gd_handle_t ev);
++void gd_event_stop_immediate_propagation(gd_handle_t ev);
++gd_handle_t gd_event_get_target(gd_handle_t ev);
++/* flags bitmask: 1=repeat, 2=altKey, 4=ctrlKey, 8=shiftKey, 16=metaKey */
++void gd_event_get_key_info(
++    gd_handle_t ev,
++    char* code_buf, size_t code_cap, size_t* out_code_len,
++    char* key_buf, size_t key_cap, size_t* out_key_len,
++    int32_t* out_flags);
++/* out_doubles4: [clientX, clientY, movementX, movementY]; out_ints3: [button, buttons, detail] */
++void gd_event_get_mouse_info(gd_handle_t ev, double* out_doubles4, int32_t* out_ints3);
++
++/* Local/chrome asset fetch (zero HTTP server required for about:webgpu-doom). */
++void gd_fetch_bytes(const char* url_utf8, size_t url_len, int32_t cb_id);
++void gd_bytes_copy(gd_handle_t bytes_handle, uint8_t* dst, size_t dst_len);
++
++/* Persistent storage */
++size_t gd_storage_get_item(const char* key, size_t klen, char* out_buf, size_t cap, int32_t* out_found);
++void gd_storage_set_item(const char* key, size_t klen, const char* val, size_t vlen);
++void gd_storage_remove_item(const char* key, size_t klen);
++void gd_storage_clear(void);
++
++/* =========================================================================
++ * 6. Porffor -> Gecko: Native Web Audio (mozilla::dom::AudioContext, ZERO JS)
++ * ========================================================================= */
++
++gd_handle_t gd_audio_create_context(void);
++gd_handle_t gd_audio_get_destination(gd_handle_t ctx);
++float gd_audio_get_sample_rate(gd_handle_t ctx);
++double gd_audio_get_current_time(gd_handle_t ctx);
++int32_t gd_audio_get_state(gd_handle_t ctx); /* 0=suspended, 1=running, 2=closed */
++void gd_audio_resume(gd_handle_t ctx);
++void gd_audio_suspend(gd_handle_t ctx);
++gd_handle_t gd_audio_create_gain(gd_handle_t ctx);
++gd_handle_t gd_audio_create_panner(gd_handle_t ctx);
++gd_handle_t gd_audio_create_buffer_source(gd_handle_t ctx);
++gd_handle_t gd_audio_create_buffer(gd_handle_t ctx, uint32_t channels, uint32_t length, float sample_rate, const float* samples_ch0);
++void gd_audio_param_set_value(gd_handle_t node, int32_t param_kind, float val); /* 0=gain, 1=pan */
++void gd_audio_node_connect(gd_handle_t src, gd_handle_t dst);
++void gd_audio_node_disconnect(gd_handle_t node);
++void gd_audio_source_set_buffer(gd_handle_t src, gd_handle_t audio_buf);
++void gd_audio_source_start(gd_handle_t src, double when);
++void gd_audio_source_stop(gd_handle_t src);
++void gd_audio_source_set_onended(gd_handle_t src, int32_t cb_id);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* WEBGPU_DOOM_GECKO_BRIDGE_H_ */
+diff --git a/dom/webgpu_doom/moz.build b/dom/webgpu_doom/moz.build
+new file mode 100644
+index 0000000000..818e93be9a
+--- /dev/null
++++ b/dom/webgpu_doom/moz.build
+@@ -0,0 +1,31 @@
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at http://mozilla.org/MPL/2.0/.
++
++with Files("**"):
++    BUG_COMPONENT = ("Core", "Graphics: WebGPU")
++
++EXPORTS.mozilla.webgpu_doom += [
++    "NativeWebGPUDoom.h",
++]
++
++UNIFIED_SOURCES += [
++    "GeckoBridge.cpp",
++    "NativeWebGPUDoom.cpp",
++]
++
++LOCAL_INCLUDES += [
++    "/dom/base",
++    "/dom/canvas",
++    "/dom/events",
++    "/dom/html",
++    "/dom/media/webaudio",
++    "/dom/storage",
++    "/dom/webgpu",
++    "/layout/base",
++    "/layout/style",
++]
++
++include("/ipc/chromium/chromium-config.mozbuild")
++
++FINAL_LIBRARY = "xul"
+diff --git a/toolkit/library/moz.build b/toolkit/library/moz.build
+index 2b0e48eae4..5527103590 100644
+--- a/toolkit/library/moz.build
++++ b/toolkit/library/moz.build
+@@ -95,6 +95,9 @@ def Libxul(name, output_category=None):
+         LDFLAGS += ["-lresolv"]
+         LDFLAGS += ["-Wl,-rpath,@executable_path/../Frameworks/ChannelPrefs.framework"]
+ 
++    # Statically link the Porffor AOT-compiled zero-JS archive into XUL.
++    LDFLAGS += ["%s/dom/webgpu_doom/libwebgpu_doom_porf.a" % TOPSRCDIR]
++
+     if CONFIG["MOZ_DEBUG_SYMBOLS"] and CONFIG["CC_TYPE"] == "clang-cl":
+         LDFLAGS += ["-NATVIS:%s/toolkit/library/gecko.natvis" % TOPSRCDIR]
+     if CONFIG["RUSTC_NATVIS_LDFLAGS"]:

@@ -1,0 +1,49 @@
+<!doctype html>
+<!-- This Source Code Form is subject to the terms of the Mozilla Public
+   - License, v. 2.0. If a copy of the MPL was not distributed with this
+   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
+<html lang="en">
+  <head>
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'none'; style-src chrome: 'unsafe-inline'; object-src 'none'"
+    />
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>WebGPU Doom — Native Porffor + Gecko (Zero-JS)</title>
+    <link
+      rel="stylesheet"
+      href="chrome://global/content/webgpu-doom/style.css"
+    />
+  </head>
+  <body>
+    <div id="toolbar">
+      <span class="c-title">WebGPU Doom (Native Zero-JS)</span>
+      <span class="spacer"></span>
+      <button
+        type="button"
+        class="c-controls"
+        id="controls-btn"
+        aria-expanded="false"
+        aria-controls="controls-panel"
+      >
+        Controls <span class="ctrl-caret" aria-hidden="true">▾</span>
+      </button>
+    </div>
+    <div id="stage">
+      <canvas id="screen" tabindex="0"></canvas>
+    </div>
+    <div id="canary" hidden>JS_CANARY_UNTOUCHED</div>
+    <!-- Canary scripts: MUST NEVER EXECUTE in about:webgpu-doom zero-JS mode -->
+    <script>
+      document.getElementById("canary").textContent =
+        "FAIL: CLASSIC SCRIPT EXECUTED!";
+      throw new Error("FATAL: SpiderMonkey executed classic script on about:webgpu-doom");
+    </script>
+    <script type="module">
+      document.getElementById("canary").textContent =
+        "FAIL: MODULE SCRIPT EXECUTED!";
+      throw new Error("FATAL: SpiderMonkey executed module script on about:webgpu-doom");
+    </script>
+  </body>
+</html>

@@ -49,8 +49,7 @@ export interface Demo {
 const MIN_VERSION = 104;
 const MAX_VERSION = 109;
 
-export function readDemo(wad: Wad, name: string): Demo {
-  const l = wad.lump(name);
+export function parseDemoBytes(name: string, l: Uint8Array): Demo {
   if (l.length < 14) throw new Error(`${name}: too short to be a demo`);
 
   const version = l[0];
@@ -88,4 +87,8 @@ export function readDemo(wad: Wad, name: string): Demo {
 
   if (p >= l.length) throw new Error(`${name}: no DEMOMARKER — truncated`);
   return demo;
+}
+
+export function readDemo(wad: Wad, name: string): Demo {
+  return parseDemoBytes(name, wad.lump(name));
 }

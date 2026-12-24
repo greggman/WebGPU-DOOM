@@ -1,0 +1,725 @@
+diff --git a/dom/base/PointerLockManager.cpp b/dom/base/PointerLockManager.cpp
+index 11bd7ad8c4..f20f774617 100644
+--- a/dom/base/PointerLockManager.cpp
++++ b/dom/base/PointerLockManager.cpp
+@@ -63,7 +63,9 @@ bool PointerLockManager::sIsLockUnadjustedMovement = false;
+ // Map a Gecko-internal pointer-lock error string to the DOMException defined in
+ // the spec, https://w3c.github.io/pointerlock/#dom-element-requestpointerlock.
+ static void RejectPromiseForError(Promise* aPromise, const char* aError) {
+-  MOZ_ASSERT(aPromise);
++  if (!aPromise) {
++    return;
++  }
+   MOZ_ASSERT(aError);
+ 
+   if (!strcmp(aError, "PointerLockDeniedDisabled")) {
+@@ -254,7 +256,6 @@ void PointerLockManager::RequestLock(Element* aElement,
+                                      const PointerLockOptions& aOptions,
+                                      CallerType aCallerType,
+                                      Promise* aPromise) {
+-  MOZ_ASSERT(aPromise);
+   NS_ASSERTION(aElement,
+                "Must pass non-null element to PointerLockManager::RequestLock");
+ 
+@@ -271,7 +272,9 @@ void PointerLockManager::RequestLock(Element* aElement,
+   if (aElement == pointerLockedElement &&
+       sIsLockUnadjustedMovement == aOptions.mUnadjustedMovement) {
+     DispatchPointerLockChange(doc);
+-    aPromise->MaybeResolveWithUndefined();
++    if (aPromise) {
++      aPromise->MaybeResolveWithUndefined();
++    }
+     return;
+   }
+ 
+@@ -607,7 +610,9 @@ PointerLockManager::PointerLockRequest::Run() {
+     if (element == pointerLockedElement &&
+         sIsLockUnadjustedMovement == mUnadjustedMovement) {
+       DispatchPointerLockChange(document);
+-      promise->MaybeResolveWithUndefined();
++      if (promise) {
++        promise->MaybeResolveWithUndefined();
++      }
+       return NS_OK;
+     }
+     // Note, we must bypass focus change, so pass true as the last parameter!
+@@ -633,7 +638,9 @@ PointerLockManager::PointerLockRequest::Run() {
+       } else {
+         DispatchPointerLockChange(document);
+       }
+-      promise->MaybeResolveWithUndefined();
++      if (promise) {
++        promise->MaybeResolveWithUndefined();
++      }
+       return NS_OK;
+     }
+   }
+@@ -699,7 +706,9 @@ PointerLockManager::PointerLockRequest::Run() {
+             return;
+           }
+ 
+-          promise->MaybeResolveWithUndefined();
++          if (promise) {
++            promise->MaybeResolveWithUndefined();
++          }
+         },
+         [doc, promise](mozilla::ipc::ResponseRejectReason) {
+           // IPC layer error
+@@ -708,7 +717,9 @@ PointerLockManager::PointerLockRequest::Run() {
+         });
+   } else {
+     if (StartSetPointerLock(element, document, mUnadjustedMovement)) {
+-      promise->MaybeResolveWithUndefined();
++      if (promise) {
++        promise->MaybeResolveWithUndefined();
++      }
+     } else {
+       FailWith(document, promise, "PointerLockDeniedFailedToLock");
+     }
+diff --git a/dom/media/webaudio/AudioContext.cpp b/dom/media/webaudio/AudioContext.cpp
+index e32a5a1760..8121588296 100644
+--- a/dom/media/webaudio/AudioContext.cpp
++++ b/dom/media/webaudio/AudioContext.cpp
+@@ -298,6 +298,35 @@ already_AddRefed<AudioContext> AudioContext::Constructor(
+   return object.forget();
+ }
+ 
++/* static */
++already_AddRefed<AudioContext> AudioContext::CreateNative(
++    nsPIDOMWindowInner* aWindow) {
++  if (!aWindow) {
++    return nullptr;
++  }
++  RefPtr<AudioContext> object = new AudioContext(
++      aWindow, false, 2, 0, MediaTrackGraph::REQUEST_DEFAULT_SAMPLE_RATE);
++  RegisterWeakMemoryReporter(object);
++  return object.forget();
++}
++
++void AudioContext::ResumeNative() {
++  if (mIsOffline || mCloseCalled || mIsShutDown) {
++    return;
++  }
++  mSuspendedByContent = false;
++  ResumeInternal();
++}
++
++void AudioContext::SuspendNative() {
++  if (mIsOffline || mCloseCalled || mIsShutDown) {
++    return;
++  }
++  mSuspendedByContent = true;
++  mSuspendedByMediaControl = false;
++  SuspendInternal(nullptr, AudioContextOperationFlags::SendStateChange);
++}
++
+ /* static */
+ already_AddRefed<AudioContext> AudioContext::Constructor(
+     const GlobalObject& aGlobal, const OfflineAudioContextOptions& aOptions,
+diff --git a/dom/media/webaudio/AudioContext.h b/dom/media/webaudio/AudioContext.h
+index 0d83bbf342..eb1af71baf 100644
+--- a/dom/media/webaudio/AudioContext.h
++++ b/dom/media/webaudio/AudioContext.h
+@@ -159,6 +159,10 @@ class AudioContext final : public DOMEventTargetHelper,
+   static already_AddRefed<AudioContext> Constructor(
+       const GlobalObject& aGlobal, const AudioContextOptions& aOptions,
+       ErrorResult& aRv);
++  static already_AddRefed<AudioContext> CreateNative(
++      nsPIDOMWindowInner* aWindow);
++  void ResumeNative();
++  void SuspendNative();
+ 
+   // Constructor for offline AudioContext with options object
+   static already_AddRefed<AudioContext> Constructor(
+diff --git a/dom/webgpu/Adapter.cpp b/dom/webgpu/Adapter.cpp
+index 470af7c97c..7c707793bf 100644
+--- a/dom/webgpu/Adapter.cpp
++++ b/dom/webgpu/Adapter.cpp
+@@ -259,7 +259,8 @@ struct FeatureImplementationStatus {
+ };
+ 
+ Adapter::Adapter(Instance* const aParent, WebGPUChild* const aChild,
+-                 const std::shared_ptr<ffi::WGPUAdapterInformation>& aInfo)
++                 const std::shared_ptr<ffi::WGPUAdapterInformation>& aInfo,
++                 bool aNative)
+     : ObjectBase(aChild, aInfo->id, ffi::wgpu_client_drop_adapter),
+       ChildOf(aParent),
+       mFeatures(new SupportedFeatures(this)),
+@@ -271,6 +272,10 @@ Adapter::Adapter(Instance* const aParent, WebGPUChild* const aChild,
+   // unavailable, which content can provoke by exhausting the JS stack; see
+   // bug 2074842.
+   const auto addFeature = [&](const dom::GPUFeatureName aFeature) {
++    if (aNative) {
++      mFeatures->AddNative(aFeature);
++      return;
++    }
+     IgnoredErrorResult rv;
+     mFeatures->Add(aFeature, rv);
+     if (rv.Failed()) {
+@@ -645,4 +650,38 @@ already_AddRefed<dom::Promise> Adapter::RequestDevice(
+   return promise.forget();
+ }
+ 
++void Adapter::RequestDeviceNative(
++    uint32_t aMaxTextureArrayLayers,
++    std::function<void(RefPtr<Device>)> aCallback) {
++  ffi::WGPULimits deviceLimits = {};
++  ffi::wgpu_client_fill_default_limits(&deviceLimits);
++
++  if (aMaxTextureArrayLayers > 0) {
++    const uint64_t supported =
++        GetLimit(*mLimits->mFfi, Limit::MaxTextureArrayLayers);
++    const uint64_t defVal =
++        GetLimit(deviceLimits, Limit::MaxTextureArrayLayers);
++    const uint64_t clamped =
++        std::min(supported, std::max<uint64_t>(defVal, aMaxTextureArrayLayers));
++    SetLimit(&deviceLimits, Limit::MaxTextureArrayLayers, clamped);
++  }
++
++  RefPtr<SupportedFeatures> features = new SupportedFeatures(this);
++  features->AddNative(dom::GPUFeatureName::Core_features_and_limits);
++
++  RefPtr<SupportedLimits> limits = new SupportedLimits(this, deviceLimits);
++
++  ffi::WGPUFfiDeviceDescriptor ffiDesc = {};
++  ffiDesc.required_features = 0;
++  ffiDesc.required_limits = deviceLimits;
++
++  ffi::WGPUDeviceQueueId ids =
++      ffi::wgpu_client_request_device(GetClient(), GetId(), &ffiDesc);
++
++  GetChild()->EnqueueRequestDevicePromise(PendingRequestDevicePromise{
++      nullptr, ids.device, ids.queue, u"webgpu-doom-native"_ns, this,
++      std::move(features), std::move(limits), mInfo, nullptr,
++      std::move(aCallback)});
++}
++
+ }  // namespace mozilla::webgpu
+diff --git a/dom/webgpu/Adapter.h b/dom/webgpu/Adapter.h
+index e071a6f806..baa2d0da46 100644
+--- a/dom/webgpu/Adapter.h
++++ b/dom/webgpu/Adapter.h
+@@ -5,6 +5,7 @@
+ #ifndef GPU_Adapter_H_
+ #define GPU_Adapter_H_
+ 
++#include <functional>
+ #include <memory>
+ 
+ #include "ObjectModel.h"
+@@ -98,7 +99,8 @@ class Adapter final : public nsWrapperCache,
+ 
+  public:
+   Adapter(Instance* const aParent, WebGPUChild* const aChild,
+-          const std::shared_ptr<ffi::WGPUAdapterInformation>& aInfo);
++          const std::shared_ptr<ffi::WGPUAdapterInformation>& aInfo,
++          bool aNative = false);
+   const RefPtr<SupportedFeatures>& Features() const;
+   const RefPtr<SupportedLimits>& Limits() const;
+   const RefPtr<AdapterInfo>& Info() const;
+@@ -115,6 +117,8 @@ class Adapter final : public nsWrapperCache,
+ 
+   already_AddRefed<dom::Promise> RequestDevice(
+       const dom::GPUDeviceDescriptor& aDesc, ErrorResult& aRv);
++  void RequestDeviceNative(uint32_t aMaxTextureArrayLayers,
++                           std::function<void(RefPtr<Device>)> aCallback);
+ };
+ 
+ }  // namespace webgpu
+diff --git a/dom/webgpu/Device.cpp b/dom/webgpu/Device.cpp
+index 197912b7e2..20732f7c6a 100644
+--- a/dom/webgpu/Device.cpp
++++ b/dom/webgpu/Device.cpp
+@@ -95,6 +95,10 @@ void Device::ResolveLost(dom::GPUDeviceLostReason aReason,
+   }
+   mLost = true;
+ 
++  if (!mLostPromise) {
++    return;
++  }
++
+   RefPtr<DeviceLostInfo> info =
+       MakeRefPtr<DeviceLostInfo>(GetParentObject(), aReason, aMessage);
+   promise::MaybeResolve(RefPtr(mLostPromise), std::move(info));
+@@ -705,6 +709,22 @@ already_AddRefed<ShaderModule> Device::CreateShaderModule(
+   return shaderModule.forget();
+ }
+ 
++already_AddRefed<ShaderModule> Device::CreateShaderModuleNative(
++    const dom::GPUShaderModuleDescriptor& aDesc) {
++  webgpu::StringHelper label(aDesc.mLabel);
++
++  RawId moduleId = ffi::wgpu_client_create_shader_module(
++      GetClient(), GetId(), label.Get(), &aDesc.mCode);
++
++  RefPtr<ShaderModule> shaderModule = new ShaderModule(this, moduleId, nullptr);
++  shaderModule->SetLabel(aDesc.mLabel);
++
++  GetChild()->EnqueueCreateShaderModulePromise(
++      PendingCreateShaderModulePromise{nullptr, this, shaderModule});
++
++  return shaderModule.forget();
++}
++
+ RawId CreateComputePipelineImpl(RawId deviceId, WebGPUChild* aChild,
+                                 const dom::GPUComputePipelineDescriptor& aDesc,
+                                 bool isAsync) {
+@@ -1014,21 +1034,25 @@ bool Device::CheckNewWarning(const nsACString& aMessage) {
+ void Device::Destroy() {
+   // Unmap all buffers from this device, as specified by
+   // https://gpuweb.github.io/gpuweb/#dom-gpudevice-destroy.
+-  dom::AutoJSAPI jsapi;
+-  if (jsapi.Init(GetRelevantGlobal())) {
+-    IgnoredErrorResult rv;
+-    for (const auto& buffer : mTrackedBuffers) {
+-      buffer->Unmap(jsapi.cx(), rv);
+-    }
++  if (!mTrackedBuffers.IsEmpty()) {
++    dom::AutoJSAPI jsapi;
++    if (jsapi.Init(GetRelevantGlobal())) {
++      IgnoredErrorResult rv;
++      for (const auto& buffer : mTrackedBuffers) {
++        buffer->Unmap(jsapi.cx(), rv);
++      }
+ 
+-    mTrackedBuffers.Clear();
++      mTrackedBuffers.Clear();
++    }
+   }
+ 
+   ffi::wgpu_client_destroy_device(GetClient(), GetId());
+ 
+   if (!mLost) {
+     mLost = true;
+-    GetChild()->RegisterDeviceLostPromise(GetId(), mLostPromise);
++    if (mLostPromise) {
++      GetChild()->RegisterDeviceLostPromise(GetId(), mLostPromise);
++    }
+   }
+ }
+ 
+diff --git a/dom/webgpu/Device.h b/dom/webgpu/Device.h
+index 775a0c56f8..6e9cd4e7a2 100644
+--- a/dom/webgpu/Device.h
++++ b/dom/webgpu/Device.h
+@@ -133,6 +133,7 @@ class Device final : public DOMEventTargetHelper,
+  public:
+   dom::Promise* GetLost(ErrorResult& aRv);
+   void ResolveLost(dom::GPUDeviceLostReason aReason, const nsAString& aMessage);
++  bool IsNative() const { return mLostPromise == nullptr; }
+ 
+   const RefPtr<SupportedFeatures>& Features() const { return mFeatures; }
+   const RefPtr<SupportedLimits>& Limits() const { return mLimits; }
+@@ -178,6 +179,8 @@ class Device final : public DOMEventTargetHelper,
+ 
+   already_AddRefed<ShaderModule> CreateShaderModule(
+       const dom::GPUShaderModuleDescriptor& aDesc, ErrorResult& aRv);
++  already_AddRefed<ShaderModule> CreateShaderModuleNative(
++      const dom::GPUShaderModuleDescriptor& aDesc);
+   already_AddRefed<ComputePipeline> CreateComputePipeline(
+       const dom::GPUComputePipelineDescriptor& aDesc);
+   already_AddRefed<RenderPipeline> CreateRenderPipeline(
+diff --git a/dom/webgpu/Instance.cpp b/dom/webgpu/Instance.cpp
+index f9b6afe025..b50295eb1c 100644
+--- a/dom/webgpu/Instance.cpp
++++ b/dom/webgpu/Instance.cpp
+@@ -67,6 +67,15 @@ already_AddRefed<Instance> Instance::Create(nsIGlobalObject* aGlobal) {
+   return result.forget();
+ }
+ 
++/*static*/
++already_AddRefed<Instance> Instance::CreateNative(nsIGlobalObject* aGlobal) {
++  RefPtr<Instance> result = new Instance(aGlobal, /*aNative=*/true);
++  return result.forget();
++}
++
++Instance::Instance(nsIGlobalObject* aGlobal, bool /*aNative*/)
++    : mGlobal(aGlobal), mWgslLanguageFeatures(nullptr) {}
++
+ Instance::Instance(nsIGlobalObject* aGlobal)
+     : mGlobal(aGlobal), mWgslLanguageFeatures(new WGSLLanguageFeatures(this)) {
+   // Populate `mWgslLanguageFeatures`.
+@@ -236,4 +245,48 @@ already_AddRefed<dom::Promise> Instance::RequestAdapter(
+   return promise.forget();
+ }
+ 
++void Instance::RequestAdapterNative(
++    int32_t aPowerPreference, std::function<void(RefPtr<Adapter>)> aCallback) {
++  auto fail = [&](const char* aReason) {
++    printf_stderr("[webgpu-doom-native] RequestAdapterNative failed: %s\n",
++                  aReason);
++    auto cb = std::move(aCallback);
++    NS_DispatchToCurrentThread(NS_NewRunnableFunction(
++        "webgpu::RequestAdapterNativeFail",
++        [cb = std::move(cb)]() mutable { cb(nullptr); }));
++  };
++
++  if (!gfx::gfxVars::AllowWebGPU()) {
++    fail("gfxVars::AllowWebGPU() is false");
++    return;
++  }
++  if (const char* explanation = DisabledByPrefWithExplanation()) {
++    fail(explanation);
++    return;
++  }
++  auto* const canvasManager = gfx::CanvasManagerChild::Get();
++  if (!canvasManager) {
++    fail("CanvasManagerChild::Get() returned null");
++    return;
++  }
++  RefPtr<WebGPUChild> child = canvasManager->GetWebGPUChild();
++  if (!child) {
++    fail("CanvasManagerChild::GetWebGPUChild() returned null");
++    return;
++  }
++
++  ffi::WGPUPowerPreference power_preference = ffi::WGPUPowerPreference_None;
++  if (aPowerPreference == 1) {
++    power_preference = ffi::WGPUPowerPreference_LowPower;
++  } else if (aPowerPreference == 2) {
++    power_preference = ffi::WGPUPowerPreference_HighPerformance;
++  }
++
++  RawId adapter_id = ffi::wgpu_client_request_adapter(
++      child->GetClient(), power_preference, /*force_fallback_adapter=*/false);
++
++  child->EnqueueRequestAdapterPromise(PendingRequestAdapterPromise{
++      nullptr, this, adapter_id, std::move(aCallback)});
++}
++
+ }  // namespace mozilla::webgpu
+diff --git a/dom/webgpu/Instance.h b/dom/webgpu/Instance.h
+index 13429d5100..1f45d5ec76 100644
+--- a/dom/webgpu/Instance.h
++++ b/dom/webgpu/Instance.h
+@@ -5,6 +5,8 @@
+ #ifndef GPU_INSTANCE_H_
+ #define GPU_INSTANCE_H_
+ 
++#include <functional>
++
+ #include "ObjectModel.h"
+ #include "mozilla/AlreadyAddRefed.h"
+ #include "mozilla/RefPtr.h"
+@@ -66,9 +68,12 @@ class Instance final : public nsWrapperCache {
+   static bool ExternalTexturePrefEnabled(JSContext* aCx, JSObject* aObj);
+ 
+   static already_AddRefed<Instance> Create(nsIGlobalObject* aGlobal);
++  static already_AddRefed<Instance> CreateNative(nsIGlobalObject* aGlobal);
+ 
+   already_AddRefed<dom::Promise> RequestAdapter(
+       const dom::GPURequestAdapterOptions& aOptions, ErrorResult& aRv);
++  void RequestAdapterNative(int32_t aPowerPreference,
++                            std::function<void(RefPtr<Adapter>)> aCallback);
+ 
+   dom::GPUTextureFormat GetPreferredCanvasFormat() const {
+     // Changing implementation in a way that increases fingerprinting surface?
+@@ -82,6 +87,7 @@ class Instance final : public nsWrapperCache {
+ 
+  private:
+   explicit Instance(nsIGlobalObject* aGlobal);
++  Instance(nsIGlobalObject* aGlobal, bool aNative);
+   virtual ~Instance() = default;
+ 
+   nsCOMPtr<nsIGlobalObject> mGlobal;
+diff --git a/dom/webgpu/Queue.cpp b/dom/webgpu/Queue.cpp
+index 7b79c4619a..5151204c15 100644
+--- a/dom/webgpu/Queue.cpp
++++ b/dom/webgpu/Queue.cpp
+@@ -245,6 +245,51 @@ void Queue::WriteBuffer(const Buffer& aBuffer, uint64_t aBufferOffset,
+                                                                writeData);
+ }
+ 
++void Queue::WriteBufferSpan(const Buffer& aBuffer, uint64_t aBufferOffset,
++                            Span<const uint8_t> aData, ErrorResult& aRv) {
++  if (!aBuffer.GetId()) {
++    return;
++  }
++  const size_t size = aData.Length();
++  if (size % 4 != 0) {
++    aRv.ThrowOperationError("Byte size must be a multiple of 4");
++    return;
++  }
++  auto checkedBufferEnd = CheckedInt<uint64_t>(aBufferOffset) + size;
++  if (!checkedBufferEnd.isValid() ||
++      checkedBufferEnd.value() > aBuffer.Size()) {
++    ffi::wgpu_report_validation_error(
++        GetClient(), mParent->GetId(),
++        nsPrintfCString("writeBuffer of %zu bytes at offset %" PRIu64
++                        " would overrun buffer of size %" PRIu64,
++                        size, aBufferOffset, aBuffer.Size())
++            .get());
++    return;
++  }
++  if (size < 1024) {
++    ipc::ByteBuf bb{};
++    bb.Allocate(size);
++    if (size > 0) {
++      memcpy(bb.mData, aData.Elements(), size);
++    }
++    auto data_buffer_index = GetChild()->QueueDataBuffer(std::move(bb));
++    ffi::wgpu_queue_write_buffer_inline(GetClient(), GetId(), aBuffer.GetId(),
++                                        aBufferOffset, data_buffer_index);
++    return;
++  }
++  mozilla::ipc::MutableSharedMemoryHandle handle =
++      mozilla::ipc::shared_memory::Create(size);
++  auto mapping = handle.Map();
++  if (!handle || !mapping) {
++    aRv.Throw(NS_ERROR_OUT_OF_MEMORY);
++    return;
++  }
++  memcpy(mapping.DataAs<uint8_t>(), aData.Elements(), size);
++  auto shmem_handle_index = GetChild()->QueueShmemHandle(std::move(handle));
++  ffi::wgpu_queue_write_buffer_via_shmem(GetClient(), GetId(), aBuffer.GetId(),
++                                         aBufferOffset, shmem_handle_index);
++}
++
+ static CheckedInt<size_t> ComputeApproxSize(
+     const dom::GPUTexelCopyTextureInfo& aDestination,
+     const dom::GPUTexelCopyBufferLayout& aDataLayout,
+@@ -354,6 +399,51 @@ void Queue::WriteTexture(const dom::GPUTexelCopyTextureInfo& aDestination,
+                                                                writeData);
+ }
+ 
++void Queue::WriteTextureSpan(const dom::GPUTexelCopyTextureInfo& aDestination,
++                             Span<const uint8_t> aData,
++                             const dom::GPUTexelCopyBufferLayout& aDataLayout,
++                             const dom::GPUExtent3D& aSize, ErrorResult& aRv) {
++  ffi::WGPUTexelCopyTextureInfo copyView = {};
++  CommandEncoder::ConvertTextureCopyViewToFFI(aDestination, &copyView);
++  ffi::WGPUFfiTexelCopyBufferLayout dataLayout = {};
++  CommandEncoder::ConvertTextureDataLayoutToFFI(aDataLayout, &dataLayout);
++  dataLayout.offset = 0;
++  ffi::WGPUExtent3d extent = {};
++  ConvertExtent3DToFFI(aSize, &extent);
++
++  auto format = ConvertTextureFormat(aDestination.mTexture->Format());
++  auto aspect = ConvertTextureAspect(aDestination.mAspect);
++  ffi::WGPUTextureFormatBlockInfo info = {};
++  bool valid = ffi::wgpu_texture_format_get_block_info(format, aspect, &info);
++  CheckedInt<size_t> approxSize =
++      valid ? ComputeApproxSize(aDestination, aDataLayout, extent, info)
++            : (CheckedInt<size_t>(SIZE_MAX) + 1);
++
++  const auto checkedSize =
++      CheckedInt<size_t>(aData.Length()) - aDataLayout.mOffset;
++  size_t size = 0;
++  if (checkedSize.isValid() && approxSize.isValid()) {
++    size = std::min(checkedSize.value(), approxSize.value());
++  } else if (!checkedSize.isValid()) {
++    dataLayout.offset = 1;
++  }
++
++  mozilla::ipc::MutableSharedMemoryHandle handle;
++  if (size != 0) {
++    handle = mozilla::ipc::shared_memory::Create(size);
++    auto mapping = handle.Map();
++    if (!handle || !mapping) {
++      aRv.Throw(NS_ERROR_OUT_OF_MEMORY);
++      return;
++    }
++    memcpy(mapping.DataAs<uint8_t>(), aData.Elements() + aDataLayout.mOffset,
++           size);
++  }
++  auto shmem_handle_index = GetChild()->QueueShmemHandle(std::move(handle));
++  ffi::wgpu_queue_write_texture_via_shmem(
++      GetClient(), GetId(), copyView, dataLayout, extent, shmem_handle_index);
++}
++
+ static WebGLTexelFormat ToWebGLTexelFormat(gfx::SurfaceFormat aFormat) {
+   switch (aFormat) {
+     case gfx::SurfaceFormat::B8G8R8A8:
+diff --git a/dom/webgpu/Queue.h b/dom/webgpu/Queue.h
+index 7146f65309..eefc369cec 100644
+--- a/dom/webgpu/Queue.h
++++ b/dom/webgpu/Queue.h
+@@ -6,6 +6,7 @@
+ #define GPU_Queue_H_
+ 
+ #include "ObjectModel.h"
++#include "mozilla/Span.h"
+ #include "mozilla/dom/WebGPUBindingFwd.h"
+ #include "mozilla/webgpu/WebGPUTypes.h"
+ #include "nsWrapperCache.h"
+@@ -51,11 +52,17 @@ class Queue final : public nsWrapperCache,
+                    const dom::LargeAllowSharedBufferSource& aData,
+                    uint64_t aDataOffset, const dom::Optional<uint64_t>& aSize,
+                    ErrorResult& aRv);
++  void WriteBufferSpan(const Buffer& aBuffer, uint64_t aBufferOffset,
++                       Span<const uint8_t> aData, ErrorResult& aRv);
+ 
+   void WriteTexture(const dom::GPUTexelCopyTextureInfo& aDestination,
+                     const dom::LargeAllowSharedBufferSource& aData,
+                     const dom::GPUTexelCopyBufferLayout& aDataLayout,
+                     const dom::GPUExtent3D& aSize, ErrorResult& aRv);
++  void WriteTextureSpan(const dom::GPUTexelCopyTextureInfo& aDestination,
++                        Span<const uint8_t> aData,
++                        const dom::GPUTexelCopyBufferLayout& aDataLayout,
++                        const dom::GPUExtent3D& aSize, ErrorResult& aRv);
+ 
+   void CopyExternalImageToTexture(
+       const dom::GPUCopyExternalImageSourceInfo& aSource,
+diff --git a/dom/webgpu/SupportedFeatures.h b/dom/webgpu/SupportedFeatures.h
+index f07821b195..dc91cbbbcd 100644
+--- a/dom/webgpu/SupportedFeatures.h
++++ b/dom/webgpu/SupportedFeatures.h
+@@ -28,6 +28,7 @@ class SupportedFeatures final : public nsWrapperCache, public ChildOf<Adapter> {
+   explicit SupportedFeatures(Adapter* const aParent);
+ 
+   void Add(dom::GPUFeatureName, ErrorResult&);
++  void AddNative(dom::GPUFeatureName aFeature) { mFeatures.insert(aFeature); }
+   const auto& Features() const { return mFeatures; }
+ 
+  private:
+diff --git a/dom/webgpu/ipc/WebGPUChild.cpp b/dom/webgpu/ipc/WebGPUChild.cpp
+index 12cc77eaf4..95f8f947de 100644
+--- a/dom/webgpu/ipc/WebGPUChild.cpp
++++ b/dom/webgpu/ipc/WebGPUChild.cpp
+@@ -73,6 +73,21 @@ void wgpu_child_resolve_request_adapter_promise(
+ 
+   MOZ_RELEASE_ASSERT(pending_promise.adapter_id == aAdapterId);
+ 
++  if (pending_promise.native_callback) {
++    RefPtr<Adapter> adapter;
++    if (aAdapterInfo != nullptr) {
++      auto info = std::make_shared<WGPUAdapterInformation>(*aAdapterInfo);
++      adapter = new Adapter(pending_promise.instance, c, info, /*aNative=*/true);
++    }
++    auto cb = std::move(pending_promise.native_callback);
++    NS_DispatchToCurrentThread(NS_NewRunnableFunction(
++        "webgpu::ResolveRequestAdapterNative",
++        [cb = std::move(cb), adapter = std::move(adapter)]() mutable {
++          cb(std::move(adapter));
++        }));
++    return;
++  }
++
+   if (aAdapterInfo == nullptr) {
+     promise::MaybeResolveWithNull(std::move(pending_promise.promise));
+   } else {
+@@ -92,6 +107,29 @@ void wgpu_child_resolve_request_device_promise(
+   MOZ_RELEASE_ASSERT(pending_promise.device_id == aDeviceId);
+   MOZ_RELEASE_ASSERT(pending_promise.queue_id == aQueueId);
+ 
++  if (pending_promise.native_callback) {
++    RefPtr<Device> device;
++    if (aError == nullptr) {
++      MOZ_RELEASE_ASSERT(aLimits);
++      RefPtr<SupportedLimits> limits =
++          new SupportedLimits(pending_promise.adapter, *aLimits);
++      device = new Device(pending_promise.adapter, pending_promise.device_id,
++                          pending_promise.queue_id, pending_promise.features,
++                          limits, pending_promise.adapter_info, nullptr);
++      device->SetLabel(pending_promise.label);
++    } else {
++      printf_stderr("[webgpu-doom-native] requestDevice error: %s\n",
++                    aError->message ? aError->message->get() : "(null)");
++    }
++    auto cb = std::move(pending_promise.native_callback);
++    NS_DispatchToCurrentThread(NS_NewRunnableFunction(
++        "webgpu::ResolveRequestDeviceNative",
++        [cb = std::move(cb), device = std::move(device)]() mutable {
++          cb(std::move(device));
++        }));
++    return;
++  }
++
+   if (aError == nullptr) {
+     MOZ_RELEASE_ASSERT(aLimits);
+     // Not `pending_promise.limits`: those are the limits we requested, which
+@@ -229,6 +267,14 @@ void wgpu_child_resolve_create_shader_module_promise(
+     messages.AppendElement(std::move(msg));
+   }
+ 
++  if (!pending_promise.promise) {
++    for (const auto& msg : messages) {
++      printf_stderr("[webgpu-doom-native] WGSL compilation message: %s\n",
++                    NS_ConvertUTF16toUTF8(msg.message).get());
++    }
++    return;
++  }
++
+   if (!messages.IsEmpty()) {
+     auto shader_module = pending_promise.shader_module;
+     reportCompilationMessagesToConsole(shader_module, std::cref(messages));
+@@ -362,6 +408,13 @@ void WebGPUChild::HandleUncapturedError(RawId aDeviceId,
+ 
+   // We don't want to spam the errors to the console indefinitely
+   if (device->CheckNewWarning(aMessage)) {
++    if (device->IsNative()) {
++      const auto& flatString = PromiseFlatCString(aMessage);
++      printf_stderr("[webgpu-doom-native] Uncaptured WebGPU error: %s\n",
++                    flatString.get());
++      return;
++    }
++
+     JsWarning(device->GetRelevantGlobal(), aMessage);
+ 
+     dom::GPUUncapturedErrorEventInit init;
+@@ -577,6 +630,13 @@ void WebGPUChild::ClearActorState() {
+   // Resolve the promise with null since the WebGPUChild has been destroyed.
+   {
+     for (auto& pending_promise : mPendingRequestAdapterPromises) {
++      if (pending_promise.native_callback) {
++        auto cb = std::move(pending_promise.native_callback);
++        NS_DispatchToCurrentThread(NS_NewRunnableFunction(
++            "webgpu::ClearRequestAdapterNative",
++            [cb = std::move(cb)]() mutable { cb(nullptr); }));
++        continue;
++      }
+       promise::MaybeResolveWithNull(std::move(pending_promise.promise));
+     }
+     mPendingRequestAdapterPromises.clear();
+@@ -585,6 +645,13 @@ void WebGPUChild::ClearActorState() {
+   // Pretend this worked but return a lost device, per spec.
+   {
+     for (auto& pending_promise : mPendingRequestDevicePromises) {
++      if (pending_promise.native_callback) {
++        auto cb = std::move(pending_promise.native_callback);
++        NS_DispatchToCurrentThread(NS_NewRunnableFunction(
++            "webgpu::ClearRequestDeviceNative",
++            [cb = std::move(cb)]() mutable { cb(nullptr); }));
++        continue;
++      }
+       RefPtr<Device> device =
+           new Device(pending_promise.adapter, pending_promise.device_id,
+                      pending_promise.queue_id, pending_promise.features,
+@@ -657,6 +724,9 @@ void WebGPUChild::ClearActorState() {
+   // Pretend this worked, per spec; see "Listen for timeline event".
+   {
+     for (auto& pending_promise : mPendingCreateShaderModulePromises) {
++      if (!pending_promise.promise) {
++        continue;
++      }
+       nsTArray<WebGPUCompilationMessage> messages;
+       RefPtr<CompilationInfo> infoObject(
+           new CompilationInfo(pending_promise.device));
+diff --git a/dom/webgpu/ipc/WebGPUChild.h b/dom/webgpu/ipc/WebGPUChild.h
+index 956eea3941..935ff9e26f 100644
+--- a/dom/webgpu/ipc/WebGPUChild.h
++++ b/dom/webgpu/ipc/WebGPUChild.h
+@@ -6,6 +6,7 @@
+ #define WEBGPU_CHILD_H_
+ 
+ #include <deque>
++#include <functional>
+ #include <unordered_map>
+ 
+ #include "mozilla/MozPromise.h"
+@@ -43,6 +44,7 @@ struct PendingRequestAdapterPromise {
+   RefPtr<dom::Promise> promise;
+   RefPtr<Instance> instance;
+   RawId adapter_id;
++  std::function<void(RefPtr<Adapter>)> native_callback = nullptr;
+ };
+ 
+ struct PendingRequestDevicePromise {
+@@ -55,6 +57,7 @@ struct PendingRequestDevicePromise {
+   RefPtr<SupportedLimits> limits;
+   RefPtr<AdapterInfo> adapter_info;
+   RefPtr<dom::Promise> lost_promise;
++  std::function<void(RefPtr<Device>)> native_callback = nullptr;
+ };
+ 
+ struct PendingPopErrorScopePromise {

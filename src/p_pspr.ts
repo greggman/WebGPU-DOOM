@@ -92,6 +92,11 @@ export function isWeaponAvailableInWad(
 const MELEERANGE = 64 * FRACUNIT;
 const MISSILERANGE = 32 * 64 * FRACUNIT;
 
+/** p_pspr.c A_Saw / A_BFGSpray: exact C integer divisions of ANG90 (0x40000000). */
+const SAW_TURN = (ANG90 / 20) | 0; // 53687091 — ANG90/20
+const SAW_SNAP = (ANG90 / 21) | 0; // 51130563 — ANG90/21
+const BFG_STEP = (ANG90 / 40) | 0; // 26843545 — ANG90/40
+
 /** The slope every hitscan weapon fires along. p_pspr.c shares it as a global. */
 let bulletSlope = 0;
 
@@ -343,7 +348,10 @@ export function A_Punch(player: PPlayer, _psp: PSprite): void {
   env.lineAttack(mo, angle, MELEERANGE, slope, damage);
 
   // Snap to face whatever you hit — and only play the punch thud on contact.
-  const t = autoAim ? env.lineTarget() : (env.lastShootTarget?.() ?? env.lineTarget());
+  // When auto-aim is OFF, aimLineAttack is skipped so global lineTarget may hold
+  // a stale target (e.g. from an enemy hitscan or prior shot); never coalesce a
+  // null lastShootTarget() miss back to lineTarget.
+  const t = autoAim ? env.lineTarget() : (env.lastShootTarget ? env.lastShootTarget() : null);
   if (t) {
     S_StartSound(mo, 'sfx_punch');
     mo.angle = R_PointToAngle2(mo.x, mo.y, t.x, t.y);
@@ -409,19 +417,24 @@ export function A_Saw(player: PPlayer, _psp: PSprite): void {
   const slope = autoAim ? env.aimLineAttack(mo, angle, MELEERANGE + 1, baseSlope) : baseSlope;
   env.lineAttack(mo, angle, MELEERANGE + 1, slope, damage);
 
-  const t = autoAim ? env.lineTarget() : (env.lastShootTarget?.() ?? env.lineTarget());
+  // When auto-aim is OFF, aimLineAttack is skipped so global lineTarget may hold
+  // a stale target (from an earlier auto-aim shot, attract demo, or an enemy's
+  // P_AimLineAttack). Never coalesce a null lastShootTarget() miss to lineTarget.
+  const t = autoAim ? env.lineTarget() : (env.lastShootTarget ? env.lastShootTarget() : null);
   if (!t) { S_StartSound(mo, 'sfx_sawful'); return; }
   S_StartSound(mo, 'sfx_sawhit');
 
   // Turn toward the target, but only part-way — that's the saw's pull.
+  // Uses exact C integer SAW_TURN (ANG90/20) and SAW_SNAP (ANG90/21) so unsigned
+  // 32-bit subtraction matches linuxdoom-1.10/p_pspr.c bit-for-bit.
   const targetAngle = R_PointToAngle2(mo.x, mo.y, t.x, t.y);
   const delta = (targetAngle - mo.angle) >>> 0;
   if (delta > ANG180) {
-    if (((delta | 0)) < -ANG90 / 20) mo.angle = (targetAngle + ANG90 / 21) >>> 0;
-    else mo.angle = (mo.angle - ANG90 / 20) >>> 0;
+    if ((delta | 0) < -SAW_TURN) mo.angle = (targetAngle + SAW_SNAP) >>> 0;
+    else mo.angle = (mo.angle - SAW_TURN) >>> 0;
   } else {
-    if (delta > ANG90 / 20) mo.angle = (targetAngle - ANG90 / 21) >>> 0;
-    else mo.angle = (mo.angle + ANG90 / 20) >>> 0;
+    if (delta > SAW_TURN) mo.angle = (targetAngle - SAW_SNAP) >>> 0;
+    else mo.angle = (mo.angle + SAW_TURN) >>> 0;
   }
   mo.flags |= MF.MF_JUSTATTACKED;
 }
@@ -465,7 +478,7 @@ export function A_BFGSpray(mo: PMobj): void {
   const baseSlope = player ? pitchToSlope(player.pitch) : 0;
 
   for (let i = 0; i < 40; i++) {
-    const an = (mo.angle - ANG90 / 2 + (ANG90 / 40) * i) >>> 0;
+    const an = (mo.angle - (ANG90 / 2) + BFG_STEP * i) >>> 0;
     let t: PMobj | null;
     if (autoAim) {
       // An aim trace with damage 0 — it only sets lineTarget.

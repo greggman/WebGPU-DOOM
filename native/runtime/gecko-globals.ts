@@ -2780,10 +2780,15 @@ class GeckoElement {
   spellcheck = false;
   selectionStart = 0;
   selectionEnd = 0;
+  files: any = null;
 
   constructor(handle: number, tag = '') {
     this._handle = handle;
     this._tag = tag ? tag.toUpperCase() : '';
+  }
+  get ownerDocument(): any { return document; }
+  get isConnected(): boolean {
+    return this._handle === document.body._handle || document.body.contains(this);
   }
   get tagName(): string {
     if (!this._tag) this._tag = cElementGetTagName(this._handle).toUpperCase();
@@ -2820,6 +2825,17 @@ class GeckoElement {
   set step(v: string) { cElementSetAttr(this._handle, 'step', '' + v); }
   get href(): string { return cElementGetAttr(this._handle, 'href') ?? ''; }
   set href(v: string) { cElementSetAttr(this._handle, 'href', '' + v); }
+  get accept(): string { return cElementGetAttr(this._handle, 'accept') ?? ''; }
+  set accept(v: string) { cElementSetAttr(this._handle, 'accept', '' + v); }
+  get placeholder(): string { return cElementGetAttr(this._handle, 'placeholder') ?? ''; }
+  set placeholder(v: string) { cElementSetAttr(this._handle, 'placeholder', '' + v); }
+  get autocomplete(): string { return cElementGetAttr(this._handle, 'autocomplete') ?? ''; }
+  set autocomplete(v: string) { cElementSetAttr(this._handle, 'autocomplete', '' + v); }
+  get maxLength(): number {
+    const s = cElementGetAttr(this._handle, 'maxlength');
+    return s ? (parseInt(s, 10) || -1) : -1;
+  }
+  set maxLength(v: number) { cElementSetAttr(this._handle, 'maxlength', '' + (v | 0)); }
   get hidden(): boolean { return cElementHasAttr(this._handle, 'hidden') !== 0; }
   set hidden(v: boolean) {
     if (v) cElementSetAttr(this._handle, 'hidden', '');
@@ -2861,6 +2877,9 @@ class GeckoElement {
   querySelector(selector: string): GeckoElement | null {
     return wrapElement(cElementQuerySelector(this._handle, selector));
   }
+  querySelectorAll(_selector: string): GeckoElement[] {
+    return [];
+  }
   closest(selector: string): GeckoElement | null {
     return wrapElement(cElementClosest(this._handle, selector));
   }
@@ -2869,6 +2888,8 @@ class GeckoElement {
     return cNodeContains(this._handle, other._handle) !== 0;
   }
   appendChild(child: GeckoElement): GeckoElement {
+    const oldParent = cNodeGetParent(child._handle);
+    if (oldParent > 0) cNodeRemoveChild(oldParent, child._handle);
     cNodeAppendChild(this._handle, child._handle);
     return child;
   }
@@ -2880,6 +2901,8 @@ class GeckoElement {
         const tn = wrapElement(cDocumentCreateTextNode(n), '#text');
         if (tn) cNodeAppendChild(this._handle, tn._handle);
       } else {
+        const oldParent = cNodeGetParent(n._handle);
+        if (oldParent > 0) cNodeRemoveChild(oldParent, n._handle);
         cNodeAppendChild(this._handle, n._handle);
       }
     }
@@ -2895,7 +2918,11 @@ class GeckoElement {
   replaceChildren(...nodes: GeckoElement[]): void {
     cNodeReplaceChildren(this._handle);
     for (let i = 0; i < nodes.length; i++) {
-      if (nodes[i]) cNodeAppendChild(this._handle, nodes[i]._handle);
+      const n = nodes[i];
+      if (!n) continue;
+      const oldParent = cNodeGetParent(n._handle);
+      if (oldParent > 0) cNodeRemoveChild(oldParent, n._handle);
+      cNodeAppendChild(this._handle, n._handle);
     }
   }
   remove(): void {
@@ -2912,16 +2939,22 @@ class GeckoElement {
     const height = cScratchD(5);
     return { left, top, right, bottom, width, height, x: left, y: top };
   }
+  getClientRects(): Array<{ left: number; top: number; right: number; bottom: number; width: number; height: number; x: number; y: number }> {
+    const r = this.getBoundingClientRect();
+    return (r.width > 0 || r.height > 0) ? [r] : [];
+  }
   focus(_opts?: any): void {
     cElementFocus(this._handle);
   }
   blur(): void {
     cElementBlur(this._handle);
   }
+  click(): void {}
   requestPointerLock(opts?: any): Promise<void> {
     cElementRequestPointerLock(this._handle, opts && opts.unadjustedMovement ? 1 : 0);
     return Promise.resolve();
   }
+  hasPointerCapture(_pointerId: number): boolean { return false; }
   setPointerCapture(_pointerId: number): void {}
   releasePointerCapture(_pointerId: number): void {}
   addEventListener(type: string, fn: any, options?: any): void {
@@ -3760,6 +3793,7 @@ export const document = {
   get pointerLockElement(): GeckoElement | null { return wrapElement(cDocumentGetPointerLockElement()); },
   exitPointerLock(): void { cDocumentExitPointerLock(); },
   createElement(tag: string): GeckoElement { return wrapElement(cDocumentCreateElement(tag), tag)!; },
+  createElementNS(_ns: string, tag: string): GeckoElement { return wrapElement(cDocumentCreateElement(tag), tag)!; },
   createTextNode(text: string): GeckoElement { return wrapElement(cDocumentCreateTextNode(text), '#text')!; },
   getElementById(id: string): GeckoElement | null { return wrapElement(cDocumentGetElementById(id)); },
   querySelector(selector: string): GeckoElement | null { return wrapElement(cDocumentQuerySelector(selector)); },
@@ -3768,6 +3802,7 @@ export const document = {
 };
 
 export const navigator = {
+  maxTouchPoints: 0,
   gpu: {
     getPreferredCanvasFormat(): string {
       return cWgpuGetPreferredCanvasFormat();
@@ -3893,6 +3928,37 @@ export class Stats {
   }
 }
 
+export function matchMedia(query: string): {
+  media: string;
+  matches: boolean;
+  addEventListener: (_type: string, _fn: any) => void;
+  removeEventListener: (_type: string, _fn: any) => void;
+  addListener: (_fn: any) => void;
+  removeListener: (_fn: any) => void;
+} {
+  const q = '' + query;
+  let matches = false;
+  if (q.indexOf('pointer: fine') >= 0 || q.indexOf('hover: hover') >= 0) {
+    matches = true;
+  } else if (q.indexOf('pointer: coarse') >= 0 || q.indexOf('hover: none') >= 0) {
+    matches = false;
+  } else {
+    cReadWindowInnerSize();
+    const w = cScratchD(0);
+    const h = cScratchD(1);
+    if (w > 0 && q.indexOf('max-width: 760px') >= 0 && w <= 760) matches = true;
+    if (h > 0 && q.indexOf('max-height: 500px') >= 0 && h <= 500) matches = true;
+  }
+  return {
+    media: q,
+    matches,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+  };
+}
+
 export const window: Record<string, any> = {
   document,
   navigator,
@@ -3923,6 +3989,7 @@ export const window: Record<string, any> = {
   GPUShaderStage,
   GPUMapMode,
   GPUColorWrite,
+  matchMedia,
   requestAnimationFrame,
   cancelAnimationFrame,
   setTimeout,
@@ -3979,6 +4046,7 @@ g.GPUTextureUsage = GPUTextureUsage;
 g.GPUShaderStage = GPUShaderStage;
 g.GPUMapMode = GPUMapMode;
 g.GPUColorWrite = GPUColorWrite;
+g.matchMedia = matchMedia;
 g.requestAnimationFrame = requestAnimationFrame;
 g.cancelAnimationFrame = cancelAnimationFrame;
 g.setTimeout = setTimeout;

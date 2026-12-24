@@ -2014,7 +2014,7 @@ body.touch-active #screen {
   background: #fff;
 }
 
-/* Shader attribution & docs links inside mobile Graphics tab */
+/* Shader source & docs links inside mobile Graphics tab */
 .mcfg-meta-card {
   margin-top: 12px;
   margin-bottom: 0;

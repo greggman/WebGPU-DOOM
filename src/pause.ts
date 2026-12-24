@@ -93,6 +93,7 @@ export class PauseController {
   readonly clock: SimClock;
   private toolbarPaused = false;
   private userPaused = false;
+  private webConfigOpen = false;
   private pointerLocked = false;
   private programmaticUnlock = false;
   private pointerLockMenuOpenedAt: number | null = null;
@@ -129,9 +130,21 @@ export class PauseController {
 
   isUserPaused(): boolean { return this.userPaused; }
 
-  /** True when simulation is paused by toolbar, open menu in play, or Pause key. */
+  /** Modal mobile web settings sheet: pauses active gameplay without showing M_PAUSE. */
+  setWebConfigOpen(open: boolean, nowMs?: number): { shouldExitPointerLock: boolean; shouldClearInput: boolean } {
+    if (this.webConfigOpen === open) {
+      return { shouldExitPointerLock: false, shouldClearInput: false };
+    }
+    this.webConfigOpen = open;
+    this.clock.freeze(nowMs);
+    return { shouldExitPointerLock: open, shouldClearInput: open };
+  }
+
+  isWebConfigOpen(): boolean { return this.webConfigOpen; }
+
+  /** True when simulation is paused by toolbar, open menu/web config in play, or Pause key. */
   isPaused(mode: GameMode, menuActive: boolean): boolean {
-    return this.toolbarPaused || (mode === 'play' && (menuActive || this.userPaused));
+    return this.toolbarPaused || (mode === 'play' && (menuActive || this.userPaused || this.webConfigOpen));
   }
 
   /** True when the fixed-step simulation loop must not advance this frame. */

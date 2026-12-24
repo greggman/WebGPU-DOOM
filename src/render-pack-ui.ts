@@ -197,7 +197,14 @@ export function wireRenderPackSelector(
   stopHost.addEventListener('mousedown', (e) => e.stopPropagation());
   stopHost.addEventListener('pointerdown', (e) => e.stopPropagation());
   stopHost.addEventListener('click', (e) => e.stopPropagation());
+  const isDockedInMobileSheet = (): boolean =>
+    typeof sel!.closest === 'function' && Boolean(sel!.closest('.mcfg-sheet'));
+
   sel.addEventListener('keydown', (e) => {
+    if (isDockedInMobileSheet()) {
+      if (e.key !== 'Escape') e.stopPropagation();
+      return;
+    }
     e.stopPropagation();
     if (e.key === 'Escape') {
       sel!.blur();
@@ -207,8 +214,10 @@ export function wireRenderPackSelector(
 
   sel.addEventListener('change', () => {
     const chosen = sel!.value;
-    sel!.blur();
-    canvas.focus();
+    if (!isDockedInMobileSheet()) {
+      sel!.blur();
+      canvas.focus();
+    }
     // A deliberate pack change always gets one fresh network attempt, even while the
     // breaker is still open from an earlier rate-limited switch (one request, not 1,700).
     assetGate.reset();

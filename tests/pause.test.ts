@@ -373,3 +373,47 @@ test('attract demos and title screens keep advancing behind the menu, while tool
   assert.equal(pause.toggleToolbarPause(t), false);
   assert.equal(pause.isPaused('play', false), false);
 });
+
+test('opening mobile web config sheet pauses active E1M1 combat and resumes cleanly without dt spike', () => {
+  const level = G_LoadLevel(wad, 'E1M1', 3);
+  const { player } = level;
+  let t = 1000;
+  const pause = new PauseController(t);
+
+  // Step active play first.
+  for (let i = 0; i < 6; i++) {
+    t += 30;
+    stepPlayFrame(pause, t, 'play', false, player);
+  }
+  const timeBefore = P_LevelTime();
+  assert.ok(timeBefore >= 5);
+
+  // Open mobile web config sheet -> pauses play without showing M_PAUSE banner.
+  const openFx = pause.setWebConfigOpen(true, t);
+  assert.equal(openFx.shouldClearInput, true);
+  assert.equal(openFx.shouldExitPointerLock, true);
+  assert.equal(pause.isWebConfigOpen(), true);
+  assert.equal(pause.isPaused('play', false), true);
+  assert.equal(pause.showPauseBanner('play', false), false);
+  // Attract demos and title screens keep cycling behind the sheet.
+  assert.equal(pause.isPaused('title', false), false);
+  assert.equal(pause.isPaused('attract', false), false);
+
+  // 10 seconds pass while configuring settings -> zero sim tics run.
+  for (let i = 0; i < 100; i++) {
+    t += 100;
+    assert.equal(stepPlayFrame(pause, t, 'play', false, player), 0);
+  }
+  assert.equal(P_LevelTime(), timeBefore);
+
+  // Close sheet -> returns straight to play with <= 1 tic on first frame (no catch-up spike).
+  const closeFx = pause.setWebConfigOpen(false, t);
+  assert.equal(closeFx.shouldClearInput, false);
+  assert.equal(pause.isWebConfigOpen(), false);
+  assert.equal(pause.isPaused('play', false), false);
+
+  t += 200;
+  const resumedTics = stepPlayFrame(pause, t, 'play', false, player);
+  assert.equal(resumedTics, 1, 'resuming from web config must clamp to <= 1 tic');
+  assert.equal(P_LevelTime(), timeBefore + 1);
+});

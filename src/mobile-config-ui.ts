@@ -1,6 +1,6 @@
-// Mobile-friendly web settings sheet & compact top-right trigger across all 4
-// WebGPU-DOOM entry pages (index.html, index-webgl2.html, index-postprocess.html,
-// index-postprocess-webgl2.html).
+// Mobile-friendly web settings sheet & compact top-right trigger on the unified
+// WebGPU-DOOM entry page (with graceful single-pane fallback for minimal/headless
+// test harnesses that omit #filter-panel).
 //
 // Design principles:
 // - Zero new "mobile" heuristic: activates iff TouchDetector reports touch mode
@@ -84,7 +84,7 @@ export function shouldUseMobileConfigLayout(
   return touchActive || compactViewport;
 }
 
-/** Allow-list safe external/relative URLs when mirroring shader attribution links. */
+/** Allow-list safe external/relative URLs when mirroring shader source & docs links. */
 export function isSafeLinkHref(href: string | null | undefined): boolean {
   if (!href) return false;
   const trimmed = href.trim();
@@ -196,8 +196,6 @@ export function wireMobileConfigUI(
   const filtersBtn = doc.querySelector<HTMLElement>('#filters-btn');
   const helpAnchor = doc.querySelector<HTMLAnchorElement>('#help');
   const srcAnchor = doc.querySelector<HTMLAnchorElement>('#src');
-  const authorAnchor = doc.querySelector<HTMLAnchorElement>('#author');
-  const licenseAnchor = doc.querySelector<HTMLAnchorElement>('#license');
 
   const hasFilters = Boolean(filterPanel);
 
@@ -332,7 +330,7 @@ export function wireMobileConfigUI(
   const filtersSlot = doc.createElement('div');
   filtersSlot.className = 'mcfg-filters-slot';
 
-  // Optional shader attribution & docs card on post-process pages
+  // Optional shader source & docs card on post-process pages
   const metaCard = doc.createElement('section');
   metaCard.className = 'mcfg-card mcfg-meta-card';
   metaCard.hidden = true;
@@ -409,12 +407,6 @@ export function wireMobileConfigUI(
     const links: Array<{ label: string; href: string }> = [];
     if (srcAnchor && isSafeLinkHref(srcAnchor.getAttribute('href'))) {
       links.push({ label: 'Shader Source', href: srcAnchor.getAttribute('href')! });
-    }
-    if (authorAnchor && authorAnchor.textContent?.trim() && isSafeLinkHref(authorAnchor.getAttribute('href'))) {
-      links.push({ label: `Author: ${authorAnchor.textContent.trim()}`, href: authorAnchor.getAttribute('href')! });
-    }
-    if (licenseAnchor && licenseAnchor.textContent?.trim() && isSafeLinkHref(licenseAnchor.getAttribute('href'))) {
-      links.push({ label: `License: ${licenseAnchor.textContent.trim()}`, href: licenseAnchor.getAttribute('href')! });
     }
     if (helpAnchor && isSafeLinkHref(helpAnchor.getAttribute('href'))) {
       links.push({ label: 'Shader Docs', href: helpAnchor.getAttribute('href')! });

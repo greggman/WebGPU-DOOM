@@ -515,7 +515,7 @@ describe('Mobile web config sheet docking, tabs, pause hooks, and desktop round-
     h.controlsUi.destroy();
   });
 
-  it('uses a single unified Settings view (no tabs) on plain pages (index.html / index-webgl2.html)', () => {
+  it('uses a single unified Settings view (no tabs) on minimal pages without #filter-panel', () => {
     const h = buildTestPage({ postProcess: false, touchActive: true, compactViewport: true });
     assert.equal(h.ui.isMobileMode(), true);
     assert.equal(h.doc.querySelector('#mcfg-tab-controls'), null, 'no redundant tab bar on plain pages');
@@ -615,6 +615,48 @@ describe('Mobile web config sheet docking, tabs, pause hooks, and desktop round-
     const resizeListeners = h.win.listeners.get('resize')!.length;
     h.ui.destroy();
     assert.equal(h.win.listeners.get('resize')!.length, resizeListeners - 1, 'destroy removes the resize listener');
+    h.controlsUi.destroy();
+  });
+
+  it('mobile Graphics meta card renders Shader Source and Shader Docs (?) links only, omitting any Author:/License: links', () => {
+    const h = buildTestPage({ postProcess: true, touchActive: true, compactViewport: true });
+    // Even if legacy #author / #license anchors existed on a custom page, mobile UI must not render them.
+    const legacyAuthor = h.doc.createElement('a');
+    legacyAuthor.id = 'author';
+    legacyAuthor.setAttribute('href', 'https://example.com/author');
+    legacyAuthor.textContent = 'Mattias';
+    const legacyLicense = h.doc.createElement('a');
+    legacyLicense.id = 'license';
+    legacyLicense.setAttribute('href', 'https://example.com/license');
+    legacyLicense.textContent = 'CC-BY-NC-SA';
+    h.toolbar.append(legacyAuthor, legacyLicense);
+
+    h.ui.open('graphics');
+    const metaCard = h.doc.querySelector('.mcfg-meta-card')!;
+    assert.equal(metaCard.hidden, false);
+    const links = metaCard.querySelectorAll('a');
+    assert.deepEqual(
+      links.map((a) => ({ text: a.textContent, href: a.href })),
+      [
+        { text: 'Shader Source', href: 'https://example.com/shader' },
+        { text: 'Shader Docs', href: 'https://github.com/greggman/WebGPU-DOOM/blob/main/docs/post-process-wgsl.md' },
+      ],
+    );
+    assert.ok(!/\bauthor:/i.test(metaCard.textContent), 'mobile meta card must not render Author:');
+    assert.ok(!/\blicense:/i.test(metaCard.textContent), 'mobile meta card must not render License:');
+
+    // When #src is cleared (e.g. built-in effect with no external source), only Shader Docs remains.
+    const srcAnchor = h.doc.querySelector('#src')!;
+    srcAnchor.href = '';
+    srcAnchor.attributes.delete('href');
+    h.ui.syncStatus();
+    const docsOnly = metaCard.querySelectorAll('a');
+    assert.deepEqual(
+      docsOnly.map((a) => a.textContent),
+      ['Shader Docs'],
+    );
+
+    h.ui.destroy();
     h.controlsUi.destroy();
   });
 });

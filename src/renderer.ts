@@ -47,8 +47,8 @@ export interface PostEffectInfo {
   hidden?: boolean;
 }
 
-/** Runtime control of the post-process filter (index-postprocess.html). Present
- *  only on a post-process-enabled backend; undefined otherwise. */
+/** Runtime control of the post-process filter. Present on post-process-enabled
+ *  backends (the unified index.html build); undefined otherwise. */
 export interface PostProcessControl {
   readonly effects: PostEffectInfo[];
   /** Shader language the editor edits: WGSL (WebGPU) or GLSL (WebGL2). */

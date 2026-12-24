@@ -1,10 +1,10 @@
 // Unified, validated localStorage persistence for every user preference.
 //
 // One module owns the storage core and the registry of every preference key so
-// the four entry pages (index.html, index-postprocess.html, index-webgl2.html,
-// index-postprocess-webgl2.html) share one source of truth with zero
-// conflicting keys. Each preference family keeps its own key so a write in one
-// family (or a corrupt value in one key) can never clobber another:
+// the unified entry page (index.html) and every subsystem share one source of
+// truth with zero conflicting keys. Each preference family keeps its own key so
+// a write in one family (or a corrupt value in one key) can never clobber
+// another:
 //
 //   webgpu-doom:options:v1        in-game Options: SFX/Music volume, Screen Size,
 //                                 Messages (F8), Detail (F5), Gamma (F11)   (options.ts)
@@ -19,9 +19,11 @@
 //   webgpu-doom:automap:v1        automap Follow Mode (F) and Grid (G)       (this file)
 //   webgpu-doom:touch:v1          touch controls mode (Auto/On/Off), opacity
 //                                 and left-handed layout                     (this file)
+//   webgpu-doom:renderer:v1       GPU renderer backend mode: auto | webgpu |
+//                                 webgl (#renderer-select)                   (this file)
 //
-// Precedence on page load is always: explicit URL query parameter (?pack=,
-// ?pp=, ?screen=, ?obj=, ?waterPbr=, ?touch=) > saved preference > built-in
+// Precedence on page load is always: explicit URL query parameter (?renderer=,
+// ?pack=, ?pp=, ?screen=, ?obj=, ?waterPbr=, ?touch=) > saved preference > built-in
 // default, and a URL parameter is never written back to storage — only an
 // explicit user interaction with a control persists its family.
 //
@@ -42,6 +44,7 @@ export const FILTER_STORAGE_KEY = 'webgpu-doom:filter-config:v1';
 export const WATER_PBR_STORAGE_KEY = 'webgpu-doom:water-pbr:v1';
 export const AUTOMAP_STORAGE_KEY = 'webgpu-doom:automap:v1';
 export const TOUCH_STORAGE_KEY = 'webgpu-doom:touch:v1';
+export const RENDERER_STORAGE_KEY = 'webgpu-doom:renderer:v1';
 
 /** Every localStorage key a user preference lives under (one per family). */
 export const PREFERENCE_KEYS = Object.freeze({
@@ -52,6 +55,7 @@ export const PREFERENCE_KEYS = Object.freeze({
   waterPbr: WATER_PBR_STORAGE_KEY,
   automap: AUTOMAP_STORAGE_KEY,
   touch: TOUCH_STORAGE_KEY,
+  renderer: RENDERER_STORAGE_KEY,
 } as const);
 
 export const ALL_PREFERENCE_KEYS: readonly string[] = Object.freeze(Object.values(PREFERENCE_KEYS));
@@ -400,6 +404,49 @@ export function saveTouchPrefs(
   storage: Pick<PreferenceStorage, 'setItem'> | null = getDefaultPreferenceStorage(),
 ): boolean {
   return writePreferenceJson(TOUCH_STORAGE_KEY, { v: 1, ...sanitizeTouchPrefs(prefs) }, storage);
+}
+
+// ---- Renderer backend mode (#renderer-select) ------------------------------
+
+export type RendererMode = 'auto' | 'webgpu' | 'webgl';
+
+export const DEFAULT_RENDERER_MODE: RendererMode = 'auto';
+export const RENDERER_MODES: readonly RendererMode[] = Object.freeze(['auto', 'webgpu', 'webgl']);
+
+/**
+ * Parse/validate a renderer mode token ('auto' | 'webgpu' | 'webgl',
+ * case-insensitive; accepts 'webgl2' as an alias for 'webgl').
+ * Returns null when the input is missing or invalid.
+ */
+export function parseRendererMode(raw: unknown): RendererMode | null {
+  const o = asRecord(raw);
+  const val = o ? o.mode : raw;
+  if (typeof val !== 'string') return null;
+  const normalized = val.trim().toLowerCase();
+  if (normalized === 'auto') return 'auto';
+  if (normalized === 'webgpu') return 'webgpu';
+  if (normalized === 'webgl' || normalized === 'webgl2') return 'webgl';
+  return null;
+}
+
+/** Validate a stored renderer mode; anything missing or malformed falls back to 'auto'. */
+export function sanitizeRendererMode(raw: unknown): RendererMode {
+  return parseRendererMode(raw) ?? DEFAULT_RENDERER_MODE;
+}
+
+export function loadRendererModePref(
+  storage: PreferenceReader | null = getDefaultPreferenceStorage(),
+): RendererMode {
+  return sanitizeRendererMode(readPreferenceJson(RENDERER_STORAGE_KEY, storage));
+}
+
+export function saveRendererModePref(
+  mode: RendererMode,
+  storage: Pick<PreferenceStorage, 'setItem'> | null = getDefaultPreferenceStorage(),
+): boolean {
+  const clean = parseRendererMode(mode);
+  if (clean === null) return false;
+  return writePreferenceJson(RENDERER_STORAGE_KEY, { v: 1, mode: clean }, storage);
 }
 
 // ---- Test helper -----------------------------------------------------------

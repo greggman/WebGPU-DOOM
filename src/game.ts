@@ -94,6 +94,7 @@ import { P_Ticker, P_LevelTime } from './p_ticker.js';
 import { updateAnimTranslation } from './p_anim.js';
 import { FRACUNIT } from './m_fixed.js';
 import { SPRITE_FLOATS, type Renderer } from './renderer.js';
+import type { RendererController } from './renderer-select.js';
 import { SID_WEAPON } from './spriteid.js';
 import { createRenderPackController, isChristmasRenderPack, renderPackRegistry, type RenderPack } from './render-packs.js';
 import { wireRenderPackSelector } from './render-pack-ui.js';
@@ -106,10 +107,19 @@ import {
   sanitizeHolidayGreeting,
 } from './christmas-greeting.js';
 
-declare let Stats: any;
-const stats = new Stats();
-stats.showPanel( 1 ); // 0: fps, 1: ms, 2: mb, 3+: custom
-document.body.appendChild( stats.dom );
+declare const Stats: (new () => {
+  begin(): void;
+  end(): number;
+  showPanel(id: number): void;
+  dom: HTMLElement;
+}) | undefined;
+const stats = typeof Stats === 'function'
+  ? new Stats()
+  : { begin() {}, end() { return 0; }, showPanel() {}, dom: null as HTMLElement | null };
+stats.showPanel(1); // 0: fps, 1: ms, 2: mb, 3+: custom
+if (stats.dom && typeof document !== 'undefined' && document.body) {
+  document.body.appendChild(stats.dom);
+}
 
 const cross = (a: number[], b: number[]): number[] =>
   [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
@@ -122,6 +132,8 @@ export interface RunGameOptions {
   wadInfo?: WadInfo;
   wadStore?: WadStore;
   reloadPage?: () => void;
+  /** Active GPU renderer controller (mode, backend, switch & reset hooks). */
+  renderer?: RendererController;
 }
 
 function scopeSaveStorage(base: SaveStorage, scopeKey: string): SaveStorage {
@@ -136,8 +148,8 @@ function scopeSaveStorage(base: SaveStorage, scopeKey: string): SaveStorage {
 
 /**
  * The backend-agnostic game: sim, input, menus, the whole loop. It renders
- * exclusively through the Renderer, so the WebGPU and WebGL2 entry points differ
- * only in which backend they hand it.
+ * exclusively through the Renderer, so the WebGPU and WebGL2 dynamic entry
+ * chunks differ only in which backend they hand it.
  */
 export async function runGame(
   canvas: HTMLCanvasElement,
@@ -278,7 +290,7 @@ export async function runGame(
   const devParams = new URLSearchParams(location.search);
   const devMagenta = devParams.has('magenta');
   const devPlayerPos = devParams.has('playerpos'); // overlay live X/Y/angle
-  if (devParams.has('dev') && devParams.has('nostats')) {
+  if (devParams.has('dev') && devParams.has('nostats') && stats.dom) {
     stats.dom.style.display = 'none';
   }
   let devFrozen = false; // when a dev warp holds the player still for a screenshot
@@ -755,6 +767,9 @@ export async function runGame(
       // resurrect the old settings.
       persistControls();
       persistTouchPrefs();
+      if (opts.renderer && (opts.renderer.getMode() !== 'auto' || opts.renderer.isFromUrl())) {
+        void opts.renderer.resetToAuto().then(() => controlsUi?.sync());
+      }
     },
     touch: {
       getState: () => ({ ...touchPrefs }),
@@ -779,6 +794,7 @@ export async function runGame(
         persistTouchPrefs();
       },
     },
+    renderer: opts.renderer,
   }, {
     onSync: (custom) => {
       controlsCustomized = custom;
@@ -1816,6 +1832,15 @@ export async function runGame(
         : (renderPacks.activePack.materials?.liquidPbr ?? false);
     },
     registerRenderPack(pack: RenderPack): void { renderPackRegistry.register(pack); },
+    getRendererBackend(): 'webgpu' | 'webgl' {
+      return opts.renderer?.getActiveBackend() ?? (renderer.clipZeroToOne ? 'webgpu' : 'webgl');
+    },
+    getRendererMode(): 'auto' | 'webgpu' | 'webgl' {
+      return opts.renderer?.getMode() ?? 'auto';
+    },
+    isRendererFromUrl(): boolean {
+      return opts.renderer?.isFromUrl() ?? false;
+    },
   };
 
   if (devParams.has('dev')) {
@@ -2092,6 +2117,11 @@ export async function runGame(
             activeTab: mobileConfigUi?.getActiveTab() ?? 'controls',
             paused: pause.isPaused(mode, menu.active),
             webConfigPaused: pause.isWebConfigOpen(),
+          },
+          renderer: {
+            mode: opts.renderer?.getMode() ?? 'auto',
+            backend: opts.renderer?.getActiveBackend() ?? (renderer.clipZeroToOne ? 'webgpu' : 'webgl'),
+            fromUrl: opts.renderer?.isFromUrl() ?? false,
           },
           crosshairDrawn: shouldDrawCrosshair({
             enabled: crosshairEnabled,

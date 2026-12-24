@@ -671,7 +671,7 @@ async function withPageGlobals<T>(fn: () => T | Promise<T>): Promise<T> {
 }
 
 function plainToolbarPage(withControlsButton = true) {
-  // index.html / index-webgl2.html: <div id=toolbar> title, spacer, Controls ▾ </div> + canvas
+  // Minimal toolbar page: <div id=toolbar> title, spacer, Controls ▾ </div> + canvas
   const doc = new FakeDoc();
   const toolbar = doc.createElement('div');
   toolbar.id = 'toolbar';
@@ -697,7 +697,7 @@ function plainToolbarPage(withControlsButton = true) {
   return { doc, toolbar, spacer, controls, canvas };
 }
 
-test('wireRenderPackSelector joins #toolbar right before the Controls button instead of floating over it (index.html / index-webgl2.html)', async () => {
+test('wireRenderPackSelector joins #toolbar right before the Controls button instead of floating over it', async () => {
   await withPageGlobals(() => {
     const { doc, toolbar, spacer, controls, canvas } = plainToolbarPage();
     const packs = fakePackControl();

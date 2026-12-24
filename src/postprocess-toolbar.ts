@@ -1,5 +1,5 @@
 // Shared wiring for the post-process toolbar and expanded per-object filter
-// panel (index-postprocess.html and index-postprocess-webgl2.html).
+// panel on the unified index.html page (works identically on WebGPU & WebGL2).
 //
 // Clearly separates:
 //   1. Screen Effect (whole-viewport post-processing: CRT, VHS, DOF, etc.)
@@ -11,7 +11,7 @@
 //      localStorage)
 //
 // Persists filter preferences in localStorage (overridden by URL params
-// ?pp=<name> or ?screen=...&obj=...) and keeps src/author/license attribution
+// ?pp=<name> or ?screen=...&obj=...) and keeps the shader source link (src)
 // and cursor iMouse in sync. Only an explicit user interaction writes to
 // storage, and each control writes only its own family (filters vs. Water
 // PBR), so a URL-driven page load or a Render-Pack-driven Water PBR flip can
@@ -38,6 +38,8 @@ function setLink(el: HTMLAnchorElement, href: string | undefined, text: string):
   el.textContent = href ? text : '';
   el.href = href ?? '';
   el.style.display = href ? '' : 'none';
+  const wrap = el.closest<HTMLElement>('.c-info');
+  if (wrap) wrap.hidden = !href;
 }
 
 function populateSelect(
@@ -246,9 +248,7 @@ export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProces
   const filtersBtn = document.querySelector<HTMLButtonElement>('#filters-btn');
   const filtersBadge = document.querySelector<HTMLElement>('#filters-badge');
   const panelRoot = document.querySelector<HTMLElement>('#filter-panel');
-  const srcEl = document.querySelector<HTMLAnchorElement>('#src')!;
-  const authorEl = document.querySelector<HTMLAnchorElement>('#author')!;
-  const licenseEl = document.querySelector<HTMLAnchorElement>('#license')!;
+  const srcEl = document.querySelector<HTMLAnchorElement>('#src');
 
   const byName = new Map<string, PostEffectInfo>();
   for (const info of pp.effects) byName.set(info.name, info);
@@ -271,9 +271,9 @@ export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProces
 
   function showMeta(name: string): void {
     const info = byName.get(name);
-    setLink(srcEl, info?.src, 'src');
-    setLink(authorEl, info?.authorUrl ?? (info?.author ? '#' : undefined), info?.author ?? '');
-    setLink(licenseEl, info?.licenseUrl ?? (info?.license ? '#' : undefined), info?.license ?? '');
+    if (srcEl) setLink(srcEl, info?.src, 'src');
+    const sep = document.querySelector<HTMLElement>('#info-sep');
+    if (sep) sep.hidden = !info?.src;
   }
 
   function setSelectValue(sel: HTMLSelectElement | null, value: string): void {

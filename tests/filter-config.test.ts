@@ -1,8 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 
 import { EFFECTS } from '../src/effects/index.js';
-import type { PostEffectInfo } from '../src/renderer.js';
+import type { PostEffectInfo, PostProcessControl } from '../src/renderer.js';
+import { wirePostProcessToolbar } from '../src/postprocess-toolbar.js';
 import {
   SURF_FLOOR, SURF_CEILING, SURF_WALL_SOLID, SURF_LIQUID_BIT,
   SPC_DAMAGE, SPC_DOOR, SPC_SWITCH,
@@ -411,5 +414,177 @@ describe('render pass planner (planFilterPasses)', () => {
     assert.equal(customAll.length, 1);
     assert.equal(customAll[0].effect, CUSTOM_EFFECT);
     assert.equal(customAll[0].categoryMask, CATEGORY_MASK_ALL);
+  });
+});
+
+describe('post-process toolbar UI (no author:/license: elements, ? GitHub button intact)', () => {
+  it('index.html omits author: and license: toolbar elements while keeping #help (?) GitHub button', () => {
+    const html = readFileSync(resolve(process.cwd(), 'index.html'), 'utf8');
+    assert.ok(!/id=["'](?:info-author|info-license|author|license)["']/i.test(html), 'index.html must not contain author/license elements');
+    assert.ok(!/\bauthor:/i.test(html), 'index.html must not render "author:" text');
+    assert.ok(!/\blicense:/i.test(html), 'index.html must not render "license:" text');
+    assert.match(
+      html,
+      /<a\b[^>]*id=["']help["'][^>]*href=["']https:\/\/github\.com\/greggman\/WebGPU-DOOM\/[^"']+["'][^>]*>\?<\/a>/,
+      'index.html must keep the ? GitHub docs link (#help)',
+    );
+  });
+
+  it('wirePostProcessToolbar shows #info-sep/#info-src only when an effect has src, hides sep for author/license-only effects, and leaves ? intact', () => {
+    class StubEl {
+      id = '';
+      className = '';
+      dataset: Record<string, string> = {};
+      style: Record<string, string> = {};
+      attrs = new Map<string, string>();
+      children: StubEl[] = [];
+      parentNode: StubEl | null = null;
+      listeners = new Map<string, Array<(e: unknown) => void>>();
+      hidden = false;
+      disabled = false;
+      checked = false;
+      type = '';
+      value = '';
+      href = '';
+      htmlFor = '';
+      textContent = '';
+      classList = {
+        set: new Set<string>(),
+        toggle(tok: string, force?: boolean) {
+          const on = force === undefined ? !this.set.has(tok) : force;
+          if (on) this.set.add(tok);
+          else this.set.delete(tok);
+          return on;
+        },
+        contains(tok: string) { return this.set.has(tok); },
+      };
+      constructor(public tagName: string) { this.tagName = tagName.toUpperCase(); }
+      get options(): StubEl[] { return this.children.filter((c) => c.tagName === 'OPTION'); }
+      appendChild(c: StubEl): StubEl { c.parentNode = this; this.children.push(c); return c; }
+      append(...nodes: StubEl[]): void { for (const n of nodes) this.appendChild(n); }
+      replaceChildren(...nodes: StubEl[]): void { this.children = []; for (const n of nodes) this.appendChild(n); }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, v); if (k === 'id') this.id = v; }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      addEventListener(type: string, fn: (e: unknown) => void): void {
+        const arr = this.listeners.get(type) ?? [];
+        arr.push(fn);
+        this.listeners.set(type, arr);
+      }
+      dispatch(type: string): void {
+        for (const fn of [...(this.listeners.get(type) ?? [])]) fn({ target: this, stopPropagation() {} });
+      }
+      matches(sel: string): boolean {
+        if (sel.startsWith('#')) return this.id === sel.slice(1);
+        if (sel.startsWith('.')) return this.className.split(/\s+/).includes(sel.slice(1));
+        return this.tagName === sel.toUpperCase();
+      }
+      closest(sel: string): StubEl | null {
+        for (let cur: StubEl | null = this; cur; cur = cur.parentNode) {
+          if (cur.matches(sel)) return cur;
+        }
+        return null;
+      }
+      querySelector(sel: string): StubEl | null {
+        for (const c of this.children) {
+          if (c.matches(sel)) return c;
+          const deep = c.querySelector(sel);
+          if (deep) return deep;
+        }
+        return null;
+      }
+      focus(): void {}
+      getBoundingClientRect() { return { left: 0, top: 0, width: 320, height: 200 }; }
+    }
+
+    const root = new StubEl('body');
+    const toolbar = new StubEl('div'); toolbar.id = 'toolbar';
+    const screenSel = new StubEl('select'); screenSel.id = 'pp-screen';
+    const surfaceSel = new StubEl('select'); surfaceSel.id = 'pp';
+    const infoSep = new StubEl('span'); infoSep.id = 'info-sep'; infoSep.className = 'c-info sep'; infoSep.hidden = true; infoSep.textContent = '|';
+    const infoSrc = new StubEl('span'); infoSrc.id = 'info-src'; infoSrc.className = 'c-info'; infoSrc.hidden = true;
+    const srcEl = new StubEl('a'); srcEl.id = 'src';
+    infoSrc.appendChild(srcEl);
+    const helpEl = new StubEl('a'); helpEl.id = 'help'; helpEl.className = 'c-help';
+    helpEl.href = 'https://github.com/greggman/WebGPU-DOOM/blob/main/docs/post-process-wgsl.md';
+    helpEl.textContent = '?';
+    toolbar.append(screenSel, surfaceSel, infoSep, infoSrc, helpEl);
+    const canvas = new StubEl('canvas'); canvas.id = 'screen';
+    root.append(toolbar, canvas);
+
+    const g = globalThis as Record<string, unknown>;
+    const prev = {
+      document: g.document,
+      window: g.window,
+      location: g.location,
+      history: g.history,
+      CustomEvent: g.CustomEvent,
+    };
+
+    try {
+      g.document = {
+        createElement: (tag: string) => new StubEl(tag),
+        querySelector: (sel: string) => root.querySelector(sel),
+      };
+      g.window = { devicePixelRatio: 1, dispatchEvent() {} };
+      g.location = { search: '', pathname: '/index.html', hash: '' };
+      g.history = { replaceState() {} };
+      g.CustomEvent = class { constructor(public type: string, public init?: unknown) {} };
+
+      let cfg = createDefaultFilterConfig();
+      let waterPbr = false;
+      const pp: PostProcessControl = {
+        effects: EFFECT_INFOS,
+        language: 'wgsl',
+        current: () => primaryEffectName(cfg),
+        setEffect: (name) => { cfg = applySingleEffect(name, EFFECT_INFOS); },
+        getFilterConfig: () => cfg,
+        setFilterConfig: (next) => { cfg = next; },
+        setScreenEffect: (name) => { cfg = setScreenFilter(cfg, name, EFFECT_INFOS); },
+        setObjectEffect: (cat, name) => { cfg = setObjectFilter(cfg, cat, name, EFFECT_INFOS); },
+        setAllObjectEffects: (name) => { cfg = applyAllObjectsFilter(cfg, name, EFFECT_INFOS); },
+        resetFilters: () => { cfg = createDefaultFilterConfig(); },
+        isWaterPbrEnabled: () => waterPbr,
+        setWaterPbrEnabled: (on) => { waterPbr = on; },
+        setMouse() {},
+        setCamera() {},
+        sourceOf: () => '',
+        setCustomSource: async () => [],
+      };
+
+      wirePostProcessToolbar(canvas as unknown as HTMLCanvasElement, pp);
+
+      // Default 'none': sep + src hidden, ? help button intact.
+      assert.equal(infoSep.hidden, true);
+      assert.equal(infoSrc.hidden, true);
+      assert.equal(helpEl.textContent, '?');
+      assert.equal(helpEl.hidden, false);
+
+      // Built-in effect ('crt': author='Claude', license='MIT', NO src):
+      // #info-sep must stay hidden so no orphaned '|' separator appears.
+      screenSel.value = 'crt';
+      screenSel.dispatch('change');
+      assert.equal(infoSep.hidden, true, 'no orphaned | separator for author/license-only effects');
+      assert.equal(infoSrc.hidden, true);
+      assert.equal(root.querySelector('#info-author'), null);
+      assert.equal(root.querySelector('#info-license'), null);
+      assert.equal(helpEl.textContent, '?');
+
+      // Third-party effect ('MattiasCRT': has src + author + license):
+      // shows #info-sep and #info-src link only, no author/license UI, ? intact.
+      screenSel.value = 'MattiasCRT';
+      screenSel.dispatch('change');
+      assert.equal(infoSep.hidden, false);
+      assert.equal(infoSrc.hidden, false);
+      assert.equal(srcEl.href, 'https://www.shadertoy.com/view/Ms23DR');
+      assert.equal(srcEl.textContent, 'src');
+      assert.equal(helpEl.textContent, '?');
+      assert.ok(helpEl.href.startsWith('https://github.com/greggman/WebGPU-DOOM/'));
+    } finally {
+      g.document = prev.document;
+      g.window = prev.window;
+      g.location = prev.location;
+      g.history = prev.history;
+      g.CustomEvent = prev.CustomEvent;
+    }
   });
 });

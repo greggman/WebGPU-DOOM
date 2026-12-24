@@ -17,19 +17,31 @@ body { display: flex; flex-direction: column; }
 
 #toolbar {
   flex: 0 0 auto; width: 100%; box-sizing: border-box;
-  display: flex; gap: 1em; align-items: center; flex-wrap: nowrap;
-  font: 13px/1.4 monospace; background: #000; color: #fff; padding: 6px 12px;
+  display: flex; gap: 0.35em 0.5em; align-items: center; flex-wrap: wrap;
+  font: 12px/1.4 monospace; background: #000; color: #fff; padding: 5px 8px;
   border-bottom: 1px solid #222;
 }
+#toolbar [hidden] { display: none; }
 #toolbar select, #toolbar button {
-  font: inherit; color: #fff; background: #333; border: 0; padding: 4px 8px; border-radius: 3px; cursor: pointer;
+  font: inherit; color: #fff; background: #333; border: 0; padding: 3px 6px; border-radius: 3px; cursor: pointer;
+}
+#toolbar #pp-screen, #toolbar #pp { max-width: 108px; }
+#toolbar #render-pack { max-width: 145px; }
+#toolbar #renderer-select { max-width: 126px; }
+body.renderer-unavailable #toolbar .c-filter,
+body.renderer-unavailable #toolbar .c-pack,
+body.renderer-unavailable #toolbar .c-info,
+body.renderer-unavailable #toolbar .c-wad,
+body.renderer-unavailable #toolbar .c-controls,
+body.renderer-unavailable #toolbar .c-edit {
+  display: none;
 }
 #toolbar select:hover, #toolbar button:hover { background: #444; }
 #toolbar a { color: #08f; text-decoration: none; }
 #toolbar a:hover { text-decoration: underline; }
 #toolbar .sep { opacity: 0.5; }
-#toolbar .spacer { flex: 1; }
-#toolbar .c-filter { white-space: nowrap; }
+#toolbar .spacer { flex: 1; min-width: 0; }
+#toolbar .c-filter, #toolbar .c-info { white-space: nowrap; }
 #toolbar #help {
   display: inline-flex; align-items: center; justify-content: center;
   width: 22px; height: 22px; padding: 0; border-radius: 50%;
@@ -465,7 +477,7 @@ body.config-open .mcfg-trigger-wrap {
 }
 
 /* Render Pack selector (Retro, Retro Upscale, ...) */
-#toolbar .c-pack { display: inline-flex; align-items: center; gap: 6px; }
+#toolbar .c-pack { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 #toolbar #render-pack[data-pack]:not([data-pack="retro"]) { background: #1f5c30; }
 #toolbar #render-pack[data-state="loading"] { background: #1f6feb; }
 #toolbar #render-pack[data-state="error"] { background: #8b2635; }
@@ -1156,7 +1168,8 @@ body.touch-active #screen {
     bottom: max(14px, var(--th-safe-bottom));
     gap: 10px;
   }
-=======
+}
+
 /* Bring-Your-Own-WAD toolbar pill, popover, and drag-and-drop overlay */
 #toolbar .c-wad {
   display: inline-flex;
@@ -1883,6 +1896,14 @@ body.touch-active #screen {
   border-radius: 8px;
   touch-action: manipulation;
 }
+.mcfg-sheet .ctrl-select {
+  min-height: 44px;
+  font: 600 15px/1.25 system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border-width: 1.5px;
+  touch-action: manipulation;
+}
 
 /* Thumb-friendly Graphical Filters selects & Liquid Realtime PBR toggle */
 .mcfg-sheet .fx-group {
@@ -1993,7 +2014,7 @@ body.touch-active #screen {
   background: #fff;
 }
 
-/* Shader attribution & docs links inside mobile Graphics tab */
+/* Shader source & docs links inside mobile Graphics tab */
 .mcfg-meta-card {
   margin-top: 12px;
   margin-bottom: 0;
@@ -2058,4 +2079,93 @@ body.touch-active #screen {
   .mcfg-sheet .fx-select {
     width: 100%;
   }
+}
+
+/* Renderer backend selector (Auto / WebGPU / WebGL) */
+#toolbar .c-renderer { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+#toolbar #renderer-select[data-mode="webgpu"] { background: #1d4e7a; }
+#toolbar #renderer-select[data-mode="webgl"] { background: #5a3c1a; }
+
+.ctrl-select-row { cursor: default; }
+.ctrl-select {
+  flex: 0 0 auto;
+  font: inherit;
+  font-size: 11px;
+  color: #fff;
+  background: #2b2b2b;
+  border: 1px solid #444;
+  border-radius: 3px;
+  padding: 3px 6px;
+  cursor: pointer;
+}
+.ctrl-select:hover { background: #363636; border-color: #666; }
+.ctrl-select:focus { outline: 1px solid #08f; border-color: #08f; }
+.ctrl-select[data-mode="webgpu"] { background: #1d4e7a; border-color: #39f; }
+.ctrl-select[data-mode="webgl"] { background: #5a3c1a; border-color: #c77d2b; }
+
+/* Renderer unavailable recovery overlay & boot error display */
+.renderer-fallback {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  background: #111;
+  color: #ddd;
+  font: 15px/1.5 system-ui, -apple-system, sans-serif;
+  padding: max(1.5rem, var(--safe-top)) max(1.5rem, var(--safe-right)) max(1.5rem, var(--safe-bottom)) max(1.5rem, var(--safe-left));
+  text-align: center;
+}
+.renderer-fallback-card {
+  max-width: 34rem;
+  background: #191b20;
+  border: 1px solid #333;
+  border-radius: 8px;
+  padding: 1.5rem 1.75rem;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.7);
+}
+.renderer-fallback-title {
+  font-size: 1.35rem;
+  margin: 0 0 0.7rem;
+  color: #fff;
+}
+.renderer-fallback-msg {
+  margin: 0 0 1.25rem;
+  color: #c8cdd4;
+}
+.renderer-fallback-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  justify-content: center;
+}
+.renderer-fallback-btn {
+  font: inherit;
+  font-weight: 600;
+  min-height: 44px;
+  padding: 0.55rem 1.1rem;
+  border-radius: 6px;
+  border: 1px solid #4a505c;
+  background: #2b303a;
+  color: #eee;
+  cursor: pointer;
+}
+.renderer-fallback-btn:hover { background: #383e4b; border-color: #667084; }
+.renderer-fallback-btn.is-primary {
+  background: #2b5ce0;
+  border-color: #4c7dff;
+  color: #fff;
+}
+.renderer-fallback-btn.is-primary:hover { background: #3b6df0; }
+.renderer-boot-error {
+  margin: 0;
+  padding: 1rem;
+  color: #f66;
+  background: #111;
+  font: 13px/1.5 monospace;
+  white-space: pre-wrap;
+  overflow: auto;
+  flex: 1 1 auto;
 }

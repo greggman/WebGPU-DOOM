@@ -1,7 +1,7 @@
 // Shown when WebGPU can't initialise — no `navigator.gpu`, no adapter, null
 // canvas context, or `requestDevice` rejected. Points the visitor at the WebGL2
-// build, which runs the same game without WebGPU. Used by the two WebGPU entry
-// points (main.ts, main-postprocess.ts); the WebGL2 pages need no such fallback.
+// build, which runs the same game without WebGPU. Used by the base WebGPU entry
+// point (main.ts); index.html picks a build up front instead (main-auto.ts).
 
 /** True when `err` looks like a WebGPU-availability failure (vs. a real bug). */
 export function isWebGPUUnavailable(err: unknown): boolean {

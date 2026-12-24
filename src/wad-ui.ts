@@ -1,6 +1,5 @@
 // Bring-Your-Own-WAD toolbar control, popover dialog, and viewport drag-and-drop
-// across all 4 WebGPU-DOOM entry pages (index.html, index-postprocess.html,
-// index-webgl2.html, index-postprocess-webgl2.html).
+// for the post-process pages (index.html, index-postprocess-webgl2.html).
 //
 // Lets players drop or pick their own legally owned Ultimate DOOM (DOOM.WAD),
 // Registered DOOM, Freedoom: Phase 1, or .wad PWAD files (persisted locally in

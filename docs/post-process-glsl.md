@@ -6,7 +6,7 @@ linear depth — then runs a full-screen **GLSL** filter over it before the scre
 melt. Click **edit** in the toolbar to open the live editor; your shader
 recompiles as you type, with errors shown inline and in the panel below.
 
-The WebGPU page (`index-postprocess.html`) is the same, but you write **WGSL** —
+The WebGPU page (`index.html`) is the same, but you write **WGSL** —
 see [post-process-wgsl.md](post-process-wgsl.md).
 
 The filter is GLSL ES 3.00 with `#define texture2D texture`, so shaders written in

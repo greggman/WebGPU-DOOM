@@ -1,4 +1,4 @@
-// Plain WebGPU entry point (index.html -> dist/doom.js), built with `import.meta.LITE`
+// Plain WebGPU entry point (index-base.html -> dist/doom.js), built with `import.meta.LITE`
 // so it stays small: vanilla DOOM on the bundled shareware WAD, none of the extras
 // (see build-flags.d.ts). main-postprocess.ts is the full-featured WebGPU page.
 //

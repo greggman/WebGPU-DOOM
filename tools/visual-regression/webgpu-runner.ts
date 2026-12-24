@@ -239,7 +239,7 @@ export class WebGpuDoomSession {
       const pageErrors: string[] = [];
       page.on('pageerror', (err) => pageErrors.push(err.message));
 
-      const htmlFile = backend === 'webgl2' ? 'index-webgl2.html' : 'index.html';
+      const htmlFile = backend === 'webgl2' ? 'index-webgl2.html' : 'index-base.html';
       const url = `${baseUrl}/${htmlFile}?dev&nostats&pack=retro`;
       await page.goto(url, { waitUntil: 'domcontentloaded' });
 

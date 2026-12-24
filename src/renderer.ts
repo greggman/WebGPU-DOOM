@@ -47,7 +47,7 @@ export interface PostEffectInfo {
   hidden?: boolean;
 }
 
-/** Runtime control of the post-process filter (index-postprocess.html). Present
+/** Runtime control of the post-process filter (index.html). Present
  *  only on a post-process-enabled backend; undefined otherwise. */
 export interface PostProcessControl {
   readonly effects: PostEffectInfo[];

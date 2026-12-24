@@ -1,5 +1,5 @@
 // Shared wiring for the post-process toolbar and expanded per-object filter
-// panel (index-postprocess.html and index-postprocess-webgl2.html).
+// panel (index.html and index-postprocess-webgl2.html).
 //
 // Clearly separates:
 //   1. Screen Effect (whole-viewport post-processing: CRT, VHS, DOF, etc.)

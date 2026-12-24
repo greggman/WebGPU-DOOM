@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>WebGPU Doom — Base</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="stage">
+  <canvas id="screen" tabindex="0"></canvas>
+</div>
+<script type="module">
+import Stats from './stats.module.js';
+window.Stats = Stats;
+</script>
+<script type="module" src="./dist/doom.js"></script>
+</body>
+</html>

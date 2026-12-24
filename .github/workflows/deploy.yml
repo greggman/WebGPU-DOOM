@@ -44,6 +44,7 @@ jobs:
         run: |
           mkdir -p _site
           cp index.html \
+             index-base.html \
              index-webgl2.html \
              index-postprocess.html \
              index-postprocess-webgl2.html \

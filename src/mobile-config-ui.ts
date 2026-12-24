@@ -1,6 +1,5 @@
-// Mobile-friendly web settings sheet & compact top-right trigger across all 4
-// WebGPU-DOOM entry pages (index.html, index-webgl2.html, index-postprocess.html,
-// index-postprocess-webgl2.html).
+// Mobile-friendly web settings sheet & compact top-right trigger for the
+// post-process pages (index.html, index-postprocess-webgl2.html).
 //
 // Design principles:
 // - Zero new "mobile" heuristic: activates iff TouchDetector reports touch mode

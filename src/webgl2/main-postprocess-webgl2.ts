@@ -1,4 +1,5 @@
-// WebGL2 + post-processing entry (index-postprocess-webgl2.html). The WebGL2 twin
+// WebGL2 + post-processing entry (index-postprocess-webgl2.html, and index.html when
+// WebGPU isn't available: main-auto.ts loads this bundle). The WebGL2 twin
 // of main-postprocess.ts: same shared game loop and toolbar, GLSL effects.
 
 import { loadInitialWad } from '../wad-store.js';

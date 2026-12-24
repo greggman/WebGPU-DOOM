@@ -53,7 +53,7 @@ const webgl2Opts = {
   logLevel: 'info',
 };
 
-// WebGPU with the post-process G-buffer + filter (index-postprocess.html).
+// WebGPU with the post-process G-buffer + filter (index.html).
 const postprocessOpts = {
   entryPoints: ['src/main-postprocess.ts'],
   bundle: true,
@@ -64,7 +64,8 @@ const postprocessOpts = {
   logLevel: 'info',
 };
 
-// WebGL2 with the post-process G-buffer + filter (index-postprocess-webgl2.html).
+// WebGL2 with the post-process G-buffer + filter (index-postprocess-webgl2.html, and
+// index.html when WebGPU isn't available).
 const postprocessWebgl2Opts = {
   entryPoints: ['src/webgl2/main-postprocess-webgl2.ts'],
   bundle: true,
@@ -75,21 +76,35 @@ const postprocessWebgl2Opts = {
   logLevel: 'info',
 };
 
+// The tiny loader of index.html: tests for WebGPU, then loads one of the two
+// post-process bundles above.
+const autoOpts = {
+  entryPoints: ['src/main-auto.ts'],
+  bundle: true,
+  format: 'esm',
+  target: 'es2022',
+  outfile: 'dist/doom-auto.js',
+  sourcemap: true,
+  logLevel: 'info',
+};
+
 const arg = process.argv[2];
 
 if (arg === '--watch') {
-  for (const o of [opts, workletOpts, webgl2Opts, postprocessOpts, postprocessWebgl2Opts]) await (await esbuild.context(o)).watch();
+  for (const o of [opts, workletOpts, webgl2Opts, postprocessOpts, postprocessWebgl2Opts, autoOpts]) await (await esbuild.context(o)).watch();
 } else if (arg === '--serve') {
   const ctx = await esbuild.context(opts);
   const wctx = await esbuild.context(workletOpts);
   const g2ctx = await esbuild.context(webgl2Opts);
   const ppctx = await esbuild.context(postprocessOpts);
   const pp2ctx = await esbuild.context(postprocessWebgl2Opts);
+  const autoctx = await esbuild.context(autoOpts);
   await ctx.watch();
   await wctx.watch();
   await g2ctx.watch();
   await ppctx.watch();
   await pp2ctx.watch();
+  await autoctx.watch();
 
   const { hosts, port } = await ctx.serve({ servedir: '.', host: '127.0.0.1', port: 8000 });
   // Proxy on 8080 that rewrites Host to something esbuild accepts
@@ -120,8 +135,9 @@ if (arg === '--watch') {
   await esbuild.build({ ...webgl2Opts, minify: true, sourcemap: false });
   await esbuild.build({ ...postprocessOpts, minify: true, sourcemap: false });
   await esbuild.build({ ...postprocessWebgl2Opts, minify: true, sourcemap: false });
+  await esbuild.build({ ...autoOpts, minify: true, sourcemap: false });
   const kb = (n) => (n / 1024).toFixed(1).padStart(7) + ' KB';
-  for (const f of ['dist/doom.js', 'dist/music-worklet.js', 'dist/doom-webgl2.js', 'dist/doom-postprocess.js', 'dist/doom-postprocess-webgl2.js']) {
+  for (const f of ['dist/doom.js', 'dist/music-worklet.js', 'dist/doom-webgl2.js', 'dist/doom-postprocess.js', 'dist/doom-postprocess-webgl2.js', 'dist/doom-auto.js']) {
     const raw = readFileSync(f);
     const gz = gzipSync(raw, { level: 9 });
     console.log(`\n  ${f}\n  minified ${kb(raw.length)}\n  gzipped  ${kb(gz.length)}`);

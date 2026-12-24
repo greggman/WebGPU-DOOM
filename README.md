@@ -4,9 +4,9 @@
 
 Ported by Claude
 
-[WebGPU With Post Processing](https://greggman.github.io/WebGPU-DOOM/index-postprocess.html?pp=matrix)
+[WebGPU With Post Processing](https://greggman.github.io/WebGPU-DOOM/?pp=matrix) (uses WebGL2 if your browser doesn't have WebGPU)
 
-[WebGPU Base Version](https://greggman.github.io/WebGPU-DOOM)
+[WebGPU Base Version](https://greggman.github.io/WebGPU-DOOM/index-base.html)
 
 [WebGL2 With Post Processing](https://greggman.github.io/WebGPU-DOOM/index-postprocess-webgl2.html?pp=matrix)
 
@@ -214,7 +214,7 @@ later that was in too.
 
 ### Base Versions
 
-The [WebGPU](https://greggman.github.io/WebGPU-DOOM) (`dist/doom.js`) and [WebGL2](https://greggman.github.io/WebGPU-DOOM/index-webgl2.html) (`dist/doom-webgl2.js`) base versions are kept small on purpose. They are vanilla DOOM on the bundled shareware WAD, plus touch controls so they can be played on mobile. The extras are only in the post-processing pages: Render Packs, PBR, Christmas effects, the web settings UI (Always Run, mouselook, auto-aim, crosshair), the WAD loader and the widescreen HUD side panels.
+The [WebGPU](https://greggman.github.io/WebGPU-DOOM/index-base.html) (`dist/doom.js`) and [WebGL2](https://greggman.github.io/WebGPU-DOOM/index-webgl2.html) (`dist/doom-webgl2.js`) base versions are kept small on purpose. They are vanilla DOOM on the bundled shareware WAD, plus touch controls so they can be played on mobile. The extras are only in the post-processing pages: Render Packs, PBR, Christmas effects, the web settings UI (Always Run, mouselook, auto-aim, crosshair), the WAD loader and the widescreen HUD side panels.
 
 `build.js` compiles the extras out by defining `import.meta.LITE`. When adding a feature that doesn't belong in the base versions, guard it with `import.meta.LITE` (see [src/build-flags.d.ts](src/build-flags.d.ts)) and add its modules to `tools/lite-build.test.js`.
 

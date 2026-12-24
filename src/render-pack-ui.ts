@@ -1,10 +1,9 @@
-// Shared UI wiring for the extensible Render Pack selector across all 4 entry
-// pages (index.html, index-webgl2.html, index-postprocess.html,
-// index-postprocess-webgl2.html).
+// Shared UI wiring for the extensible Render Pack selector on the
+// post-process pages (index.html, index-postprocess-webgl2.html).
 //
 // - If a #render-pack <select> already exists in the page toolbar (post-process
 //   pages), binds to it directly.
-// - Otherwise, if the page has a #toolbar (index.html, index-webgl2.html),
+// - Otherwise, if the page has a #toolbar without one,
 //   inserts the same `.c-pack` toolbar markup the post-process pages ship, to
 //   the left of the Controls ▾ button, so it takes part in the toolbar's flex
 //   layout and never covers other toolbar controls.
@@ -77,7 +76,7 @@ export function wireRenderPackSelector(
       // Same markup as the static post-process toolbars, inserted just before
       // the Controls ▾ button (or at the end if the page has none). A fixed-
       // position box here used to sit exactly on top of Controls, making it
-      // unclickable on index.html / index-webgl2.html.
+      // unclickable.
       const wrap = doc.createElement('span');
       wrap.className = 'c-pack';
       wrap.appendChild(doc.createTextNode('render pack: '));

@@ -1,7 +1,7 @@
 // Unified, validated localStorage persistence for every user preference.
 //
 // One module owns the storage core and the registry of every preference key so
-// the four entry pages (index.html, index-postprocess.html, index-webgl2.html,
+// the four entry pages (index.html, index-base.html, index-webgl2.html,
 // index-postprocess-webgl2.html) share one source of truth with zero
 // conflicting keys. Each preference family keeps its own key so a write in one
 // family (or a corrupt value in one key) can never clobber another:

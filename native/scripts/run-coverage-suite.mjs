@@ -70,6 +70,7 @@ const KEY = {
   SHIFT: '\uE008',
   CTRL: '\uE009',
   ALT: '\uE00A',
+  META: '\uE03D',
   PAUSE: '\uE00B',
   ESCAPE: '\uE00C',
   SPACE: '\uE00D',
@@ -466,6 +467,8 @@ async function main() {
   let endoomLocated = false;
   let unifiedFiltersAndEditorOk = false;
   let customPersistedAfterRestart = false;
+  let chromelessLockdownOk = false;
+  let chromelessViewportHeight = 0;
   let exit1 = null;
   let exit2 = null;
 
@@ -484,10 +487,41 @@ async function main() {
   try {
     // --- Phase 1: Boot, Title Screen & Natural Attract Melt Wipe into DEMO1 ---
     await s1.setWindowSize(1024, 760);
-    await s1.capture(shots.title);
-    phase('Phase 1: Captured TITLEPIC; waiting for attract melt wipe -> DEMO1...');
-    // TITLEPIC is 170 tics (~4.86s); wait 6.2s so screen melt wipe + live DEMO1 run!
-    await sleep(6200);
+    const titlePng = await s1.capture(shots.title);
+    if (titlePng.length >= 24 && titlePng.readUInt32BE(0) === 0x89504e47) {
+      const pw = titlePng.readUInt32BE(16);
+      const ph = titlePng.readUInt32BE(20);
+      chromelessViewportHeight = pw > 0 ? Math.round((ph / pw) * 1024) : 0;
+    }
+    phase(`Phase 1: Captured TITLEPIC (~1024x${chromelessViewportHeight} CSS px); testing chromeless lockdown & waiting for DEMO1...`);
+
+    // Verify chromeless lockdown: browser shortcuts & programmatic tab creation must fail / no-op!
+    for (const k of ['t', 'l', 'n', 'k', 'o', 'r', ',']) {
+      await s1.keyChord(KEY.META, k, 50);
+    }
+    await sleep(250);
+    const treeCheck = await s1.send('browsingContext.getTree', {});
+    const winsCheck = await s1.send('browser.getClientWindows', {});
+    let tabCreateBlocked = false;
+    try {
+      await s1.send('browsingContext.create', { type: 'tab' });
+    } catch {
+      tabCreateBlocked = true;
+    }
+    chromelessLockdownOk =
+      treeCheck.contexts.length === 1 &&
+      treeCheck.contexts[0].url === 'about:webgpu-doom' &&
+      (winsCheck.clientWindows ?? []).length === 1 &&
+      chromelessViewportHeight >= 720 &&
+      tabCreateBlocked;
+    console.log(
+      `[coverage-suite] Chromeless lockdown check: ok=${chromelessLockdownOk} ` +
+      `(contexts=${treeCheck.contexts.length}, url=${treeCheck.contexts[0]?.url}, ` +
+      `windows=${(winsCheck.clientWindows ?? []).length}, cssH=${chromelessViewportHeight}, tabCreateBlocked=${tabCreateBlocked})`
+    );
+
+    // TITLEPIC is 170 tics (~4.86s); wait remaining time so screen melt wipe + live DEMO1 run!
+    await sleep(5400);
     await s1.capture(shots.demo1);
 
     // --- Phase 2: Window Resizes & Responsive CSS (@media max-width: 760px) ---
@@ -1078,6 +1112,7 @@ async function main() {
   const distinctLevelGeos = new Set(levelBuilds.map((s) => s.split(',')[0])).size;
   const checks = [
     ['DeferCheckpointReached entry at readyState=interactive', log1.includes('LaunchNativeApp at ScriptLoader::DeferCheckpointReached() (readyState=interactive')],
+    [`Chromeless shell locked to single full-bleed about:webgpu-doom viewport (~1024x${chromelessViewportHeight} CSS px, Cmd+T/L/N/K/O/R/, blocked)`, chromelessLockdownOk],
     ['2 canary <script> tags parsed by HTML5 parser', log1.includes('parsed_script_tags=2')],
     ['DOM canary untouched by <script> tags', log1.includes('canary="JS_CANARY_UNTOUCHED"')],
     ['doom1.wad loaded offline via chrome:// (4,196,020 bytes)', log1.includes('fetch(doom1.wad) resolved via chrome:// (4196020 bytes, js_eval_count=0)')],

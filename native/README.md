@@ -2,7 +2,7 @@
 
 This directory holds the build tooling, pure-C ABI bridge headers, Porffor runtime shims, reproducible upstream patches, and `mozconfig` template for compiling **unchanged WebGPU-DOOM TypeScript (`src/doom-webgpu.ts`, via `native/doom/entry.ts` with zero WebGL2 code bundled)** ahead-of-time via **Porffor** to native C/ARM64 and statically linking it directly into **Gecko**'s native C++ DOM, WebGPU (Metal/wgpu), Event, Storage, and Web Audio subsystems under `about:webgpu-doom` (staged directly from the unified `index.html`) with **zero JavaScript engine execution** (`js_eval_count=0`).
 
-See [docs/native-porffor-gecko.md](../docs/native-porffor-gecko.md) for the complete user/developer guide, verification proof, and honest SpiderMonkey pruning & feature boundaries, [docs/native-porffor-gecko-plan.md](../docs/native-porffor-gecko-plan.md) for the Stage 1 architecture audit & C ABI deep dive, and [docs/gecko-coverage-pruning.md](../docs/gecko-coverage-pruning.md) for the complete Stage 1 + Stage 2 coverage-guided Gecko binary pruning pipeline (**424 MiB → 62 MiB**, `-85.4%`).
+See [docs/native-porffor-gecko.md](../docs/native-porffor-gecko.md) for the complete user/developer guide, verification proof, and honest SpiderMonkey pruning & feature boundaries, [docs/native-porffor-gecko-plan.md](../docs/native-porffor-gecko-plan.md) for the Stage 1 architecture audit & C ABI deep dive, and [docs/gecko-coverage-pruning.md](../docs/gecko-coverage-pruning.md) for the complete Stage 1 + Stage 2 + Chromeless Shell coverage-guided Gecko binary pruning pipeline (**424 MiB → 62 MiB → 50 MiB**, `-88.2%`).
 
 ## Layout
 
@@ -18,7 +18,7 @@ See [docs/native-porffor-gecko.md](../docs/native-porffor-gecko.md) for the comp
 | `scripts/porffor-loader.mjs` | Node 25 ESM loader hook for Porffor's `with { type: 'text' }` imports | Verified (Stage 1–3) |
 | `scripts/compile-porffor.mjs` | `esbuild --inject` (with WebGL2 zero-leakage assertion & offline CDN stubbing) + Porffor AOT C + parallel Clang `.a` archive driver | Verified (Stage 1–3) |
 | `scripts/configure-nightly-app.sh` | Post-build macOS `Nightly.app` configurator: sets isolated `MOZ_APP_DATA`/`MOZ_LOCAL_APP_DATA` in `Info.plist` `LSEnvironment` (avoiding macOS `com.apple.macl` TCC `EPERM` on `~/Library/Application Support/Firefox`) and sets `about:webgpu-doom` as default startup page | Verified (Stage 3) |
-| `scripts/verify-gecko-doom.mjs` | Automated Stage 3 end-to-end interactive gameplay, DOM Controls, audio, localStorage & zero-JS verifier (22 checks) | Verified (Stage 3) |
+| `scripts/verify-gecko-doom.mjs` | Automated Stage 3 end-to-end interactive gameplay, chromeless lockdown (`Cmd+T/L/N`, 0 browser chrome), DOM Controls, audio, localStorage & zero-JS verifier (26 checks) | Verified (Stage 3 + Chromeless) |
 | `scripts/verify-gecko-triangle.mjs` | Automated Stage 2 WebGPU triangle & zero-JS verifier (11 checks) | Verified (Stage 2–3) |
 | `build-gecko.sh` | Single-command reproducible build script (`--target doom` [default] or `--target triangle`); runs `configure-nightly-app.sh` post-build | Verified (Stage 2–3) |
 | `launch-gecko.sh` | Clean CLI launcher (`npm run start:native`) that starts `Nightly.app` directly at `about:webgpu-doom` with an isolated WebGPU-DOOM profile | Verified (Stage 3) |
@@ -26,6 +26,7 @@ See [docs/native-porffor-gecko.md](../docs/native-porffor-gecko.md) for the comp
 | `gecko-patches/0001-about-webgpu-doom-zero-js-mode.patch` | Registers `about:webgpu-doom` (no `ALLOW_SCRIPT`), blocks `<script>` execution, enables native `<canvas>` frame construction, hooks `ScriptLoader::DeferCheckpointReached()`, packages `webgpu-doom/{index.html,style.css,doom1.wad}` | Verified (Stage 3) |
 | `gecko-patches/0002-webgpu-native-cpp-entrypoints.patch` | Zero-`JSContext*` / zero-`dom::Promise` native C++ entrypoints for `mozilla::webgpu::*`, `mozilla::dom::AudioContext`, and `PointerLockManager` | Verified (Stage 3) |
 | `gecko-patches/0003-dom-webgpu-doom-bridge.patch` | `dom/webgpu_doom/` Gecko C++ bridge statically linking `libwebgpu_doom_porf.a` into `XUL` | Verified (Stage 3) |
+| `gecko-patches/0004-chromeless-webgpu-doom-shell.patch` | Replaces Firefox browser chrome (`browser.xhtml`, `BrowserGlue`, `Tabbrowser`, `Urlbar`, `Places`, `SessionStore`, `AddonManager`, `DevToolsStartup`) with standalone chromeless `chrome://webgpu-doom/content/shell.xhtml` + `hiddenWindow.xhtml` locked to `about:webgpu-doom` | Verified (Chromeless) |
 | `mozconfig.coverage.template` | Cross-language LLVM IR PGO + `-disable-preinline` Gecko instrumentation config (`obj-webgpu-doom-cov`) | Verified (Coverage Stage 1) |
 | `scripts/build-gecko-coverage.sh` | Builds instrumented Gecko into `obj-webgpu-doom-cov` without touching baseline `obj-webgpu-doom` (`npm run build:native:cov`) | Verified (Coverage Stage 1) |
 | `scripts/run-coverage-suite.mjs` | Comprehensive 4-session (9-phase E1M1–E1M9 + warm + standalone + plain non-remote launch) native `about:webgpu-doom` runtime coverage driver (`npm run test:native:coverage`) | Verified (Coverage Stage 1–2) |
@@ -76,9 +77,9 @@ npm run build:native:triangle
 node native/scripts/verify-gecko-triangle.mjs
 ```
 
-### Coverage-Guided Pruned Build (`424 MiB → 62 MiB`, `-85.4%`)
+### Coverage-Guided Pruned Chromeless Build (`424 MiB → 62 MiB → 50 MiB`, `-88.2%`)
 
-Build and launch the self-contained, coverage-pruned **62 MiB (`61.61 MiB` real bytes, 65 files, 0 symlinks)** `WebGPU-DOOM.app` in its own objdir (`obj-webgpu-doom-pruned`, keeping the 424 MiB baseline `obj-webgpu-doom` untouched):
+Build and launch the standalone, chromeless, coverage-pruned **50 MiB (`49.49 MiB` real bytes, 65 files, 0 symlinks)** `WebGPU-DOOM.app` in its own objdir (`obj-webgpu-doom-pruned`, keeping the 424 MiB baseline `obj-webgpu-doom` untouched):
 
 ```sh
 # 1. (First time) Build instrumented Gecko & collect cross-language LLVM IR PGO coverage + traces

@@ -1,0 +1,976 @@
+diff --git a/browser/app/profile/firefox.js b/browser/app/profile/firefox.js
+index 252f59101c..fc9663a050 100644
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -19,9 +19,19 @@
+ #endif
+ 
+ #ifdef XP_MACOSX
+-  pref("browser.hiddenWindowChromeURL", "chrome://browser/content/hiddenWindowMac.xhtml");
++  pref("browser.hiddenWindowChromeURL", "chrome://webgpu-doom/content/hiddenWindow.xhtml");
+ #endif
+ 
++// Standalone chromeless WebGPU-DOOM game shell (opened directly by toolkit DefaultCLH).
++pref("toolkit.defaultChromeURI", "chrome://webgpu-doom/content/shell.xhtml");
++pref("toolkit.defaultChromeFeatures", "chrome,dialog=no,all");
++pref("toolkit.singletonWindowType", "navigator:browser");
++pref("webgpu-doom.disableAddons", true);
++pref("devtools.policy.disabled", true);
++pref("general.autoScroll", false);
++pref("middlemouse.contentLoadURL", false);
++pref("middlemouse.openNewWindow", false);
++
+ // Set add-ons abuse report related prefs specific to Firefox Desktop.
+ pref("extensions.abuseReport.enabled", true);
+ 
+diff --git a/browser/components/BrowserComponents.manifest b/browser/components/BrowserComponents.manifest
+index a1ee5ee8c0..543f9d3ff1 100644
+--- a/browser/components/BrowserComponents.manifest
++++ b/browser/components/BrowserComponents.manifest
+@@ -1,271 +1,8 @@
+-# nsBrowserGlue.js
+-
+-# This component must restrict its registration for the app-startup category
+-# to the specific list of apps that use it so it doesn't get loaded in xpcshell.
+-# Thus we restrict it to these apps:
+-#
+-#   browser:        {ec8030f7-c20a-464f-9b0e-13a3a9e97384}
+-#   mobile/android: {aa3c5121-dab2-40e2-81ca-7ea25febc110}
+-
+-category app-startup nsBrowserGlue @mozilla.org/browser/browserglue;1 application={ec8030f7-c20a-464f-9b0e-13a3a9e97384} application={aa3c5121-dab2-40e2-81ca-7ea25febc110}
+-
+-category first-startup-new-profile resource:///modules/AboutNewTabResourceMapping.sys.mjs AboutNewTabResourceMapping.firstStartupNewProfile
+-
+-category addon-provider-module GeneratedWidgetsProvider moz-src:///toolkit/components/widgets/GeneratedWidgetsProvider.sys.mjs
+-category browser-idle-startup moz-src:///browser/components/widgets/GeneratedWidgetsFeature.sys.mjs GeneratedWidgetsFeature.init
+-
+-# Browser global components initializing before UI startup
+-category browser-before-ui-startup moz-src:///browser/components/sessionstore/SessionStore.sys.mjs SessionStore.init
+-category browser-before-ui-startup resource:///modules/BuiltInThemes.sys.mjs BuiltInThemes.maybeInstallActiveBuiltInTheme
+-category browser-before-ui-startup resource://nimbus/ExperimentAPI.sys.mjs ExperimentAPI.initAfterUIStartup
+-category browser-before-ui-startup moz-src:///browser/components/privatebrowsing/ResetPBMPanel.sys.mjs ResetPBMPanel.init
+-#ifdef NIGHTLY_BUILD
+-category browser-before-ui-startup moz-src:///browser/components/remotecontrol/RemoteControlPanel.sys.mjs RemoteControlPanel.init
++# WebGPU-DOOM standalone chromeless shell:
++# Firefox browser chrome lifecycle (BrowserGlue, Tabbrowser, Urlbar, Places,
++# SessionStore, CustomizableUI, Nimbus/ASRouter, WebExtensions UI, etc.) is
++# disabled; toolkit/components/DefaultCLH.sys.mjs launches
++# chrome://webgpu-doom/content/shell.xhtml directly.
++#ifdef WEBGPU_DOOM_ENABLE_FIREFOX_CHROME
++category app-startup nsBrowserGlue @mozilla.org/browser/browserglue;1 application={ec8030f7-c20a-464f-9b0e-13a3a9e97384}
+ #endif
+-category browser-before-ui-startup resource:///modules/AboutHomeStartupCache.sys.mjs AboutHomeStartupCache.init
+-category browser-before-ui-startup moz-src:///browser/components/AccountsGlue.sys.mjs AccountsGlue.init
+-category browser-before-ui-startup moz-src:///browser/modules/ObserverForwarder.sys.mjs ObserverForwarder.init
+-#if defined(XP_MACOSX) || defined(XP_WIN)
+-category browser-before-ui-startup moz-src:///browser/modules/WindowLock.sys.mjs WindowLock.init
+-#endif
+-#ifdef XP_WIN
+-category browser-before-ui-startup moz-src:///browser/components/shell/StartupOSIntegration.sys.mjs StartupOSIntegration.applyCustomIconOnStartup
+-#endif
+-#ifdef XP_MACOSX
+-category browser-before-ui-startup moz-src:///browser/modules/ASWebAuthSessionService.sys.mjs ASWebAuthSessionService.init
+-category browser-idle-startup moz-src:///browser/modules/ASWebAuthSessionService.sys.mjs ASWebAuthSessionService.removeLeftoverEphemeralContainers
+-category browser-quit-application-granted moz-src:///browser/modules/ASWebAuthSessionService.sys.mjs ASWebAuthSessionService.uninit
+-#endif
+-
+-# Browser window lifecycle consumers
+-category browser-window-before-initial-xul-layout-document-preparation moz-src:///browser/components/customizableui/BrowserCustomization.sys.mjs AutoHideMenubar.init
+-
+-category browser-window-before-initial-xul-layout resource://gre/modules/LightweightThemeConsumer.sys.mjs LightweightThemeConsumer.init
+-category browser-window-before-initial-xul-layout moz-src:///browser/themes/ToolbarIconColor.sys.mjs ToolbarIconColor.init
+-category browser-window-before-initial-xul-layout moz-src:///browser/modules/CustomTitlebar.sys.mjs CustomTitlebar.init
+-
+-# The two categories below are specific to Tabbrowser creation. For consumers that need to initialize during
+-# 'DOMContentLoaded', use 'browser-window-domcontentloaded' instead.
+-category browser-window-domcontentloaded-before-tabbrowser resource:///modules/BrowserDOMWindow.sys.mjs BrowserDOMWindow.setupInWindow
+-category browser-window-domcontentloaded-tabbrowser moz-src:///browser/components/tabbrowser/Tabbrowser.sys.mjs Tabbrowser.create
+-
+-category browser-window-domcontentloaded resource:///modules/BrowserWindowTracker.sys.mjs BrowserWindowTracker.track
+-category browser-window-domcontentloaded moz-src:///browser/components/customizableui/CustomizableUI.sys.mjs CustomizableUI.handleNewBrowserWindow
+-category browser-window-domcontentloaded chrome://browser/content/browser-addons.js gUnifiedExtensions.init
+-category browser-window-domcontentloaded chrome://browser/content/browser.js FirefoxViewHandler.init
+-
+-category browser-window-load-before-sessionstore-init chrome://browser/content/browser-captivePortal.js CaptivePortalWatcher.init
+-category browser-window-load-before-sessionstore-init resource:///modules/ZoomUI.sys.mjs ZoomUI.init
+-category browser-window-load-before-sessionstore-init chrome://browser/content/sidebar/browser-sidebar.js SidebarController.init
+-category browser-window-load-before-sessionstore-init chrome://browser/content/downloads/indicator.js DownloadsButton.init
+-
+-# The category manager uses the entry name (the URL below) as a unique key
+-# per category, so consumers sharing the same module need a `#<id>` suffix
+-# to avoid overwriting each other. BrowserUtils.callModulesFromCategory
+-# strips the suffix before using the URL.
+-category browser-window-load chrome://browser/content/browser.js#gUIDensity gUIDensity.init
+-category browser-window-load chrome://browser/content/browser.js#Win10TabletModeUpdater Win10TabletModeUpdater.init
+-category browser-window-load chrome://browser/content/browser.js#CombinedStopReload CombinedStopReload.ensureInitialized
+-category browser-window-load moz-src:///browser/modules/PrivateBrowsingUI.sys.mjs PrivateBrowsingUI.init
+-#if defined(XP_MACOSX) || defined(XP_WIN)
+-category browser-window-load moz-src:///browser/modules/WindowLock.sys.mjs WindowLock.initWindow
+-#endif
+-category browser-window-load moz-src:///browser/components/taskbartabs/TaskbarTabsChrome.sys.mjs TaskbarTabsChrome.init
+-category browser-window-load chrome://browser/content/browser-pageActions.js BrowserPageActions.init
+-category browser-window-load chrome://browser/content/browser-toolbarKeyNav.js ToolbarKeyboardNavigator.init
+-category browser-window-load moz-src:///browser/components/customkeys/CustomKeys.sys.mjs CustomKeys.initWindow
+-
+-category browser-window-delayed-startup moz-src:///browser/components/contentanalysis/content/ContentAnalysis.sys.mjs ContentAnalysis.initialize
+-category browser-window-delayed-startup resource:///modules/HomePage.sys.mjs HomePage.delayedStartup
+-category browser-window-delayed-startup moz-src:///browser/components/genai/LinkPreview.sys.mjs LinkPreview.init
+-category browser-window-delayed-startup moz-src:///browser/components/reportbrokensite/ReportBrokenSite.sys.mjs ReportBrokenSite.init
+-category browser-window-delayed-startup moz-src:///browser/components/search/SearchUIUtils.sys.mjs SearchUIUtils.init
+-category browser-window-delayed-startup moz-src:///browser/components/sharing/SharePageAction.sys.mjs SharePageAction.init
+-category browser-window-delayed-startup moz-src:///browser/components/taskbartabs/TaskbarTabsPageAction.sys.mjs TaskbarTabsPageAction.init
+-#ifdef XP_MACOSX
+-category browser-window-delayed-startup resource://gre/modules/RosettaUtils.sys.mjs RosettaUtils.maybeWarnAboutRosetta
+-#endif
+-category browser-window-delayed-startup resource:///modules/ReducedProtectionNotification.sys.mjs ReducedProtectionNotification.observePref
+-category browser-window-delayed-startup chrome://browser/content/browser.js#BrowserOffline BrowserOffline.init
+-category browser-window-delayed-startup moz-src:///browser/components/tabbrowser/FullZoom.sys.mjs FullZoom.init
+-category browser-window-delayed-startup chrome://browser/content/customizableui/panelUI.js PanelUI.init
+-category browser-window-delayed-startup chrome://browser/content/browser-places.js#BookmarkingUI BookmarkingUI.init
+-category browser-window-delayed-startup chrome://browser/content/browser-siteProtections.js gProtectionsHandler.init
+-category browser-window-delayed-startup chrome://browser/content/browser-trustPanel.js gTrustPanelHandler.init
+-category browser-window-delayed-startup chrome://browser/content/browser-places.js#PlacesToolbarHelper PlacesToolbarHelper.init
+-category browser-window-delayed-startup chrome://browser/content/browser.js#ctrlTab ctrlTab.observePref
+-# The object handling the downloads indicator is initialized here in the delayed startup function,
+-# but the actual indicator element is not loaded unless there are downloads to be displayed.
+-category browser-window-delayed-startup chrome://browser/content/downloads/indicator.js DownloadsButton.initializeIndicator
+-category browser-window-delayed-startup chrome://browser/content/browser-fullScreenAndPointerLock.js FullScreen.init
+-#ifdef MOZ_DATA_REPORTING
+-category browser-window-delayed-startup moz-src:///browser/modules/DataNotificationInfoBar.sys.mjs DataNotificationInfoBar.init
+-#endif
+-#ifndef MOZILLA_OFFICIAL
+-category browser-window-delayed-startup moz-src:///browser/modules/DevelopmentHelpers.sys.mjs DevelopmentHelpers.init
+-#endif
+-category browser-window-delayed-startup chrome://browser/content/browser-addons.js gExtensionsNotifications.init
+-category browser-window-delayed-startup chrome://browser/content/browser-captivePortal.js CaptivePortalWatcher.delayedStartup
+-
+-# browser-window-sessionstore-initialized is fired from the window's delayed startup once SessionStore is initialized.
+-category browser-window-sessionstore-initialized chrome://browser/content/browser.js#gRestoreLastSessionObserver gRestoreLastSessionObserver.init
+-category browser-window-sessionstore-initialized chrome://browser/content/sidebar/browser-sidebar.js SidebarController.startDelayedLoad
+-category browser-window-sessionstore-initialized chrome://browser/content/browser.js#PanicButtonNotifier PanicButtonNotifier.init
+-
+-# browser-window-idle-tasks is invoked from the window's
+-# _schedulePerWindowIdleTasks once all windows have been restored. Each consumer
+-# runs in its own idle callback, and consumers are dropped if the window closes
+-# before they run.
+-category browser-window-idle-tasks chrome://browser/content/browser.js#gReduceMotionManager gReduceMotionManager.init
+-category browser-window-idle-tasks chrome://browser/content/browser.js#Win7Features Win7Features.onOpenWindow
+-category browser-window-idle-tasks chrome://browser/content/browser-sync.js gSync.init
+-category browser-window-idle-tasks moz-src:///browser/modules/BrowserThumbnails.sys.mjs BrowserThumbnails.init
+-category browser-window-idle-tasks chrome://browser/content/browser-gestureSupport.js#gGestureSupport gGestureSupport.init
+-category browser-window-idle-tasks chrome://browser/content/browser-gestureSupport.js#gHistorySwipeAnimation gHistorySwipeAnimation.init
+-category browser-window-idle-tasks moz-src:///browser/components/tabbrowser/NewTabPagePreloading.sys.mjs NewTabPagePreloading.maybeCreatePreloadedBrowser
+-category browser-window-idle-tasks moz-src:///browser/modules/GfxUtils.sys.mjs GfxUtils.init
+-category browser-window-idle-tasks moz-src:///browser/components/profiles/BrowserProfiles.sys.mjs BrowserProfiles.init
+-category browser-window-idle-tasks moz-src:///browser/components/downloads/DownloadsCommon.sys.mjs DownloadsCommon.initializeForWindow
+-
+-category browser-window-location-change chrome://browser/content/browser-places.js BookmarkingUI.onLocationChange
+-category browser-window-location-change moz-src:///browser/modules/SitePermissionPanel.sys.mjs SitePermissionPanel.onLocationChange
+-category browser-window-location-change chrome://browser/content/browser-siteProtections.js gProtectionsHandler.onLocationChange
+-category browser-window-location-change chrome://browser/content/browser-pageActions.js BrowserPageActions.onLocationChange
+-category browser-window-location-change moz-src:///browser/components/urlbar/UrlbarProviderSearchTips.sys.mjs UrlbarProviderSearchTips.onLocationChange
+-category browser-window-location-change moz-src:///browser/components/urlbar/ActionsProviderContextualSearch.sys.mjs ActionsProviderContextualSearch.onLocationChange
+-category browser-window-location-change resource:///actors/AboutReaderParent.sys.mjs AboutReaderParent.onLocationChange
+-category browser-window-location-change resource://gre/actors/TranslationsParent.sys.mjs TranslationsParent.onLocationChange
+-category browser-window-location-change moz-src:///toolkit/components/pictureinpicture/PictureInPicture.sys.mjs PictureInPicture.onLocationChange
+-
+-category browser-window-unload-begin moz-src:///browser/modules/CustomTitlebar.sys.mjs CustomTitlebar.uninit
+-category browser-window-unload-begin moz-src:///browser/themes/ToolbarIconColor.sys.mjs ToolbarIconColor.uninit
+-category browser-window-unload-begin moz-src:///browser/components/reportbrokensite/ReportBrokenSite.sys.mjs ReportBrokenSite.uninit
+-category browser-window-unload-begin chrome://browser/content/browser.js gUIDensity.uninit
+-
+-category browser-window-unload chrome://browser/content/downloads/indicator.js DownloadsButton.uninit
+-category browser-window-unload chrome://browser/content/sidebar/browser-sidebar.js SidebarController.uninit
+-category browser-window-unload chrome://browser/content/browser-captivePortal.js CaptivePortalWatcher.uninit
+-category browser-window-unload moz-src:///browser/components/customkeys/CustomKeys.sys.mjs CustomKeys.uninitWindow
+-category browser-window-unload chrome://browser/content/browser-toolbarKeyNav.js ToolbarKeyboardNavigator.uninit
+-# `#<id>` suffix disambiguates multiple consumers in the same module; see
+-# the comment in `browser-window-load` above.
+-category browser-window-unload chrome://browser/content/browser.js#Win10TabletModeUpdater Win10TabletModeUpdater.uninit
+-category browser-window-unload chrome://browser/content/browser.js#CombinedStopReload CombinedStopReload.uninit
+-category browser-window-unload chrome://browser/content/browser-addons.js#gUnifiedExtensions gUnifiedExtensions.uninit
+-category browser-window-unload chrome://browser/content/browser.js#FirefoxViewHandler FirefoxViewHandler.uninit
+-category browser-window-unload moz-src:///browser/components/tabbrowser/NewTabPagePreloading.sys.mjs NewTabPagePreloading.removePreloadedBrowser
+-category browser-window-unload chrome://browser/content/browser-fullScreenAndPointerLock.js FullScreen.uninit
+-category browser-window-unload chrome://browser/content/browser-addons.js#gExtensionsNotifications gExtensionsNotifications.uninit
+-category browser-window-unload chrome://browser/content/browser-places.js#PlacesToolbarHelper PlacesToolbarHelper.uninit
+-category browser-window-unload chrome://browser/content/browser-places.js#BookmarkingUI BookmarkingUI.uninit
+-category browser-window-unload chrome://browser/content/browser-gestureSupport.js#gGestureSupport gGestureSupport.uninit
+-category browser-window-unload chrome://browser/content/browser-gestureSupport.js#gHistorySwipeAnimation gHistorySwipeAnimation.uninit
+-category browser-window-unload chrome://browser/content/browser-sync.js gSync.uninit
+-
+-# Teardown for `browser-window-delayed-startup` consumers. Fired only when the
+-# window's delayed startup actually ran.
+-category browser-window-unload-delayed-startup chrome://browser/content/browser.js#ctrlTab ctrlTab.stopObservingPref
+-category browser-window-unload-delayed-startup chrome://browser/content/browser-siteProtections.js gProtectionsHandler.uninit
+-category browser-window-unload-delayed-startup chrome://browser/content/browser-trustPanel.js gTrustPanelHandler.uninit
+-category browser-window-unload-delayed-startup moz-src:///browser/components/tabbrowser/FullZoom.sys.mjs FullZoom.destroy
+-category browser-window-unload-delayed-startup chrome://browser/content/browser.js BrowserOffline.uninit
+-category browser-window-unload-delayed-startup chrome://browser/content/customizableui/panelUI.js PanelUI.uninit
+-category browser-window-unload-delayed-startup chrome://browser/content/browser.js#Win7Features Win7Features.onCloseWindow
+-category browser-window-unload-delayed-startup moz-src:///browser/modules/BrowserThumbnails.sys.mjs BrowserThumbnails.uninit
+-
+-# The category below is specific to Tabbrowser destruction. For consumers that need to uninitialize during
+-# window unload, use 'browser-window-unload' instead.
+-category browser-window-unload-tabbrowser moz-src:///browser/components/tabbrowser/Tabbrowser.sys.mjs Tabbrowser.destroy
+-
+-category browser-window-final-unload resource:///modules/BrowserDOMWindow.sys.mjs BrowserDOMWindow.teardownInWindow
+-
+-# App startup consumers
+-
+-category browser-first-window-ready resource:///modules/AboutNewTab.sys.mjs AboutNewTab.init
+-category browser-first-window-ready resource:///modules/ContentCrashHandlers.sys.mjs TabCrashHandler.init
+-category browser-first-window-ready resource:///modules/ProcessHangMonitor.sys.mjs ProcessHangMonitor.init
+-category browser-first-window-ready resource://gre/modules/PageThumbs.sys.mjs PageThumbs.init
+-category browser-first-window-ready resource://gre/modules/NewTabUtils.sys.mjs NewTabUtils.init
+-category browser-first-window-ready resource:///modules/PageActions.sys.mjs PageActions.init
+-category browser-first-window-ready moz-src:///toolkit/components/doh/DoHController.sys.mjs DoHController.init
+-category browser-first-window-ready moz-src:///toolkit/profile/ProfilesDatastoreService.sys.mjs ProfilesDatastoreService.init
+-category browser-first-window-ready resource:///modules/profiles/SelectableProfileService.sys.mjs SelectableProfileService.init
+-category browser-first-window-ready moz-src:///browser/components/protections/ContentBlockingPrefs.sys.mjs ContentBlockingPrefs.init
+-category browser-first-window-ready moz-src:///toolkit/components/captchadetection/CaptchaDetectionPingUtils.sys.mjs CaptchaDetectionPingUtils.init
+-category browser-first-window-ready moz-src:///browser/components/ipprotection/IPProtectionHelpers.sys.mjs IPProtectionActivator.init
+-category browser-first-window-ready moz-src:///browser/components/customizableui/SearchWidgetTracker.sys.mjs SearchWidgetTracker.init
+-category browser-first-window-ready moz-src:///toolkit/components/widgets/WidgetManager.sys.mjs WidgetManager.init
+-#ifdef MOZ_SANDBOX
+-#ifdef XP_LINUX
+-category browser-first-window-ready resource://gre/modules/SandboxUtils.sys.mjs SandboxUtils.maybeWarnAboutMissingUserNamespaces
+-#endif
+-category browser-window-delayed-startup resource://gre/modules/SandboxUtils.sys.mjs SandboxUtils.maybeWarnAboutDisabledContentSandbox
+-category browser-first-window-ready resource://gre/modules/SandboxUtils.sys.mjs SandboxUtils.observeContentSandboxPref
+-#endif
+-
+-category browser-idle-startup moz-src:///browser/components/places/PlacesUIUtils.sys.mjs PlacesUIUtils.unblockToolbars
+-category browser-idle-startup resource:///modules/BuiltInThemes.sys.mjs BuiltInThemes.ensureBuiltInThemes
+-category browser-idle-startup resource://gre/modules/RFPHelper.sys.mjs RFPHelper.init
+-category browser-idle-startup resource://gre/modules/Blocklist.sys.mjs Blocklist.loadBlocklistAsync
+-category browser-idle-startup moz-src:///security/manager/ssl/RemoteSecuritySettings.sys.mjs RemoteSecuritySettings.init
+-category browser-idle-startup moz-src:///browser/components/tabbrowser/TabUnloader.sys.mjs TabUnloader.init
+-category browser-idle-startup moz-src:///browser/components/tabbrowser/TabGroupsToolbarButton.sys.mjs TabGroupsToolbarButton.init
+-category browser-idle-startup moz-src:///browser/components/genai/GenAI.sys.mjs GenAI.init
+-category browser-idle-startup moz-src:///browser/components/urlbar/QuickSuggest.sys.mjs QuickSuggest.init
+-category browser-idle-startup moz-src:///browser/components/urlbar/QuickActionsLoaderMessaging.sys.mjs QuickActionsLoaderMessaging.init
+-category browser-idle-startup moz-src:///browser/components/urlbar/UrlbarSearchTermsPersistence.sys.mjs UrlbarSearchTermsPersistence.init
+-category browser-idle-startup moz-src:///browser/components/search/SERPCategorization.sys.mjs SERPCategorization.init
+-category browser-idle-startup moz-src:///toolkit/components/contentrelevancy/ContentRelevancyManager.sys.mjs ContentRelevancyManager.init
+-category browser-idle-startup resource://gre/modules/AppServicesTracing.sys.mjs RustLogForwarder.init
+-category browser-idle-startup moz-src:///toolkit/components/contextualidentity/ContextualIdentityService.sys.mjs ContextualIdentityService.load
+-#ifdef XP_WIN
+-category browser-idle-startup resource:///modules/BrowserUsageTelemetry.sys.mjs BrowserUsageTelemetry.initNewProfileInstallationTelemetry
+-#endif
+-category browser-idle-startup resource:///modules/asrouter/ASRouterTargeting.sys.mjs WebPushTargeting.init
+-category browser-idle-startup resource://autofill/FormAutofillParent.sys.mjs FormAutofillStatus.loadStorageOnIdle
+-#ifdef MOZ_UPDATER
+-category browser-idle-startup resource://gre/modules/UpdateListener.sys.mjs UpdateListener.maybeShowUnsupportedNotification
+-category browser-idle-startup resource:///modules/UpdatePolicyEnforcer.sys.mjs UpdatePolicyEnforcer.registerObservers
+-#endif
+-#ifdef XP_WIN
+-category browser-idle-startup resource:///modules/WindowsJumpLists.sys.mjs WinTaskbarJumpList.startup
+-category browser-idle-startup resource://gre/modules/PushNotificationHelper.sys.mjs PushNotificationHelper.init
+-category browser-idle-startup moz-src:///browser/components/preferences/NotificationPermissionsCleanup.sys.mjs NotificationPermissionsCleanup.init
+-#endif
+-#ifdef MOZ_DEFAULT_BROWSER_AGENT
+-category browser-idle-startup resource://gre/modules/DefaultAgentScheduler.sys.mjs DefaultAgentScheduler.maybeScheduleDefaultAgentTask
+-#endif
+-#if defined(XP_WIN) || defined(XP_MACOSX)
+-category browser-idle-startup moz-src:///browser/components/defaultlaunchonlogin/DefaultLaunchOnLogin.sys.mjs DefaultLaunchOnLogin.maybeEnableOnFirstRun
+-category browser-idle-startup moz-src:///browser/components/shell/StartupOSIntegration.sys.mjs StartupOSIntegration.onStartupIdle
+-#endif
+-
+-category browser-best-effort-idle-startup resource://passwordmgr/passwordstorage.sys.mjs LoginManagerStorage.recordDecryptability
+-
+-# Note that these telemetry entries schedule their own idle tasks,
+-# so they are guaranteed to run after everything else.
+-category browser-idle-startup moz-src:///browser/components/StartupTelemetry.sys.mjs StartupTelemetry.browserIdleStartup
+-category browser-best-effort-idle-startup moz-src:///browser/components/StartupTelemetry.sys.mjs StartupTelemetry.bestEffortIdleStartup
+-
+-# App shutdown consumers
+-category browser-quit-application-granted resource:///modules/BrowserUsageTelemetry.sys.mjs BrowserUsageTelemetry.uninit
+-category browser-quit-application-granted moz-src:///browser/components/places/Interactions.sys.mjs Interactions.uninit
+-category browser-quit-application-granted moz-src:///browser/components/pagedata/PageDataService.sys.mjs PageDataService.uninit
+-category browser-quit-application-granted resource://gre/modules/PageThumbs.sys.mjs PageThumbs.uninit
+-category browser-quit-application-granted resource://gre/modules/NewTabUtils.sys.mjs NewTabUtils.uninit
+-category browser-quit-application-granted resource://gre/modules/RFPHelper.sys.mjs RFPHelper.uninit
+-category browser-quit-application-granted resource:///modules/asrouter/ASRouterNewTabHook.sys.mjs ASRouterNewTabHook.destroy
+-category browser-quit-application-granted moz-src:///browser/components/search/SERPCategorization.sys.mjs SERPCategorization.uninit
+-category browser-quit-application-granted moz-src:///browser/components/search/SearchSERPTelemetry.sys.mjs SearchSERPTelemetry.uninit
+-#ifdef MOZ_UPDATER
+-category browser-quit-application-granted resource://gre/modules/UpdateListener.sys.mjs UpdateListener.reset
+-#endif
+-category browser-quit-application-granted moz-src:///browser/components/urlbar/UrlbarSearchTermsPersistence.sys.mjs UrlbarSearchTermsPersistence.uninit
+-category browser-quit-application-granted moz-src:///toolkit/components/widgets/WidgetManager.sys.mjs WidgetManager.uninit
+-category browser-quit-application-granted moz-src:///browser/components/ipprotection/IPProtectionHelpers.sys.mjs IPProtectionActivator.uninit
+-category browser-quit-application-granted moz-src:///browser/components/sessionstore/SessionWindowUI.sys.mjs SessionWindowUI.maybeIncrementRestoreSessionSuggestionCount
+-
+-category search-service-notification moz-src:///browser/components/search/SearchUIUtils.sys.mjs SearchUIUtils.showSearchServiceNotification
+-
+-category browser-newtab-external-component moz-src:///browser/components/search/SearchUIUtils.sys.mjs SearchNewTabComponentsRegistrant
+-category browser-newtab-external-component moz-src:///browser/components/urlbar/UrlbarNewTabComponentRegistrant.sys.mjs UrlbarNewTabComponentRegistrant
+diff --git a/browser/components/components.conf b/browser/components/components.conf
+index bda9fc3437..ddc65af2f2 100644
+--- a/browser/components/components.conf
++++ b/browser/components/components.conf
+@@ -2,61 +2,8 @@
+ # License, v. 2.0. If a copy of the MPL was not distributed with this
+ # file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ 
+-Classes = [
+-    {
+-        'cid': '{5d0ce354-df01-421a-83fb-7ead0990c24e}',
+-        'contract_ids': [
+-            '@mozilla.org/browser/clh;1',
+-            '@mozilla.org/uriloader/content-handler;1?type=application/http-index-format',
+-            '@mozilla.org/uriloader/content-handler;1?type=application/xhtml+xml',
+-            '@mozilla.org/uriloader/content-handler;1?type=image/bmp',
+-            '@mozilla.org/uriloader/content-handler;1?type=image/gif',
+-            '@mozilla.org/uriloader/content-handler;1?type=image/jpeg',
+-            '@mozilla.org/uriloader/content-handler;1?type=image/jpg',
+-            '@mozilla.org/uriloader/content-handler;1?type=image/png',
+-            '@mozilla.org/uriloader/content-handler;1?type=image/svg+xml',
+-            '@mozilla.org/uriloader/content-handler;1?type=image/vnd.microsoft.icon',
+-            '@mozilla.org/uriloader/content-handler;1?type=image/x-icon',
+-            '@mozilla.org/uriloader/content-handler;1?type=text/css',
+-            '@mozilla.org/uriloader/content-handler;1?type=text/html',
+-            '@mozilla.org/uriloader/content-handler;1?type=text/plain',
+-            '@mozilla.org/uriloader/content-handler;1?type=text/rdf',
+-            '@mozilla.org/uriloader/content-handler;1?type=text/xml',
+-        ],
+-        'esModule': 'moz-src:///browser/components/BrowserContentHandler.sys.mjs',
+-        'constructor': 'nsBrowserContentHandler',
+-        'processes': ProcessSelector.MAIN_PROCESS_ONLY,
+-        'categories': {
+-            'command-line-handler': 'm-browser',
+-            'command-line-validator': 'b-browser',
+-        },
+-    },
+-    {
+-        'cid': '{47cd0651-b1be-4a0f-b5c4-10e5a573ef71}',
+-        'contract_ids': ['@mozilla.org/browser/final-clh;1'],
+-        'esModule': 'moz-src:///browser/components/BrowserContentHandler.sys.mjs',
+-        'processes': ProcessSelector.MAIN_PROCESS_ONLY,
+-        'constructor': 'nsDefaultCommandLineHandler',
+-        'categories': {'command-line-handler': 'x-default'},
+-    },
+-    {
+-        'cid': '{eab9012e-5f74-4cbc-b2b5-a590235513cc}',
+-        'contract_ids': ['@mozilla.org/browser/browserglue;1'],
+-        'esModule': 'moz-src:///browser/components/BrowserGlue.sys.mjs',
+-        'constructor': 'BrowserGlue',
+-    },
+-]
+-
+-if (buildconfig.substs.get('MOZ_DEBUG') or
+-        buildconfig.substs.get('MOZ_DEV_EDITION') or
+-        buildconfig.substs.get('NIGHTLY_BUILD')):
+-    Classes += [
+-        {
+-            'cid': '{11c095b2-e42e-4bdf-9dd0-aed87595f6a4}',
+-            'contract_ids': ['@mozilla.org/test/startuprecorder;1'],
+-            'esModule': 'moz-src:///browser/components/StartupRecorder.sys.mjs',
+-            'constructor': 'StartupRecorder',
+-            'categories': {'app-startup': 'startupRecorder'},
+-            'processes': ProcessSelector.MAIN_PROCESS_ONLY,
+-        },
+-    ]
++# WebGPU-DOOM standalone chromeless shell:
++# BrowserContentHandler, BrowserGlue, and StartupRecorder are disabled so
++# toolkit/components/DefaultCLH.sys.mjs opens chrome://webgpu-doom/content/shell.xhtml
++# directly with zero Firefox browser chrome or initialization overhead.
++Classes = []
+diff --git a/browser/components/installerprefs/components.conf b/browser/components/installerprefs/components.conf
+index d66c6bb594..3fcd1b91d0 100644
+--- a/browser/components/installerprefs/components.conf
++++ b/browser/components/installerprefs/components.conf
+@@ -2,13 +2,5 @@
+ # License, v. 2.0. If a copy of the MPL was not distributed with this
+ # file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ 
+-Classes = [
+-    {
+-        'cid': '{cd8a6995-1f19-4cdd-9ed1-d6263302f594}',
+-        'contract_ids': ['@mozilla.org/installerprefs;1'],
+-        'esModule': 'moz-src:///browser/components/installerprefs/InstallerPrefs.sys.mjs',
+-        'constructor': 'InstallerPrefs',
+-        'categories': {'profile-after-change': 'InstallerPrefs'},
+-        'processes': ProcessSelector.MAIN_PROCESS_ONLY,
+-    },
+-]
++# Disabled for standalone chromeless WebGPU-DOOM shell.
++Classes = []
+diff --git a/browser/components/profiles/components.conf b/browser/components/profiles/components.conf
+index f78cb7d97d..3fcd1b91d0 100644
+--- a/browser/components/profiles/components.conf
++++ b/browser/components/profiles/components.conf
+@@ -2,14 +2,5 @@
+ # License, v. 2.0. If a copy of the MPL was not distributed with this
+ # file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ 
+-Classes = [
+-    {
+-        "cid": "{38971986-c834-4f52-bf17-5123fbc9dde5}",
+-        "contract_ids": ["@mozilla.org/browser/selectable-profiles-service-clh;1"],
+-        "categories": {
+-            "command-line-handler": "m-sps",
+-        },
+-        'esModule': "resource:///modules/profiles/SelectableProfileService.sys.mjs",
+-        "constructor": "CommandLineHandler",
+-    },
+-]
+\ No newline at end of file
++# Disabled for standalone chromeless WebGPU-DOOM shell.
++Classes = []
+diff --git a/browser/components/taskbartabs/components.conf b/browser/components/taskbartabs/components.conf
+index e059993ba1..3fcd1b91d0 100644
+--- a/browser/components/taskbartabs/components.conf
++++ b/browser/components/taskbartabs/components.conf
+@@ -2,14 +2,5 @@
+ # License, v. 2.0. If a copy of the MPL was not distributed with this
+ # file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ 
+-Classes = [
+-    {
+-        "cid": "{974fe39b-4584-4cb5-bf62-5c141aedc557}",
+-        "contract_ids": ["@mozilla.org/browser/taskbar-tabs-clh;1"],
+-        "categories": {
+-            "command-line-handler": "l-taskbar-tabs",
+-        },
+-        'esModule': "moz-src:///browser/components/taskbartabs/TaskbarTabsCmd.sys.mjs",
+-        "constructor": "CommandLineHandler",
+-    },
+-]
++# Disabled for standalone chromeless WebGPU-DOOM shell.
++Classes = []
+diff --git a/toolkit/mozapps/extensions/amManager.sys.mjs b/toolkit/mozapps/extensions/amManager.sys.mjs
+index e3d94a1474..396ee2bb70 100644
+--- a/toolkit/mozapps/extensions/amManager.sys.mjs
++++ b/toolkit/mozapps/extensions/amManager.sys.mjs
+@@ -34,6 +34,12 @@ const MSG_ADDON_EVENT = "WebAPIAddonEvent";
+ var AddonManager, AddonManagerPrivate;
+ 
+ export function amManager() {
++  if (Services.prefs.getBoolPref("webgpu-doom.disableAddons", false)) {
++    this._disabled = true;
++    this.wrappedJSObject = this;
++    return;
++  }
++
+   ({ AddonManager, AddonManagerPrivate } = ChromeUtils.importESModule(
+     "resource://gre/modules/AddonManager.sys.mjs"
+   ));
+@@ -53,6 +59,9 @@ export function amManager() {
+ 
+ amManager.prototype = {
+   observe(aSubject, aTopic) {
++    if (this._disabled) {
++      return;
++    }
+     switch (aTopic) {
+       case "addons-startup":
+         AddonManagerPrivate.startup();
+diff --git a/toolkit/content/jar.mn b/toolkit/content/jar.mn
+--- a/toolkit/content/jar.mn
++++ b/toolkit/content/jar.mn
+@@ -1,5 +1,6 @@
+ toolkit.jar:
+ %  content global %content/global/
++%  content webgpu-doom %content/global/webgpu-doom/
+    content/global/license.html
+    content/global/xul.css
+    content/global/autocomplete.css
+@@ -54,6 +55,10 @@
+    content/global/webgpu-doom/index.html         (webgpu-doom/index.html)
+    content/global/webgpu-doom/style.css          (webgpu-doom/style.css)
+    content/global/webgpu-doom/doom1.wad          (webgpu-doom/doom1.wad)
++   content/global/webgpu-doom/shell.xhtml        (webgpu-doom/shell.xhtml)
++   content/global/webgpu-doom/shell.js           (webgpu-doom/shell.js)
++   content/global/webgpu-doom/hiddenWindow.xhtml (webgpu-doom/hiddenWindow.xhtml)
++   content/global/webgpu-doom/hiddenWindow.js    (webgpu-doom/hiddenWindow.js)
+ *   content/global/buildconfig.html
+    content/global/buildconfig.css
+    content/global/colorpicker.html
+diff --git a/toolkit/content/webgpu-doom/shell.xhtml b/toolkit/content/webgpu-doom/shell.xhtml
+new file mode 100644
+index 0000000000..3c615c8e29
+--- /dev/null
++++ b/toolkit/content/webgpu-doom/shell.xhtml
+@@ -0,0 +1,92 @@
++<?xml version="1.0"?>
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++
++<?csp script-src chrome: moz-src: resource:; style-src chrome: 'unsafe-inline'; object-src 'none'; ?>
++
++<window id="webgpu-doom-window"
++        windowtype="navigator:browser"
++        title="WebGPU-DOOM"
++        width="1024"
++        height="760"
++        sizemode="normal"
++        accelerated="true"
++        xmlns:html="http://www.w3.org/1999/xhtml"
++        xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul">
++  <html:style>
++    :root, window {
++      margin: 0;
++      padding: 0;
++      width: 100%;
++      height: 100%;
++      background: #000;
++      overflow: hidden;
++      display: flex;
++      flex-direction: column;
++    }
++    #doom-browser {
++      flex: 1 1 auto;
++      width: 100%;
++      height: 100%;
++      min-width: 0;
++      min-height: 0;
++      margin: 0;
++      padding: 0;
++      border: 0;
++      display: block;
++    }
++  </html:style>
++
++  <script src="chrome://global/content/customElements.js"/>
++  <script src="chrome://webgpu-doom/content/shell.js"/>
++
++  <commandset id="doom-commands">
++    <command id="cmd_quitApp"/>
++    <command id="cmd_minimize"/>
++    <command id="cmd_zoom"/>
++    <command id="cmd_fullscreen"/>
++  </commandset>
++
++  <keyset id="doom-keys">
++    <key id="key_quitApp" key="q" modifiers="accel" command="cmd_quitApp"/>
++    <key id="key_hideApp" key="h" modifiers="accel"/>
++    <key id="key_hideOthers" key="h" modifiers="accel,alt"/>
++    <key id="key_minimize" key="m" modifiers="accel" command="cmd_minimize"/>
++    <key id="key_fullscreen" key="f" modifiers="accel,control" command="cmd_fullscreen"/>
++  </keyset>
++
++  <!-- Minimal native macOS menu bar: WebGPU-DOOM app menu + Window menu only.
++       No File, Edit, View, History, Bookmarks, Tools, Help, or Preferences. -->
++  <menubar id="main-menubar">
++    <menu id="windowMenu" label="Window">
++      <menupopup id="windowPopup">
++        <menuitem id="menu_minimize" label="Minimize" key="key_minimize" command="cmd_minimize"/>
++        <menuitem id="menu_zoom" label="Zoom" command="cmd_zoom"/>
++        <menuseparator/>
++        <menuitem id="menu_fullscreen" label="Enter Full Screen" key="key_fullscreen" command="cmd_fullscreen"/>
++        <menuseparator id="sep-window-list"/>
++      </menupopup>
++    </menu>
++    <box id="mac-application-menu-items" hidden="true">
++      <menuitem id="menu_mac_services" label="Services"/>
++      <menuitem id="menu_mac_hide_app" label="Hide WebGPU-DOOM" key="key_hideApp"/>
++      <menuitem id="menu_mac_hide_others" label="Hide Others" key="key_hideOthers"/>
++      <menuitem id="menu_mac_show_all" label="Show All"/>
++      <menuitem id="menu_FileQuitItem" label="Quit WebGPU-DOOM" key="key_quitApp" command="cmd_quitApp"/>
++    </box>
++  </menubar>
++
++  <!-- Container for Gecko SelectParent <select> dropdowns (e.g. #render-pack) -->
++  <popupset id="mainPopupSet"/>
++
++  <!-- Single full-bleed content browser locked exclusively to about:webgpu-doom -->
++  <browser id="doom-browser"
++           type="content"
++           remote="true"
++           remoteType="privilegedabout"
++           primary="true"
++           maychangeremoteness="true"
++           disableglobalhistory="true"
++           flex="1"/>
++</window>
+diff --git a/toolkit/content/webgpu-doom/shell.js b/toolkit/content/webgpu-doom/shell.js
+new file mode 100644
+index 0000000000..7944eeb3fa
+--- /dev/null
++++ b/toolkit/content/webgpu-doom/shell.js
+@@ -0,0 +1,323 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++"use strict";
++
++(() => {
++  const TARGET_URL = "about:webgpu-doom";
++  const SYSTEM_PRINCIPAL = Services.scriptSecurityManager.getSystemPrincipal();
++
++  let quitting = false;
++  let browser = null;
++  let startupNotified = false;
++
++  function quitApp() {
++    if (quitting) {
++      return;
++    }
++    quitting = true;
++    try {
++      Services.startup.quit(Ci.nsIAppStartup.eAttemptQuit);
++    } catch (ex) {
++      console.error("[webgpu-doom-shell] quit failed:", ex);
++    }
++  }
++
++  function focusDoom() {
++    if (!browser) {
++      return;
++    }
++    try {
++      browser.focus();
++    } catch {}
++  }
++
++  function loadDoom() {
++    if (!browser) {
++      return;
++    }
++    try {
++      browser.loadURI(Services.io.newURI(TARGET_URL), {
++        triggeringPrincipal: SYSTEM_PRINCIPAL,
++      });
++    } catch (ex) {
++      console.error("[webgpu-doom-shell] loadURI failed:", ex);
++    }
++  }
++
++  function updateFullScreenLabel() {
++    const item = document.getElementById("menu_fullscreen");
++    if (item) {
++      item.setAttribute(
++        "label",
++        window.fullScreen ? "Exit Full Screen" : "Enter Full Screen"
++      );
++    }
++  }
++
++  function notifyStartupComplete() {
++    if (startupNotified) {
++      return;
++    }
++    startupNotified = true;
++    window.gBrowserInit.delayedStartupFinished = true;
++    try {
++      Services.obs.notifyObservers(window, "browser-delayed-startup-finished");
++      Services.obs.notifyObservers(null, "browser-idle-startup-tasks-finished");
++    } catch (ex) {
++      console.error("[webgpu-doom-shell] startup notify failed:", ex);
++    }
++  }
++
++  // Minimal locked-down nsIBrowserDOMWindow: unconditionally refuses any attempt
++  // to open popups, new tabs, or secondary browser windows.
++  const lockedBrowserDOMWindow = {
++    QueryInterface: ChromeUtils.generateQI(["nsIBrowserDOMWindow"]),
++
++    createContentWindow() {
++      throw Components.Exception(
++        "New windows and tabs are disabled in WebGPU-DOOM",
++        Cr.NS_ERROR_ABORT
++      );
++    },
++    createContentWindowInFrame() {
++      throw Components.Exception(
++        "New windows and tabs are disabled in WebGPU-DOOM",
++        Cr.NS_ERROR_ABORT
++      );
++    },
++    openURI() {
++      throw Components.Exception(
++        "Navigation outside about:webgpu-doom is disabled",
++        Cr.NS_ERROR_ABORT
++      );
++    },
++    openURIInFrame() {
++      throw Components.Exception(
++        "Navigation outside about:webgpu-doom is disabled",
++        Cr.NS_ERROR_ABORT
++      );
++    },
++    canClose() {
++      return true;
++    },
++    get tabCount() {
++      return 1;
++    },
++  };
++
++  // Lock navigation strictly to about:webgpu-doom.
++  const navigationGuard = {
++    QueryInterface: ChromeUtils.generateQI([
++      "nsIWebProgressListener",
++      "nsISupportsWeakReference",
++    ]),
++    onLocationChange(aWebProgress, aRequest, aLocation) {
++      if (!aWebProgress || !aWebProgress.isTopLevel) {
++        return;
++      }
++      const spec = aLocation ? aLocation.spec : "";
++      if (spec && spec !== TARGET_URL && spec !== "about:blank") {
++        console.warn(
++          `[webgpu-doom-shell] Blocked navigation to ${spec}; returning to ${TARGET_URL}`
++        );
++        try {
++          browser.stop();
++        } catch {}
++        loadDoom();
++      }
++    },
++    onStateChange() {},
++    onProgressChange() {},
++    onStatusChange() {},
++    onSecurityChange() {},
++    onContentBlockingEvent() {},
++  };
++
++  // Expose minimal read-only single-browser facade for Gecko WebDriver BiDi &
++  // Marionette test harnesses without loading Firefox's Tabbrowser.
++  let singleTab = null;
++  window.gBrowserInit = {
++    delayedStartupFinished: false,
++    idleTasksFinished: Promise.resolve(),
++  };
++
++  function installSingleBrowserFacade(br) {
++    singleTab = {
++      linkedBrowser: br,
++      ownerGlobal: window,
++      linkedPanel: "webgpu-doom-panel",
++      selected: true,
++    };
++
++    window.gBrowser = {
++      get selectedBrowser() {
++        return br;
++      },
++      get selectedTab() {
++        return singleTab;
++      },
++      set selectedTab(_val) {
++        // Single locked viewport; tab switching is disabled.
++      },
++      get tabs() {
++        return [singleTab];
++      },
++      get browsers() {
++        return [br];
++      },
++      getTabForBrowser(candidate) {
++        return candidate === br ? singleTab : null;
++      },
++      addTab() {
++        throw Components.Exception(
++          "New tabs are disabled in WebGPU-DOOM",
++          Cr.NS_ERROR_ABORT
++        );
++      },
++      removeTab() {
++        quitApp();
++      },
++    };
++  }
++
++  // Block all Firefox browser navigation, tab, window, and devtools shortcuts
++  // while keeping EVERY DOOM gameplay key (WASD, arrows, 1-7, Ctrl, Alt/Option,
++  // Shift, Space, Tab, Esc, F1-F12, Enter, Backspace, Pause, =, -) untouched.
++  window.addEventListener(
++    "keydown",
++    event => {
++      if (!event.metaKey) {
++        return;
++      }
++
++      const key = (event.key || "").toLowerCase();
++
++      // Allow standard macOS standalone game window shortcuts only.
++      if (key === "q" && !event.altKey && !event.ctrlKey && !event.shiftKey) {
++        event.preventDefault();
++        event.stopPropagation();
++        quitApp();
++        return;
++      }
++      if (key === "w" && !event.altKey && !event.ctrlKey && !event.shiftKey) {
++        event.preventDefault();
++        event.stopPropagation();
++        quitApp();
++        return;
++      }
++      if (key === "m" && !event.altKey && !event.ctrlKey && !event.shiftKey) {
++        event.preventDefault();
++        event.stopPropagation();
++        window.minimize();
++        return;
++      }
++      if (key === "f" && event.ctrlKey && !event.altKey && !event.shiftKey) {
++        event.preventDefault();
++        event.stopPropagation();
++        window.fullScreen = !window.fullScreen;
++        updateFullScreenLabel();
++        return;
++      }
++      if (key === "h" && !event.ctrlKey && !event.shiftKey) {
++        // Native macOS Hide App (Cmd+H) / Hide Others (Opt+Cmd+H)
++        return;
++      }
++
++      // Suppress every other Cmd+* browser shortcut (Cmd+T, Cmd+N, Cmd+Shift+P,
++      // Cmd+L, Cmd+K, Cmd+O, Cmd+Shift+T, Cmd+1..9, Cmd+R, Cmd+U, Cmd+,, DevTools, etc.)
++      event.preventDefault();
++      event.stopPropagation();
++    },
++    true
++  );
++
++  // Disable browser context menus and drag-and-drop URL navigation.
++  for (const type of ["contextmenu", "dragover", "drop"]) {
++    window.addEventListener(
++      type,
++      event => {
++        event.preventDefault();
++        event.stopPropagation();
++      },
++      true
++    );
++  }
++
++  window.addEventListener("DOMContentLoaded", () => {
++    document.title = "WebGPU-DOOM";
++    browser = document.getElementById("doom-browser");
++    if (!browser) {
++      console.error("[webgpu-doom-shell] Missing #doom-browser element");
++      return;
++    }
++
++    // WebDriver BiDi NavigableManager keys browsing contexts off browser.permanentKey.
++    if (!browser.permanentKey) {
++      browser.permanentKey = {};
++    }
++
++    // Wire native macOS menu commands (no inline handlers; strict CSP).
++    document.getElementById("cmd_quitApp")?.addEventListener("command", quitApp);
++    document.getElementById("cmd_minimize")?.addEventListener("command", () => {
++      window.minimize();
++    });
++    document.getElementById("cmd_zoom")?.addEventListener("command", () => {
++      if (window.windowState === window.STATE_MAXIMIZED) {
++        window.restore();
++      } else {
++        window.maximize();
++      }
++    });
++    document
++      .getElementById("cmd_fullscreen")
++      ?.addEventListener("command", () => {
++        window.fullScreen = !window.fullScreen;
++        updateFullScreenLabel();
++      });
++
++    // Lock down window.browserDOMWindow and expose minimal gBrowser facade.
++    try {
++      window.docShell.treeOwner
++        .QueryInterface(Ci.nsIInterfaceRequestor)
++        .getInterface(Ci.nsIAppWindow);
++      window.browserDOMWindow = lockedBrowserDOMWindow;
++    } catch (ex) {
++      console.warn("[webgpu-doom-shell] browserDOMWindow attach warn:", ex);
++    }
++
++    installSingleBrowserFacade(browser);
++
++    try {
++      browser.addProgressListener(
++        navigationGuard,
++        Ci.nsIWebProgress.NOTIFY_LOCATION
++      );
++    } catch (ex) {
++      console.warn("[webgpu-doom-shell] progressListener attach warn:", ex);
++    }
++
++    // Load about:webgpu-doom immediately.
++    loadDoom();
++  });
++
++  window.addEventListener("load", () => {
++    document.title = "WebGPU-DOOM";
++    updateFullScreenLabel();
++    focusDoom();
++    notifyStartupComplete();
++  });
++
++  window.addEventListener("activate", focusDoom);
++  window.addEventListener("fullscreen", updateFullScreenLabel);
++
++  // Clicking the red macOS close button exits the standalone game cleanly
++  // instead of leaving an orphaned hidden process running in the Dock.
++  window.addEventListener("close", event => {
++    if (!quitting) {
++      event.preventDefault();
++      quitApp();
++    }
++  });
++})();
+diff --git a/toolkit/content/webgpu-doom/hiddenWindow.xhtml b/toolkit/content/webgpu-doom/hiddenWindow.xhtml
+new file mode 100644
+index 0000000000..93321f4e45
+--- /dev/null
++++ b/toolkit/content/webgpu-doom/hiddenWindow.xhtml
+@@ -0,0 +1,36 @@
++<?xml version="1.0"?>
++<!-- This Source Code Form is subject to the terms of the Mozilla Public
++   - License, v. 2.0. If a copy of the MPL was not distributed with this
++   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
++
++<?csp script-src chrome: moz-src: resource:; object-src 'none'; ?>
++
++<window id="webgpu-doom-hidden-window"
++        xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul">
++  <script src="chrome://webgpu-doom/content/hiddenWindow.js"/>
++
++  <commandset id="doom-hidden-commands">
++    <command id="cmd_quitApp"/>
++  </commandset>
++
++  <keyset id="doom-hidden-keys">
++    <key id="key_quitApp" key="q" modifiers="accel" command="cmd_quitApp"/>
++    <key id="key_hideApp" key="h" modifiers="accel"/>
++    <key id="key_hideOthers" key="h" modifiers="accel,alt"/>
++  </keyset>
++
++  <menubar id="main-menubar">
++    <menu id="windowMenu" label="Window">
++      <menupopup id="windowPopup">
++        <menuseparator id="sep-window-list"/>
++      </menupopup>
++    </menu>
++    <box id="mac-application-menu-items" hidden="true">
++      <menuitem id="menu_mac_services" label="Services"/>
++      <menuitem id="menu_mac_hide_app" label="Hide WebGPU-DOOM" key="key_hideApp"/>
++      <menuitem id="menu_mac_hide_others" label="Hide Others" key="key_hideOthers"/>
++      <menuitem id="menu_mac_show_all" label="Show All"/>
++      <menuitem id="menu_FileQuitItem" label="Quit WebGPU-DOOM" key="key_quitApp" command="cmd_quitApp"/>
++    </box>
++  </menubar>
++</window>
+diff --git a/toolkit/content/webgpu-doom/hiddenWindow.js b/toolkit/content/webgpu-doom/hiddenWindow.js
+new file mode 100644
+index 0000000000..10b0ac22fa
+--- /dev/null
++++ b/toolkit/content/webgpu-doom/hiddenWindow.js
+@@ -0,0 +1,11 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++"use strict";
++
++window.addEventListener("DOMContentLoaded", () => {
++  document.getElementById("cmd_quitApp")?.addEventListener("command", () => {
++    Services.startup.quit(Ci.nsIAppStartup.eAttemptQuit);
++  });
++});

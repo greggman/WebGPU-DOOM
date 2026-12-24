@@ -53,6 +53,15 @@ WEBGPU_DOOM_PREFS = """\
 // Native Porffor + Gecko (Zero-JS) WebGPU-DOOM minimal runtime preferences.
 // Named with `00-` prefix so Gecko's reverse-alphabetical pref_LoadPrefsInDir
 // loads this file last and overrides firefox.js defaults.
+pref("toolkit.defaultChromeURI", "chrome://webgpu-doom/content/shell.xhtml");
+pref("toolkit.defaultChromeFeatures", "chrome,dialog=no,all");
+pref("toolkit.singletonWindowType", "navigator:browser");
+pref("browser.hiddenWindowChromeURL", "chrome://webgpu-doom/content/hiddenWindow.xhtml");
+pref("webgpu-doom.disableAddons", true);
+pref("devtools.policy.disabled", true);
+pref("general.autoScroll", false);
+pref("middlemouse.contentLoadURL", false);
+pref("middlemouse.openNewWindow", false);
 pref("browser.startup.homepage", "about:webgpu-doom");
 pref("browser.startup.page", 1);
 pref("browser.startup.firstrunSkipsHomepage", false);
@@ -72,6 +81,9 @@ pref("app.shield.optoutstudies.enabled", false);
 pref("nimbus.telemetry.targetingContextEnabled", false);
 pref("messaging-system.rsexperimentloader.enabled", false);
 pref("services.settings.poll_interval", 0);
+pref("services.settings.server", "data:,#remote-settings-dummy/v1");
+pref("security.remote_settings.intermediates.enabled", false);
+pref("security.OCSP.enabled", 0);
 pref("browser.region.network.url", "");
 pref("browser.search.update", false);
 pref("browser.newtabpage.activity-stream.feeds.topsites", false);

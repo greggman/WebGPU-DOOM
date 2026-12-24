@@ -156,6 +156,13 @@ async function main() {
       return buf;
     };
 
+    const readPngDims = (buf) => {
+      if (buf.length < 24 || buf.readUInt32BE(0) !== 0x89504e47) {
+        return { width: 0, height: 0 };
+      }
+      return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+    };
+
     const keyTap = async (value, holdMs = 80) => {
       await send('input.performActions', {
         context: ctx.context,
@@ -170,6 +177,19 @@ async function main() {
             ],
           },
         ],
+      });
+    };
+
+    const keyChord = async (mods, value, holdMs = 80) => {
+      const actions = [];
+      for (const m of mods) actions.push({ type: 'keyDown', value: m });
+      actions.push({ type: 'keyDown', value });
+      actions.push({ type: 'pause', duration: holdMs });
+      actions.push({ type: 'keyUp', value });
+      for (const m of [...mods].reverse()) actions.push({ type: 'keyUp', value: m });
+      await send('input.performActions', {
+        context: ctx.context,
+        actions: [{ type: 'key', id: 'kbd', actions }],
       });
     };
 
@@ -208,9 +228,43 @@ async function main() {
       });
     };
 
-    // 1. Capture native title screen (before any input)
+    // 1. Capture native title screen (before any input) & verify chromeless full-bleed viewport
     const titleBuf = await capture(shots.title);
-    console.log(`[verify-doom] Captured title screen (${titleBuf.length} bytes)`);
+    const titleDims = readPngDims(titleBuf);
+    const cssViewportHeight = titleDims.width > 0 ? Math.round((titleDims.height / titleDims.width) * 1024) : 0;
+    console.log(
+      `[verify-doom] Captured title screen (${titleBuf.length} bytes, ${titleDims.width}x${titleDims.height} px, ~1024x${cssViewportHeight} CSS px)`
+    );
+
+    // Verify chromeless lockdown: Cmd+T, Cmd+L, Cmd+N, Cmd+Shift+P, Cmd+K, Cmd+O, Cmd+, must do nothing,
+    // and browsingContext.create({ type: 'tab' }) must be rejected!
+    const META = '\uE03D';
+    const SHIFT = '\uE008';
+    await keyChord([META], 't');
+    await keyChord([META], 'l');
+    await keyChord([META], 'n');
+    await keyChord([META, SHIFT], 'p');
+    await keyChord([META], 'k');
+    await keyChord([META], 'o');
+    await keyChord([META], ',');
+    await sleep(300);
+
+    const treeAfterKeys = await send('browsingContext.getTree', {});
+    const windowsAfterKeys = await send('browser.getClientWindows', {});
+    let tabCreateRejected = false;
+    try {
+      await send('browsingContext.create', { type: 'tab' });
+    } catch {
+      tabCreateRejected = true;
+    }
+
+    const chromelessOk = {
+      singleContext: treeAfterKeys.contexts.length === 1 && treeAfterKeys.contexts[0].url === 'about:webgpu-doom',
+      singleWindow: (windowsAfterKeys.clientWindows ?? []).length === 1,
+      fullBleedViewport: cssViewportHeight >= 720,
+      tabCreateRejected,
+    };
+    console.log('[verify-doom] Chromeless lockdown checks:', JSON.stringify(chromelessOk));
 
     // 2. Start New Game on E1M1: Enter x4 (Menu -> New Game -> Episode 1 -> Hurt Me Plenty)
     for (let i = 0; i < 4; i++) {
@@ -283,7 +337,15 @@ async function main() {
     console.log(`[verify-doom] Captured DOM Controls popover + crosshair (${ctrlBuf.length} bytes)`);
 
     globalThis.__unifiedUiOk = { rendererWebglDisabled, offlineEditorTextareaOk };
+    try {
+      await send('browser.close', {});
+    } catch {
+      // ignore socket close on exit
+    }
     ws.close();
+    // Stash chromeless verification results for assertions below
+    globalThis.__chromelessOk = chromelessOk;
+    globalThis.__cssViewportHeight = cssViewportHeight;
   } finally {
     proc.kill('SIGTERM');
     await sleep(600);
@@ -309,13 +371,21 @@ async function main() {
     ['Native localStorage persisted user preference', 'localStorage.setItem('],
   ];
 
+  const chromeless = globalThis.__chromelessOk ?? {};
+  const chromelessChecks = [
+    ['Chromeless shell: single about:webgpu-doom context after Cmd+T/L/N/Shift+P/K/O/,', !!chromeless.singleContext],
+    ['Chromeless shell: single window after Cmd+N/Cmd+Shift+P', !!chromeless.singleWindow],
+    [`Chromeless shell: full-bleed content viewport (1024x${globalThis.__cssViewportHeight ?? 0} CSS px >= 720, zero Firefox chrome)`, !!chromeless.fullBleedViewport],
+    ['Chromeless shell: programmatic new-tab creation rejected', !!chromeless.tabCreateRejected],
+  ];
+
   const failures = [];
   const unifiedUi = globalThis.__unifiedUiOk ?? {};
   const unifiedChecks = [
     ['Unified toolbar: #renderer-select disables WebGL option in native WebGPU-only mode', !!unifiedUi.rendererWebglDisabled],
     ['Unified shader editor: #editbtn falls back cleanly to offline <textarea> (0 CDN errors)', !!unifiedUi.offlineEditorTextareaOk],
   ];
-  for (const [label, ok] of unifiedChecks) {
+  for (const [label, ok] of [...chromelessChecks, ...unifiedChecks]) {
     if (ok) console.log(`  PASS: ${label}`);
     else {
       console.error(`  FAIL: ${label}`);

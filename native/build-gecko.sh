@@ -90,13 +90,16 @@ if ! grep -q "defined(PORF_EMBED)" "$PORFFOR_DIR/compiler/render.js"; then
   git -C "$PORFFOR_DIR" apply "$REPO_ROOT/native/porffor-patches/0001-embed-dylib-mode.patch"
 fi
 
-# 2. Ensure Gecko patches are applied if dom/webgpu_doom does not exist yet
+# 2. Ensure Gecko patches are applied if dom/webgpu_doom or chromeless shell does not exist yet
 if [[ ! -d "$GECKO_DIR/dom/webgpu_doom" ]] && compgen -G "$REPO_ROOT/native/gecko-patches/*.patch" > /dev/null; then
   echo "[build-gecko] Applying Gecko patches from native/gecko-patches/..."
   for patch in "$REPO_ROOT"/native/gecko-patches/*.patch; do
     echo "  -> $(basename "$patch")"
     git -C "$GECKO_DIR" apply "$patch"
   done
+elif [[ ! -f "$GECKO_DIR/toolkit/content/webgpu-doom/shell.xhtml" ]] && [[ -f "$REPO_ROOT/native/gecko-patches/0004-chromeless-webgpu-doom-shell.patch" ]]; then
+  echo "[build-gecko] Applying chromeless shell patch 0004-chromeless-webgpu-doom-shell.patch..."
+  git -C "$GECKO_DIR" apply "$REPO_ROOT/native/gecko-patches/0004-chromeless-webgpu-doom-shell.patch"
 fi
 
 # 3. Compile TypeScript -> Porffor AOT C -> static ARM64 archive

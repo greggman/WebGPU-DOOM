@@ -67,6 +67,12 @@ if [[ ! -f "$CLIP_PLUGIN" ]]; then
   BUILD_ONLY=1 "$REPO_ROOT/native/llvm-clip-pass/build-and-test.sh" "$(dirname "$CLIP_PLUGIN")"
 fi
 
+# 1.5 Ensure chromeless shell patch is applied in Gecko checkout
+if [[ ! -f "$GECKO_DIR/toolkit/content/webgpu-doom/shell.xhtml" ]] && [[ -f "$REPO_ROOT/native/gecko-patches/0004-chromeless-webgpu-doom-shell.patch" ]]; then
+  echo "[build-pruned] Applying chromeless shell patch 0004-chromeless-webgpu-doom-shell.patch..."
+  git -C "$GECKO_DIR" apply "$REPO_ROOT/native/gecko-patches/0004-chromeless-webgpu-doom-shell.patch"
+fi
+
 # 2. Optionally rebuild & sync Porffor AOT static archive + single unified HTML/CSS assets
 if [[ "$RELINK_ONLY" -eq 0 ]]; then
   mkdir -p "$GECKO_DIR/dom/webgpu_doom" "$GECKO_DIR/toolkit/content/webgpu-doom"

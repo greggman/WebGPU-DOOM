@@ -52,6 +52,15 @@ cat > "$PREFS_FILE" <<'EOF'
 // Native Porffor + Gecko (Zero-JS) WebGPU-DOOM default startup preferences.
 // Loaded last by Gecko's reverse-alphabetical pref_LoadPrefsInDir so these
 // cleanly override browser/defaults/preferences/firefox.js.
+pref("toolkit.defaultChromeURI", "chrome://webgpu-doom/content/shell.xhtml");
+pref("toolkit.defaultChromeFeatures", "chrome,dialog=no,all");
+pref("toolkit.singletonWindowType", "navigator:browser");
+pref("browser.hiddenWindowChromeURL", "chrome://webgpu-doom/content/hiddenWindow.xhtml");
+pref("webgpu-doom.disableAddons", true);
+pref("devtools.policy.disabled", true);
+pref("general.autoScroll", false);
+pref("middlemouse.contentLoadURL", false);
+pref("middlemouse.openNewWindow", false);
 pref("browser.startup.homepage", "about:webgpu-doom");
 pref("browser.startup.page", 1);
 pref("browser.startup.firstrunSkipsHomepage", false);
@@ -68,6 +77,10 @@ pref("toolkit.telemetry.unified", false);
 pref("toolkit.telemetry.archive.enabled", false);
 pref("app.normandy.enabled", false);
 pref("messaging-system.rsexperimentloader.enabled", false);
+pref("services.settings.poll_interval", 0);
+pref("services.settings.server", "data:,#remote-settings-dummy/v1");
+pref("security.remote_settings.intermediates.enabled", false);
+pref("security.OCSP.enabled", 0);
 pref("media.gmp-provider.enabled", false);
 pref("media.gmp-gmpopenh264.enabled", false);
 pref("media.gmp-widevinecdm.enabled", false);

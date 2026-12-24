@@ -75,9 +75,9 @@ echo "[collect-coverage] Phase B: Merging .profraw files & analyzing exact funct
 python3 "$SCRIPT_DIR/analyze-gecko-coverage.py" \
   --xul "$BASE_XUL" \
   --objdir "$BASE_OBJDIR" \
-  --app-bundle "$BASE_APP" \
+  --app-bundle "$COV_APP" \
   --profraw-dir "$PROF_DIR" \
-  --trace-logs "$SUITE_DIR/session1.log" "$SUITE_DIR/session2.log" "$SUITE_DIR/standalone-cold.log" "$SUITE_DIR/standalone-warm.log" \
+  --trace-logs "$SUITE_DIR/session1.log" "$SUITE_DIR/session2.log" "$SUITE_DIR/standalone-cold.log" "$SUITE_DIR/standalone-warm.log" "$SUITE_DIR/plain-cold.log" "$SUITE_DIR/plain-warm.log" \
   --out-dir "$ANALYSIS_DIR"
 
 echo "[collect-coverage] Complete!"

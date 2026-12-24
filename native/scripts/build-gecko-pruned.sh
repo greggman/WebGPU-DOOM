@@ -67,18 +67,27 @@ if [[ ! -f "$CLIP_PLUGIN" ]]; then
   BUILD_ONLY=1 "$REPO_ROOT/native/llvm-clip-pass/build-and-test.sh" "$(dirname "$CLIP_PLUGIN")"
 fi
 
-# 2. Optionally rebuild & sync Porffor AOT static archive + assets
-if [[ "$SKIP_PORFFOR" -eq 0 && "$RELINK_ONLY" -eq 0 ]]; then
-  if [[ ! -f "$GECKO_DIR/dom/webgpu_doom/libwebgpu_doom_porf.a" ]]; then
-    echo "[build-pruned] Building Porffor AOT archive..."
+# 2. Optionally rebuild & sync Porffor AOT static archive + single unified HTML/CSS assets
+if [[ "$RELINK_ONLY" -eq 0 ]]; then
+  mkdir -p "$GECKO_DIR/dom/webgpu_doom" "$GECKO_DIR/toolkit/content/webgpu-doom"
+  cp "$REPO_ROOT/native/bridge/gecko_bridge.h" "$GECKO_DIR/dom/webgpu_doom/gecko_bridge.h"
+  node "$REPO_ROOT/native/scripts/stage-about-html.mjs" \
+    "$REPO_ROOT/index.html" \
+    "$GECKO_DIR/toolkit/content/webgpu-doom/index.html"
+  cp "$REPO_ROOT/style.css" "$GECKO_DIR/toolkit/content/webgpu-doom/style.css"
+  if [[ "$SKIP_PORFFOR" -eq 0 ]]; then
+    echo "[build-pruned] Building Porffor AOT WebGPU-only archive (native/doom/entry.ts -> src/doom-webgpu.ts)..."
     PORFFOR_DIR="${PORFFOR_DIR:-$HOME/src/CanadaHonk+porffor}" \
       node --import "$REPO_ROOT/native/scripts/porffor-loader.mjs" \
       "$REPO_ROOT/native/scripts/compile-porffor.mjs" \
-      --entry "$REPO_ROOT/src/main.ts" \
+      --entry "$REPO_ROOT/native/doom/entry.ts" \
       --inject "$REPO_ROOT/native/runtime/gecko-globals.ts" \
       --out "$REPO_ROOT/native/build/doom" \
       --archive "$REPO_ROOT/native/build/libwebgpu_doom_porf.a"
-    cp "$REPO_ROOT/native/build/libwebgpu_doom_porf.a" "$GECKO_DIR/dom/webgpu_doom/libwebgpu_doom_porf.a"
+    if [[ ! -f "$GECKO_DIR/dom/webgpu_doom/libwebgpu_doom_porf.a" ]] || ! cmp -s "$REPO_ROOT/native/build/libwebgpu_doom_porf.a" "$GECKO_DIR/dom/webgpu_doom/libwebgpu_doom_porf.a"; then
+      cp "$REPO_ROOT/native/build/libwebgpu_doom_porf.a" "$GECKO_DIR/dom/webgpu_doom/libwebgpu_doom_porf.a"
+      touch "$GECKO_DIR/dom/webgpu_doom/NativeWebGPUDoom.cpp"
+    fi
   fi
 fi
 
@@ -132,27 +141,27 @@ else
   echo "  stats file: $STATS_FILE"
 fi
 
-# 5. If --relink-only, remove target Mach-O dylibs so ./mach build relinks ONLY them (~60-90s!)
-if [[ "$RELINK_ONLY" -eq 1 ]]; then
-  echo "[build-pruned] Relink-only: removing staged & built XUL + secondary dylibs to force ThinLTO relink..."
-  rm -f \
-    "$OBJDIR/toolkit/library/build/XUL" \
-    "$OBJDIR/dist/bin/XUL" \
-    "$OBJDIR/dist/Nightly.app/Contents/MacOS/XUL" \
-    "$OBJDIR/media/ffvpx/libavcodec/libmozavcodec.dylib" \
-    "$OBJDIR/config/external/gkcodecs/libgkcodecs.dylib" \
-    "$OBJDIR/dist/bin/libgkcodecs.dylib" \
-    "$OBJDIR/dist/Nightly.app/Contents/MacOS/libgkcodecs.dylib" \
-    "$OBJDIR/security/nss/lib/nss/nss_nss3/libnss3.dylib" \
-    "$OBJDIR/dist/bin/libnss3.dylib" \
-    "$OBJDIR/dist/Nightly.app/Contents/MacOS/libnss3.dylib" \
-    "$OBJDIR/mozglue/build/libmozglue.dylib" \
-    "$OBJDIR/dist/bin/libmozglue.dylib" \
-    "$OBJDIR/dist/Nightly.app/Contents/MacOS/libmozglue.dylib" \
-    "$OBJDIR/config/external/lgpllibs/liblgpllibs.dylib" \
-    "$OBJDIR/dist/bin/liblgpllibs.dylib" \
-    "$OBJDIR/dist/Nightly.app/Contents/MacOS/liblgpllibs.dylib"
-fi
+# 5. Always remove ThinLTO-linked target Mach-O dylibs before ./mach build so
+# switching between audit / diag / trap / layer1 NEVER mixes stale dylibs from
+# a prior clip mode (~60-90s incremental ThinLTO relink!).
+echo "[build-pruned] Removing staged & built XUL + secondary ThinLTO dylibs so all dylibs match --mode $MODE..."
+rm -f \
+  "$OBJDIR/toolkit/library/build/XUL" \
+  "$OBJDIR/dist/bin/XUL" \
+  "$OBJDIR/dist/Nightly.app/Contents/MacOS/XUL" \
+  "$OBJDIR/media/ffvpx/libavcodec/libmozavcodec.dylib" \
+  "$OBJDIR/config/external/gkcodecs/libgkcodecs.dylib" \
+  "$OBJDIR/dist/bin/libgkcodecs.dylib" \
+  "$OBJDIR/dist/Nightly.app/Contents/MacOS/libgkcodecs.dylib" \
+  "$OBJDIR/security/nss/lib/nss/nss_nss3/libnss3.dylib" \
+  "$OBJDIR/dist/bin/libnss3.dylib" \
+  "$OBJDIR/dist/Nightly.app/Contents/MacOS/libnss3.dylib" \
+  "$OBJDIR/mozglue/build/libmozglue.dylib" \
+  "$OBJDIR/dist/bin/libmozglue.dylib" \
+  "$OBJDIR/dist/Nightly.app/Contents/MacOS/libmozglue.dylib" \
+  "$OBJDIR/config/external/lgpllibs/liblgpllibs.dylib" \
+  "$OBJDIR/dist/bin/liblgpllibs.dylib" \
+  "$OBJDIR/dist/Nightly.app/Contents/MacOS/liblgpllibs.dylib"
 
 echo "[build-pruned] Running ./mach build..."
 ./mach build

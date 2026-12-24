@@ -464,6 +464,7 @@ async function main() {
   const phase = (name) => console.log(`[coverage-suite +${((Date.now() - t0) / 1000).toFixed(1)}s] ${name}`);
 
   let endoomLocated = false;
+  let unifiedFiltersAndEditorOk = false;
   let customPersistedAfterRestart = false;
   let exit1 = null;
   let exit2 = null;
@@ -813,8 +814,31 @@ async function main() {
     await s1.keyTap(KEY.TAB, 70); // Close Automap
     await sleep(250);
 
-    // --- Phase 9: ALL Web UI Controls (#controls-panel), Slider, Checkboxes, Reset, Vertical Look, ENDOOM ---
-    phase('Phase 9: Web UI #controls-panel (every toggle, range slider, Reset, close modes) & ENDOOM overlay');
+    // --- Phase 9: Unified Filters/Editor + ALL Web UI Controls (#controls-panel), Slider, Checkboxes, Reset, Vertical Look, ENDOOM ---
+    phase('Phase 9: Unified single-entrypoint filters/editor, #controls-panel (every toggle, slider, Reset) & ENDOOM overlay');
+
+    // Exercise unified single-entrypoint UI: Graphical Filters panel, live Metal WGSL
+    // post-processing, Water PBR toggle, offline <textarea> shader editor, & native WebGPU-only #renderer-select.
+    const rendererWebglDisabled = (await s1.locate('#renderer-select option[value="webgl"][disabled]')).length > 0;
+    await s1.clickElement('#filters-btn');
+    await sleep(250);
+    await s1.clickElement('#fx-water-pbr');
+    await sleep(120);
+    await s1.clickElement('#fx-select-screen');
+    await sleep(120);
+    await s1.keyTap('m', 50); // Select MattiasCRT WGSL screen filter (change listener focuses canvas)
+    await sleep(350);
+    await s1.clickElement('#fx-reset-btn');
+    await sleep(200);
+    await s1.clickElement('#fx-close-btn');
+    await sleep(180);
+    await s1.clickElement('#editbtn');
+    await sleep(350);
+    const offlineEditorTextarea = (await s1.locate('#editor-host textarea')).length > 0;
+    await s1.clickElement('#editbtn');
+    await sleep(200);
+    unifiedFiltersAndEditorOk = rendererWebglDisabled && offlineEditorTextarea;
+
     await s1.clickElement('#controls-btn');
     await sleep(300);
 
@@ -858,7 +882,7 @@ async function main() {
     await sleep(200);
     await s1.clickElement('#controls-btn');
     await sleep(200);
-    await s1.clickElement('#screen', -200, 0); // Outside click closes panel
+    await s1.clickElement('#screen', 350, 0); // Outside click closes panel
     await sleep(250);
 
     // Exercise vertical mouselook + crosshair live frame!
@@ -1063,6 +1087,7 @@ async function main() {
     ['Native AudioContext created, resumed & played SFX/OPL2', log1.includes('AudioContext::CreateNative created') && log1.includes('AudioContext::ResumeNative called') && log1.includes('AudioBufferSourceNode::Start #1')],
     [`Multi-level tour built E1M1–E1M9 (${levelBuilds.length} builds, ${distinctLevelGeos} distinct maps)`, levelBuilds.length >= 13 && distinctLevelGeos >= 8],
     ['Native localStorage persisted user preferences & Save/Load round-trip', log1.includes('localStorage.setItem(')],
+    ['Unified single-entrypoint controls: WebGPU-only #renderer-select, WGSL post-process filters & offline <textarea> editor', unifiedFiltersAndEditorOk],
     ['ENDOOM 80x25 VGA DOM overlay rendered & dismissed', endoomLocated],
     ['Session 1 clean graceful shutdown (code=0, TeardownBridgeForDocument)', exit1?.code === 0 && log1.includes('TeardownBridgeForDocument')],
     ['Session 2 warm-profile restart rendered 60+ frames & shut down cleanly', exit2?.code === 0 && log2.includes('Queue::Submit frame #60') && log2.includes('TeardownBridgeForDocument')],
@@ -1089,7 +1114,7 @@ async function main() {
   if (combinedLog.includes('FAIL: CLASSIC SCRIPT') || combinedLog.includes('FAIL: MODULE SCRIPT')) {
     failures.push('Canary <script> executed!');
   }
-  if (combinedLog.includes('[webgpu-doom-porf ERR]')) {
+  if (combinedLog.includes('[webgpu-doom-porf ERROR]') || combinedLog.includes('[webgpu-doom-porf ERR]')) {
     failures.push('Porffor runtime logged console.error!');
   }
   if (combinedLog.includes('[CLIP-TRAP]')) {

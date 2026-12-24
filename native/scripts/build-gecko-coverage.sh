@@ -26,6 +26,13 @@ done
 MOZCONFIG_PATH="$GECKO_DIR/mozconfig.webgpu-doom-cov"
 cp "$REPO_ROOT/native/mozconfig.coverage.template" "$MOZCONFIG_PATH"
 
+# Sync single unified index.html & style.css before building instrumented Gecko
+mkdir -p "$GECKO_DIR/toolkit/content/webgpu-doom"
+node "$REPO_ROOT/native/scripts/stage-about-html.mjs" \
+  "$REPO_ROOT/index.html" \
+  "$GECKO_DIR/toolkit/content/webgpu-doom/index.html"
+cp "$REPO_ROOT/style.css" "$GECKO_DIR/toolkit/content/webgpu-doom/style.css"
+
 export PATH="$HOME/.cargo/bin:$PATH"
 export MOZCONFIG="$MOZCONFIG_PATH"
 

@@ -452,15 +452,52 @@ export class Menu {
 
   get modalActive(): boolean { return this.modal !== null; }
   get modalMessage(): string | null { return this.modal?.text ?? null; }
+  get modalNeedsInput(): boolean { return this.modal?.needsInput ?? false; }
   get messageText(): string | null { return this.modal?.text ?? null; }
   get currentMenuId(): string | null { return this.active && this.stack.length > 0 ? this.current.id : null; }
+  get isReadPage(): boolean { return this.active && this.stack.length > 0 && Boolean(this.current.readLump); }
   get selectedIndex(): number { return this.itemOn; }
   get skullFrame(): number { return this.whichSkull; }
 
   isTyping(): boolean { return this.saveStringEnter; }
+  get activeSaveSlot(): number { return this.saveSlot; }
+  get activeSaveString(): string { return this.saveStrings[this.saveSlot] ?? ''; }
+  get activeSaveSlotOccupied(): boolean { return Boolean(this.slotOccupied[this.saveSlot]); }
   hasMessage(): boolean { return this.modal !== null; }
   currentMessage(): string | null { return this.modal?.text ?? null; }
   slotLabels(): readonly string[] { return this.saveStrings; }
+
+  /** Commit a save-game description while in save-name entry (used by touch save dialog). */
+  commitSaveString(description: string, patchOf?: Map<string, IndexedImage>): boolean {
+    if (!this.saveStringEnter) return false;
+    let filtered = '';
+    for (const ch of description.toUpperCase()) {
+      const cc = ch.charCodeAt(0);
+      if (cc === 32 || (cc >= 33 && cc <= 95)) {
+        if (filtered.length < SAVE_DESC_MAX && textWidth(patchOf, filtered + ch) <= SAVE_BOX_MAX_WIDTH) {
+          filtered += ch;
+        }
+      }
+    }
+    this.saveStringEnter = false;
+    const trimmed = filtered.trim();
+    if (trimmed.length > 0) {
+      this.saveStrings[this.saveSlot] = trimmed;
+      this.doSave(this.saveSlot, trimmed);
+      return true;
+    }
+    this.saveStrings[this.saveSlot] = this.saveOldString;
+    S_StartSound(null, 'sfx_swtchx');
+    return false;
+  }
+
+  /** Cancel save-game name entry without saving (restores previous slot label). */
+  cancelSaveString(): void {
+    if (!this.saveStringEnter) return;
+    this.saveStrings[this.saveSlot] = this.saveOldString;
+    this.saveStringEnter = false;
+    S_StartSound(null, 'sfx_swtchx');
+  }
 
   /** Mouse sensitivity slider value (0..20). Persisted with the Controls panel
    *  preferences (preferences.ts), not DoomOptions; both UIs share this value. */
@@ -1102,6 +1139,23 @@ export class Menu {
     } else if (it.action) {
       it.action(this);
     }
+    return true;
+  }
+
+  /** Smoothly scrub the currently focused slider while dragging on touch/pointer. */
+  pointerDrag(vx: number, vy: number, patchOf?: Map<string, IndexedImage>): boolean {
+    if (!this.active || this.modal || this.stack.length === 0 || this.current.readLump || this.saveStringEnter) {
+      return false;
+    }
+    const hit = this.hitTest(vx, vy, patchOf);
+    if (!hit || !hit.onSlider) return false;
+    const it = this.current.items[hit.index];
+    if (!it?.slider) return false;
+    this.itemOn = hit.index;
+    this.current.lastOn = hit.index;
+    const prev = it.slider.value();
+    it.slider.set(hit.sliderNotch);
+    if (it.slider.value() !== prev) S_StartSound(null, 'sfx_stnmov');
     return true;
   }
 

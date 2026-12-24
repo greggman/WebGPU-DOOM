@@ -1,4 +1,11 @@
-html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+html, body {
+  margin: 0;
+  height: 100%;
+  height: 100dvh;
+  background: #000;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
 body { display: flex; flex-direction: column; }
 
 #toolbar {
@@ -440,6 +447,686 @@ body.editing #editor { display: flex; flex: 1 1 0; }
 #toolbar #render-pack-status { font-size: 11px; color: #9ecbff; white-space: nowrap; }
 #toolbar #render-pack-status:empty { display: none; }
 
+/* Segmented mode control inside #controls-panel (Touch Controls: Auto / On / Off) */
+.ctrl-seg-block {
+  padding: 4px 4px 10px;
+  border-bottom: 1px solid #222;
+  margin-bottom: 6px;
+}
+.ctrl-seg-group {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+}
+.ctrl-seg-btn {
+  font: inherit;
+  font-size: 11px;
+  font-weight: bold;
+  color: #ccc;
+  background: #24262b;
+  border: 1px solid #3f444e;
+  border-radius: 4px;
+  padding: 5px 6px;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.ctrl-seg-btn:hover { background: #32363e; color: #fff; border-color: #5a6270; }
+.ctrl-seg-btn.is-selected {
+  background: #08f;
+  border-color: #4af;
+  color: #fff;
+}
+
+/* =====================================================================}
+
+   Mobile Touch Controls Overlay (#touch-hud inside #stage)
+   Pure CSS + inline SVG; completely hidden on desktop when [hidden] is set.
+   ============================================================================ */
+
+body.touch-active,
+body.touch-active #stage,
+body.touch-active #screen {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.touch-hud[hidden],
+.touch-hud [hidden] { display: none !important; }
+
+.touch-hud {
+  --touch-opacity: 0.7;
+  --th-safe-top: env(safe-area-inset-top, 0px);
+  --th-safe-right: env(safe-area-inset-right, 0px);
+  --th-safe-bottom: env(safe-area-inset-bottom, 0px);
+  --th-safe-left: env(safe-area-inset-left, 0px);
+  --th-stick-size: clamp(98px, 24vmin, 132px);
+  --th-knob-size: clamp(42px, 10.5vmin, 56px);
+  --th-fire-size: clamp(70px, 18vmin, 92px);
+  --th-use-size: clamp(54px, 13.5vmin, 68px);
+
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  pointer-events: none;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+  font: 600 11px/1.1 system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  color: #f4f6fa;
+}
+
+.touch-hud button {
+  font: inherit;
+  color: inherit;
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+  cursor: pointer;
+}
+
+.th-icon {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  pointer-events: none;
+}
+
+.th-btn-label {
+  letter-spacing: 0.04em;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+/* Gesture capture surface (title / menu / automap / advance / read) */
+.th-surface {
+  position: absolute;
+  inset: 0;
+  display: none;
+  pointer-events: auto;
+  touch-action: none;
+}
+.touch-hud[data-screen="title"] .th-surface,
+.touch-hud[data-screen="menu"] .th-surface,
+.touch-hud[data-screen="automap"] .th-surface,
+.touch-hud[data-screen="advance"] .th-surface,
+.touch-hud[data-screen="read"] .th-surface,
+.touch-hud[data-screen="modal-ok"] .th-surface {
+  display: block;
+}
+
+/* Top utility bar (MENU, MAP, Settings) */
+.th-top-bar {
+  position: absolute;
+  top: max(8px, var(--th-safe-top));
+  left: max(10px, var(--th-safe-left));
+  right: max(10px, var(--th-safe-right));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  pointer-events: none;
+  z-index: 4;
+}
+.th-top-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+}
+
+/* Shared translucent glass pill button */
+.th-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 40px;
+  min-height: 36px;
+  padding: 0 11px;
+  border-radius: 18px;
+  background: rgba(14, 16, 22, 0.62);
+  border: 1.5px solid rgba(255, 255, 255, 0.28);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  opacity: var(--touch-opacity);
+  transition: transform 0.08s ease, background 0.1s ease, border-color 0.1s ease, opacity 0.1s ease;
+}
+.th-pill.is-pressed {
+  transform: scale(0.94);
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.24);
+  border-color: rgba(255, 255, 255, 0.85);
+}
+.th-pill.is-active {
+  background: rgba(215, 130, 20, 0.68);
+  border-color: rgba(255, 210, 110, 0.9);
+  color: #fff;
+  opacity: min(1, calc(var(--touch-opacity) + 0.18));
+}
+.th-primary-pill {
+  background: rgba(24, 118, 228, 0.78);
+  border-color: rgba(120, 195, 255, 0.9);
+  color: #fff;
+  min-height: 44px;
+  padding: 0 18px;
+  font-size: 13px;
+  opacity: min(1, calc(var(--touch-opacity) + 0.22));
+}
+.th-primary-pill.is-pressed {
+  background: rgba(56, 152, 255, 0.95);
+}
+
+/* Hide MAP pill on non-gameplay screens */
+.touch-hud[data-screen="title"] .th-util-btn[data-action="automap"],
+.touch-hud[data-screen="advance"] .th-util-btn[data-action="automap"],
+.touch-hud[data-screen="dead"] .th-util-btn[data-action="automap"],
+.touch-hud[data-screen="menu"] .th-util-btn[data-action="automap"],
+.touch-hud[data-screen="modal-yn"] .th-util-btn[data-action="automap"],
+.touch-hud[data-screen="modal-ok"] .th-util-btn[data-action="automap"],
+.touch-hud[data-screen="save-typing"] .th-util-btn[data-action="automap"],
+.touch-hud[data-screen="read"] .th-util-btn[data-action="automap"] {
+  display: none;
+}
+
+/* Gameplay layer */
+.th-play-layer {
+  position: absolute;
+  inset: 0;
+  display: none;
+  flex-direction: row;
+  pointer-events: none;
+  z-index: 2;
+}
+.touch-hud[data-screen="play"] .th-play-layer {
+  display: flex;
+}
+/* In automap with Follow Mode ON, keep left movement zone active so player can walk on map.
+   The action half stays in the flex layout (hidden, not display:none) so the movement zone
+   keeps half the width and the map surface beneath stays reachable for pinch zoom. */
+.touch-hud[data-screen="automap"][data-am-follow="true"] .th-play-layer {
+  display: flex;
+}
+.touch-hud[data-screen="automap"][data-am-follow="true"] .th-action-zone {
+  visibility: hidden;
+  pointer-events: none;
+}
+.touch-hud[data-handed="left"] .th-play-layer {
+  flex-direction: row-reverse;
+}
+
+/* Left half: floating analog thumbstick zone + RUN toggle */
+.th-move-zone {
+  position: relative;
+  flex: 1 1 50%;
+  height: 100%;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.th-run-btn {
+  position: absolute;
+  left: max(18px, var(--th-safe-left));
+  bottom: calc(max(18px, var(--th-safe-bottom)) + var(--th-stick-size) + 16px);
+  z-index: 3;
+}
+.touch-hud[data-handed="left"] .th-run-btn {
+  left: auto;
+  right: max(18px, var(--th-safe-right));
+}
+
+.th-stick-base {
+  position: absolute;
+  left: calc(max(22px, var(--th-safe-left)) + var(--th-stick-size) * 0.5);
+  top: calc(100% - max(20px, var(--th-safe-bottom)) - var(--th-stick-size) * 0.5);
+  transform: translate3d(-50%, -50%, 0);
+  width: var(--th-stick-size);
+  height: var(--th-stick-size);
+  border-radius: 50%;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: var(--touch-opacity);
+  transition: opacity 0.1s ease;
+}
+.touch-hud[data-handed="left"] .th-stick-base {
+  left: calc(100% - max(22px, var(--th-safe-right)) - var(--th-stick-size) * 0.5);
+}
+.th-stick-base.is-active {
+  opacity: min(1, calc(var(--touch-opacity) + 0.22));
+}
+
+.th-stick-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(255, 255, 255, 0.05) 0%, rgba(12, 16, 24, 0.48) 72%, rgba(255, 255, 255, 0.14) 100%);
+  border: 2px solid rgba(255, 255, 255, 0.34);
+  box-shadow: inset 0 0 18px rgba(0, 0, 0, 0.45), 0 2px 12px rgba(0, 0, 0, 0.4);
+}
+.th-stick-base.is-active .th-stick-ring {
+  border-color: rgba(120, 200, 255, 0.78);
+}
+
+.th-stick-knob {
+  position: relative;
+  width: var(--th-knob-size);
+  height: var(--th-knob-size);
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, rgba(255, 255, 255, 0.48), rgba(180, 200, 225, 0.24) 65%, rgba(20, 28, 40, 0.65) 100%);
+  border: 2px solid rgba(255, 255, 255, 0.72);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.55);
+  will-change: transform;
+}
+.th-stick-base.is-active .th-stick-knob {
+  border-color: #fff;
+  background: radial-gradient(circle at 35% 30%, rgba(185, 230, 255, 0.78), rgba(70, 150, 235, 0.55) 70%, rgba(20, 48, 88, 0.8) 100%);
+}
+
+/* Right half: look drag surface + weapon switcher + USE & FIRE buttons */
+.th-action-zone {
+  position: relative;
+  flex: 1 1 50%;
+  height: 100%;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.th-weapon-cluster {
+  position: absolute;
+  top: calc(max(8px, var(--th-safe-top)) + 44px);
+  right: max(12px, var(--th-safe-right));
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  z-index: 3;
+  pointer-events: none;
+}
+.touch-hud[data-handed="left"] .th-weapon-cluster {
+  right: auto;
+  left: max(12px, var(--th-safe-left));
+  align-items: flex-start;
+}
+
+.th-weapon-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  pointer-events: none;
+}
+
+.th-mini-btn {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  height: 34px;
+  padding: 0 8px;
+  border-radius: 17px;
+  background: rgba(14, 16, 22, 0.62);
+  border: 1.5px solid rgba(255, 255, 255, 0.28);
+  opacity: var(--touch-opacity);
+  transition: transform 0.08s ease, background 0.1s ease, opacity 0.1s ease;
+}
+.th-mini-btn.is-pressed {
+  transform: scale(0.92);
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.24);
+}
+.th-weapon-badge {
+  min-width: 68px;
+  padding: 0 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+}
+.th-weapon-badge.is-active {
+  background: rgba(24, 118, 228, 0.72);
+  border-color: rgba(130, 200, 255, 0.9);
+  opacity: 1;
+}
+
+.th-weapon-drawer {
+  pointer-events: auto;
+  display: flex;
+  gap: 4px;
+  padding: 5px;
+  border-radius: 10px;
+  background: rgba(10, 12, 18, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.65);
+}
+.th-weapon-drawer[hidden] { display: none; }
+.th-slot-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 7px;
+  background: rgba(45, 50, 62, 0.82);
+  border: 1.5px solid rgba(255, 255, 255, 0.3);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  font-weight: 700;
+  color: #fff;
+}
+.th-slot-btn:disabled {
+  opacity: 0.28;
+  cursor: default;
+}
+.th-slot-btn.is-active {
+  background: rgba(215, 130, 20, 0.88);
+  border-color: rgba(255, 220, 130, 1);
+}
+
+/* Circular combat buttons (USE + FIRE) */
+.th-combat-cluster {
+  position: absolute;
+  right: max(18px, var(--th-safe-right));
+  bottom: max(18px, var(--th-safe-bottom));
+  display: flex;
+  align-items: flex-end;
+  gap: 14px;
+  z-index: 3;
+  pointer-events: none;
+}
+.touch-hud[data-handed="left"] .th-combat-cluster {
+  right: auto;
+  left: max(18px, var(--th-safe-left));
+  flex-direction: row-reverse;
+}
+
+.th-action-btn {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  border-radius: 50%;
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.55);
+  opacity: var(--touch-opacity);
+  transition: transform 0.07s ease, background 0.09s ease, border-color 0.09s ease, opacity 0.09s ease;
+}
+.th-action-btn .th-icon {
+  width: 22px;
+  height: 22px;
+}
+
+.th-fire-btn {
+  width: var(--th-fire-size);
+  height: var(--th-fire-size);
+  background: radial-gradient(circle at 35% 30%, rgba(235, 65, 50, 0.72), rgba(155, 22, 18, 0.68));
+  border: 2.5px solid rgba(255, 145, 130, 0.78);
+  font-size: 11px;
+}
+.th-fire-btn.is-pressed {
+  transform: scale(0.93);
+  opacity: 1;
+  background: radial-gradient(circle at 35% 30%, rgba(255, 95, 75, 0.95), rgba(200, 32, 22, 0.92));
+  border-color: #fff;
+  box-shadow: 0 0 22px rgba(255, 75, 55, 0.75);
+}
+
+.th-use-btn {
+  width: var(--th-use-size);
+  height: var(--th-use-size);
+  margin-bottom: 10px;
+  background: radial-gradient(circle at 35% 30%, rgba(55, 125, 215, 0.62), rgba(22, 52, 96, 0.68));
+  border: 2px solid rgba(150, 205, 255, 0.72);
+  font-size: 10px;
+}
+.th-use-btn .th-icon {
+  width: 18px;
+  height: 18px;
+}
+.th-use-btn.is-pressed {
+  transform: scale(0.92);
+  opacity: 1;
+  background: radial-gradient(circle at 35% 30%, rgba(85, 165, 255, 0.92), rgba(35, 95, 175, 0.9));
+  border-color: #fff;
+}
+
+/* Automap controls dock */
+.th-automap-dock {
+  position: absolute;
+  right: max(12px, var(--th-safe-right));
+  bottom: calc(max(14px, var(--th-safe-bottom)) + 52px);
+  max-width: min(460px, calc(100% - 24px - var(--th-safe-left) - var(--th-safe-right)));
+  display: none;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  z-index: 4;
+  pointer-events: none;
+}
+.touch-hud[data-screen="automap"] .th-automap-dock {
+  display: flex;
+}
+.th-am-btn {
+  min-width: 44px;
+  min-height: 40px;
+  padding: 0 10px;
+  font-size: 11px;
+}
+
+/* In-game menu touch navigation bar */
+.th-menu-bar {
+  position: absolute;
+  left: max(12px, var(--th-safe-left));
+  right: max(12px, var(--th-safe-right));
+  bottom: max(12px, var(--th-safe-bottom));
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  z-index: 4;
+  pointer-events: none;
+}
+.touch-hud[data-screen="menu"] .th-menu-bar {
+  display: flex;
+}
+.th-menu-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+}
+.th-nav-btn {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+}
+
+/* Modal Y / N confirmation bar */
+.th-modal-yn {
+  position: absolute;
+  left: max(16px, var(--th-safe-left));
+  right: max(16px, var(--th-safe-right));
+  bottom: max(22px, var(--th-safe-bottom));
+  display: none;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  z-index: 4;
+  pointer-events: none;
+}
+.touch-hud[data-screen="modal-yn"] .th-modal-yn {
+  display: flex;
+}
+.th-yes-btn,
+.th-no-btn {
+  min-width: 118px;
+  min-height: 48px;
+  font-size: 14px;
+  opacity: min(1, calc(var(--touch-opacity) + 0.25));
+}
+.th-yes-btn {
+  background: rgba(34, 148, 72, 0.82);
+  border-color: rgba(120, 240, 155, 0.9);
+}
+.th-no-btn {
+  background: rgba(175, 42, 36, 0.8);
+  border-color: rgba(255, 140, 130, 0.9);
+}
+
+/* Title / Intermission / Finale / Read This! / Modal OK / Dead prompt bar */
+.th-prompt-bar {
+  position: absolute;
+  left: max(16px, var(--th-safe-left));
+  right: max(16px, var(--th-safe-right));
+  bottom: max(22px, var(--th-safe-bottom));
+  display: none;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  z-index: 4;
+  pointer-events: none;
+}
+.touch-hud[data-screen="title"] .th-prompt-bar,
+.touch-hud[data-screen="dead"] .th-prompt-bar,
+.touch-hud[data-screen="advance"] .th-prompt-bar,
+.touch-hud[data-screen="read"] .th-prompt-bar,
+.touch-hud[data-screen="modal-ok"] .th-prompt-bar {
+  display: flex;
+}
+.touch-hud[data-screen="dead"] .th-prompt-main {
+  background: rgba(185, 38, 30, 0.86);
+  border-color: rgba(255, 155, 145, 0.95);
+}
+
+/* Save-game name dialog sheet */
+.th-save-bar {
+  position: absolute;
+  left: 50%;
+  bottom: max(16px, var(--th-safe-bottom));
+  transform: translateX(-50%);
+  width: min(360px, calc(100% - 24px - var(--th-safe-left) - var(--th-safe-right)));
+  display: none;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  box-sizing: border-box;
+  border-radius: 12px;
+  background: rgba(14, 16, 22, 0.94);
+  border: 1.5px solid rgba(120, 190, 255, 0.65);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.78);
+  pointer-events: auto;
+  z-index: 5;
+}
+.touch-hud[data-screen="save-typing"] .th-save-bar {
+  display: flex;
+}
+.th-save-label {
+  font-size: 12px;
+  color: #9ecbff;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.th-save-input {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 44px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1.5px solid #4d5a6d;
+  background: #0d1016;
+  color: #fff;
+  font: 700 16px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: 0.04em;
+  touch-action: manipulation;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.th-save-input:focus {
+  outline: none;
+  border-color: #39f;
+}
+.th-save-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* Portrait layout: 4:3 game viewport sits in the middle ~38% of #stage,
+   so place controls cleanly in the lower deck below the status bar. */
+@media (orientation: portrait) {
+  .touch-hud {
+    --th-stick-size: clamp(106px, 28vw, 134px);
+    --th-knob-size: clamp(46px, 12vw, 58px);
+    --th-fire-size: clamp(76px, 21vw, 94px);
+    --th-use-size: clamp(56px, 15vw, 68px);
+  }
+  .th-stick-base {
+    left: calc(max(20px, var(--th-safe-left)) + var(--th-stick-size) * 0.5);
+    top: calc(100% - max(28px, var(--th-safe-bottom)) - var(--th-stick-size) * 0.5);
+  }
+  .touch-hud[data-handed="left"] .th-stick-base {
+    left: calc(100% - max(20px, var(--th-safe-right)) - var(--th-stick-size) * 0.5);
+  }
+  .th-run-btn {
+    bottom: calc(max(28px, var(--th-safe-bottom)) + var(--th-stick-size) + 14px);
+  }
+  .th-weapon-cluster {
+    top: auto;
+    bottom: calc(max(28px, var(--th-safe-bottom)) + var(--th-fire-size) + 18px);
+    flex-direction: column-reverse;
+  }
+  .th-combat-cluster {
+    bottom: max(28px, var(--th-safe-bottom));
+    gap: 10px;
+  }
+  .th-menu-bar {
+    flex-wrap: wrap;
+    justify-content: center;
+    bottom: max(20px, var(--th-safe-bottom));
+  }
+  .th-automap-dock {
+    left: max(12px, var(--th-safe-left));
+    max-width: none;
+    justify-content: center;
+    bottom: max(20px, var(--th-safe-bottom));
+  }
+}
+
+/* Compact landscape phones (short height < 430px) */
+@media (orientation: landscape) and (max-height: 430px) {
+  .touch-hud {
+    --th-stick-size: clamp(92px, 27dvh, 114px);
+    --th-knob-size: clamp(40px, 11.5dvh, 50px);
+    --th-fire-size: clamp(66px, 20dvh, 80px);
+    --th-use-size: clamp(50px, 15dvh, 60px);
+  }
+  .th-pill {
+    min-height: 32px;
+    padding: 0 11px;
+    font-size: 10px;
+  }
+  .th-run-btn {
+    bottom: calc(max(14px, var(--th-safe-bottom)) + var(--th-stick-size) + 10px);
+  }
+  .th-weapon-cluster {
+    top: calc(max(6px, var(--th-safe-top)) + 38px);
+  }
+  .th-combat-cluster {
+    bottom: max(14px, var(--th-safe-bottom));
+    gap: 10px;
+  }
+=======
 /* Bring-Your-Own-WAD toolbar pill, popover, and drag-and-drop overlay */
 #toolbar .c-wad {
   display: inline-flex;

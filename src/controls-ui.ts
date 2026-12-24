@@ -17,10 +17,29 @@ import {
   clampMouseSens,
   mouseSensitivityDisplay,
 } from './mouse_controls.js';
-import { isDefaultControlsPrefs, type ControlsPrefs } from './preferences.js';
+import {
+  TOUCH_OPACITY_MAX,
+  TOUCH_OPACITY_MIN,
+  TOUCH_OPACITY_STEP,
+  clampTouchOpacity,
+  isDefaultControlsPrefs,
+  isDefaultTouchPrefs,
+  type ControlsPrefs,
+  type TouchMode,
+  type TouchPrefs,
+} from './preferences.js';
 
 /** The live Controls state the panel renders; identical to the persisted ControlsPrefs. */
 export type ControlsState = ControlsPrefs;
+
+export interface TouchControlsPanelBindings {
+  getState(): TouchPrefs;
+  /** Live resolved state (whether touch controls are currently visible & URL override info). */
+  getStatus(): { active: boolean; urlOverride: TouchMode | null };
+  setMode(mode: TouchMode): void;
+  setOpacity(opacity: number): void;
+  setLeftHanded(leftHanded: boolean): void;
+}
 
 export interface ControlsBindings {
   getState(): ControlsState;
@@ -32,6 +51,8 @@ export interface ControlsBindings {
   setAutoAim(on: boolean): void;
   setCrosshair(on: boolean): void;
   resetDefaults(): void;
+  /** Optional Touch Controls settings section (always wired by game.ts; optional for legacy unit tests). */
+  touch?: TouchControlsPanelBindings;
 }
 
 export interface ControlsUIEnv {
@@ -301,6 +322,98 @@ export function wireControlsUI(
   aimSection.appendChild(crosshairRow.row);
   panel.appendChild(aimSection);
 
+  // Section 4: Touch Controls (optional — always wired by game.ts)
+  let touchModeButtons: Array<{ mode: TouchMode; btn: HTMLButtonElement }> = [];
+  let touchModeHintEl: HTMLSpanElement | null = null;
+  let touchOpacityInput: HTMLInputElement | null = null;
+  let touchOpacityVal: HTMLSpanElement | null = null;
+  let touchLeftHandedRow: ToggleRow | null = null;
+
+  if (bindings.touch) {
+    const touchSection = doc.createElement('div');
+    touchSection.className = 'ctrl-section';
+
+    const touchHeading = doc.createElement('div');
+    touchHeading.className = 'ctrl-section-title';
+    touchHeading.textContent = 'Touch Controls';
+    touchSection.appendChild(touchHeading);
+
+    // 3-way Auto / On / Off segmented control
+    const modeBlock = doc.createElement('div');
+    modeBlock.className = 'ctrl-seg-block';
+
+    const modeTop = doc.createElement('div');
+    modeTop.className = 'ctrl-slider-top';
+    const modeLabel = doc.createElement('span');
+    modeLabel.className = 'ctrl-label';
+    modeLabel.textContent = 'On-Screen Controls';
+    const modeHint = doc.createElement('span');
+    modeHint.id = 'ctrl-touch-mode-hint';
+    modeHint.className = 'ctrl-row-hint';
+    touchModeHintEl = modeHint;
+    modeTop.append(modeLabel, modeHint);
+
+    const segGroup = doc.createElement('div');
+    segGroup.id = 'ctrl-touch-mode';
+    segGroup.className = 'ctrl-seg-group';
+    segGroup.setAttribute('role', 'group');
+    segGroup.setAttribute('aria-label', 'Touch controls visibility');
+
+    for (const [m, text] of [['auto', 'Auto'], ['on', 'On'], ['off', 'Off']] as const) {
+      const btn = doc.createElement('button');
+      btn.type = 'button';
+      btn.id = `ctrl-touch-mode-${m}`;
+      btn.className = 'ctrl-seg-btn';
+      btn.dataset.touchMode = m;
+      btn.setAttribute('aria-pressed', 'false');
+      btn.textContent = text;
+      segGroup.appendChild(btn);
+      touchModeButtons.push({ mode: m, btn });
+    }
+
+    modeBlock.append(modeTop, segGroup);
+    touchSection.appendChild(modeBlock);
+
+    // Touch overlay opacity slider
+    const opBlock = doc.createElement('div');
+    opBlock.className = 'ctrl-slider-block';
+
+    const opTop = doc.createElement('div');
+    opTop.className = 'ctrl-slider-top';
+    const opLabel = doc.createElement('label');
+    opLabel.htmlFor = 'ctrl-touch-opacity';
+    opLabel.className = 'ctrl-label';
+    opLabel.textContent = 'Control Opacity';
+    const opVal = doc.createElement('span');
+    opVal.id = 'ctrl-touch-opacity-val';
+    opVal.className = 'ctrl-value';
+    opVal.textContent = '70%';
+    touchOpacityVal = opVal;
+    opTop.append(opLabel, opVal);
+
+    const opInput = doc.createElement('input');
+    opInput.type = 'range';
+    opInput.id = 'ctrl-touch-opacity';
+    opInput.className = 'ctrl-range';
+    opInput.min = String(Math.round(TOUCH_OPACITY_MIN * 100));
+    opInput.max = String(Math.round(TOUCH_OPACITY_MAX * 100));
+    opInput.step = String(Math.round(TOUCH_OPACITY_STEP * 100));
+    touchOpacityInput = opInput;
+
+    opBlock.append(opTop, opInput);
+    touchSection.appendChild(opBlock);
+
+    // Left-handed layout toggle
+    touchLeftHandedRow = makeToggleRow(
+      'ctrl-touch-left-handed',
+      'Left-Handed Layout',
+      'Swap move stick and look/fire sides',
+    );
+    touchSection.appendChild(touchLeftHandedRow.row);
+
+    panel.appendChild(touchSection);
+  }
+
   doc.body.appendChild(panel);
 
   const focusCanvas = (): void => {
@@ -357,7 +470,35 @@ export function wireControlsUI(
     autoAimRow.input.checked = s.autoAim;
     crosshairRow.input.checked = s.crosshair;
 
-    const customized = !isDefaultState(s);
+    let touchCustomized = false;
+    if (bindings.touch) {
+      const ts = bindings.touch.getState();
+      const status = bindings.touch.getStatus();
+      const effectiveMode = status.urlOverride ?? ts.mode;
+      for (const { mode, btn } of touchModeButtons) {
+        const selected = effectiveMode === mode;
+        btn.classList.toggle('is-selected', selected);
+        btn.setAttribute('aria-pressed', String(selected));
+      }
+      if (touchModeHintEl) {
+        if (status.urlOverride) {
+          touchModeHintEl.textContent = `URL ?touch=${status.urlOverride}`;
+        } else if (ts.mode === 'auto') {
+          touchModeHintEl.textContent = status.active ? 'Auto (active)' : 'Auto (hidden)';
+        } else if (ts.mode === 'on') {
+          touchModeHintEl.textContent = 'Always shown';
+        } else {
+          touchModeHintEl.textContent = 'Always hidden';
+        }
+      }
+      const pct = Math.round(clampTouchOpacity(ts.opacity) * 100);
+      if (touchOpacityInput) touchOpacityInput.value = String(pct);
+      if (touchOpacityVal) touchOpacityVal.textContent = `${pct}%`;
+      if (touchLeftHandedRow) touchLeftHandedRow.input.checked = ts.leftHanded;
+      touchCustomized = !isDefaultTouchPrefs(ts);
+    }
+
+    const customized = !isDefaultState(s) || touchCustomized;
     resetBtn.disabled = !customized;
     if (customized) button!.dataset.custom = 'true';
     else delete button!.dataset.custom;
@@ -524,6 +665,46 @@ export function wireControlsUI(
     bindToggle(crosshairRow, (on) => bindings.setCrosshair(on)),
   ];
 
+  const unbindTouch: Array<() => void> = [];
+  if (bindings.touch) {
+    const tb = bindings.touch;
+    for (const { mode, btn } of touchModeButtons) {
+      const onClick = (e: MouseEvent): void => {
+        e.stopPropagation();
+        tb.setMode(mode);
+        sync();
+        if (e.detail > 0) {
+          btn.blur();
+          focusCanvas();
+        }
+      };
+      btn.addEventListener('click', onClick);
+      unbindTouch.push(() => btn.removeEventListener('click', onClick));
+    }
+    if (touchOpacityInput) {
+      const opEl = touchOpacityInput;
+      const onOpInput = (): void => {
+        tb.setOpacity(clampTouchOpacity(Number(opEl.value) / 100));
+        sync();
+      };
+      const onOpUp = (): void => {
+        opEl.blur();
+        focusCanvas();
+      };
+      opEl.addEventListener('input', onOpInput);
+      opEl.addEventListener('change', onOpInput);
+      opEl.addEventListener('pointerup', onOpUp);
+      unbindTouch.push(() => {
+        opEl.removeEventListener('input', onOpInput);
+        opEl.removeEventListener('change', onOpInput);
+        opEl.removeEventListener('pointerup', onOpUp);
+      });
+    }
+    if (touchLeftHandedRow) {
+      unbindTouch.push(bindToggle(touchLeftHandedRow, (on) => tb.setLeftHanded(on)));
+    }
+  }
+
   doc.addEventListener('pointerdown', onDocPointerDown);
   doc.addEventListener('pointerlockchange', onDocPointerLockChange);
   win.addEventListener('keydown', onWinKeyDownCapture, true);
@@ -546,6 +727,7 @@ export function wireControlsUI(
     sensInput.removeEventListener('change', onSensInput);
     sensInput.removeEventListener('pointerup', onSensPointerUp);
     for (const unbind of unbindToggles) unbind();
+    for (const unbind of unbindTouch) unbind();
     doc.removeEventListener('pointerdown', onDocPointerDown);
     doc.removeEventListener('pointerlockchange', onDocPointerLockChange);
     win.removeEventListener('keydown', onWinKeyDownCapture, true);

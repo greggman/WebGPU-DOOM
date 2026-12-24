@@ -98,6 +98,7 @@ export interface AutomapControl {
   readonly active: boolean;
   readonly followMode: boolean;
   readonly grid: boolean;
+  readonly bigState: boolean;
   toggle(): void;
   stop(): void;
   resetLevel(): void;
@@ -106,6 +107,8 @@ export interface AutomapControl {
   setGrid(on: boolean): void;
   key(code: string, down?: boolean, repeat?: boolean): boolean;
   clearHeldKeys(): void;
+  panByNdc?(dxNdc: number, dyNdc: number): void;
+  zoomByFactor?(factor: number): void;
   tick(): void;
   cheatCycle(): boolean;
   consumeMessage(): string;

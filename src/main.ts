@@ -8,6 +8,7 @@ import { createWebGPUBackend } from './webgpu/backend.js';
 import { isWebGPUUnavailable, showWebGPUFallback } from './webgpu-fallback.js';
 
 async function main(): Promise<void> {
+  if (!navigator.gpu) throw new Error('WebGPU not available in this browser');
   const canvas = document.querySelector<HTMLCanvasElement>('#screen')!;
   const { wad, info } = await loadInitialWad();
   const renderer = await createWebGPUBackend(canvas, wad);

@@ -235,6 +235,10 @@ export interface AutomapCore {
   key(code: string, down?: boolean, repeat?: boolean): boolean;
   /** Release all held pan/zoom keys (e.g. on window blur). */
   clearHeldKeys(): void;
+  /** Pan the automap by an NDC delta (display-only, for touch drag when Follow Mode is OFF). */
+  panByNdc(dxNdc: number, dyNdc: number): void;
+  /** Scale automap zoom smoothly by a multiplicative factor (display-only, for touch pinch). */
+  zoomByFactor(factor: number): void;
   /** Advance smooth held-key zoom and panning at 35Hz (AM_Ticker). */
   tick(): void;
   /** Read and clear any pending HUD status message ("Follow Mode ON", etc.). */
@@ -383,6 +387,23 @@ export function createAutomapCore(bufferBytes = 1 << 18): AutomapCore {
     stop,
     resetLevel,
     clearHeldKeys,
+
+    panByNdc(dxNdc: number, dyNdc: number): void {
+      if (!active || followMode) return;
+      if (!Number.isFinite(dxNdc) || !Number.isFinite(dyNdc)) return;
+      if (dxNdc === 0 && dyNdc === 0) return;
+      bigState = false;
+      centerX += (dxNdc * lastAspect) / zoom;
+      centerY += dyNdc / zoom;
+      clampCenter();
+    },
+
+    zoomByFactor(factor: number): void {
+      if (!active) return;
+      if (!Number.isFinite(factor) || factor <= 0) return;
+      bigState = false;
+      zoom = clampZoom(zoom * factor);
+    },
 
     setFollowMode(on: boolean): void {
       followMode = Boolean(on);

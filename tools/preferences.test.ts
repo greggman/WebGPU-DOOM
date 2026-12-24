@@ -20,31 +20,39 @@ import {
   CONTROLS_STORAGE_KEY,
   DEFAULT_AUTOMAP_PREFS,
   DEFAULT_CONTROLS_PREFS,
+  DEFAULT_TOUCH_PREFS,
   FILTER_STORAGE_KEY,
   OPTIONS_STORAGE_KEY,
   PREFERENCE_KEYS,
   RENDER_PACK_ID_PATTERN,
   RENDER_PACK_STORAGE_KEY,
+  TOUCH_STORAGE_KEY,
   WATER_PBR_STORAGE_KEY,
   clearAllPreferences,
   createMemoryPreferenceStorage,
   getDefaultPreferenceStorage,
   isDefaultControlsPrefs,
+  isDefaultTouchPrefs,
   loadAutomapPrefs,
   loadControlsPrefs,
   loadRenderPackPref,
+  loadTouchPrefs,
+  parseTouchModeFromSearch,
   readPreferenceItem,
   readPreferenceJson,
   removePreference,
   sanitizeAutomapPrefs,
   sanitizeControlsPrefs,
   sanitizeRenderPackId,
+  sanitizeTouchPrefs,
   saveAutomapPrefs,
   saveControlsPrefs,
   saveRenderPackPref,
+  saveTouchPrefs,
   writePreferenceJson,
   type ControlsPrefs,
   type PreferenceStorage,
+  type TouchPrefs,
 } from '../src/preferences.js';
 import { DEFAULT_OPTIONS, loadOptions, saveOptions } from '../src/options.js';
 import {
@@ -134,6 +142,7 @@ describe('Preference key registry', () => {
       filters: 'webgpu-doom:filter-config:v1',
       waterPbr: 'webgpu-doom:water-pbr:v1',
       automap: 'webgpu-doom:automap:v1',
+      touch: 'webgpu-doom:touch:v1',
     });
     assert.equal(new Set(ALL_PREFERENCE_KEYS).size, ALL_PREFERENCE_KEYS.length);
     for (const key of ALL_PREFERENCE_KEYS) assert.match(key, /^webgpu-doom:[a-z-]+:v\d+$/);
@@ -144,6 +153,7 @@ describe('Preference key registry', () => {
     assert.equal(FILTER_STORAGE_KEY, PREFERENCE_KEYS.filters);
     assert.equal(WATER_PBR_STORAGE_KEY, PREFERENCE_KEYS.waterPbr);
     assert.equal(AUTOMAP_STORAGE_KEY, PREFERENCE_KEYS.automap);
+    assert.equal(TOUCH_STORAGE_KEY, PREFERENCE_KEYS.touch);
   });
 
   it('clearAllPreferences forgets every family and leaves unrelated keys (save slots) alone', () => {
@@ -151,10 +161,11 @@ describe('Preference key registry', () => {
     saveControlsPrefs(CUSTOM_CONTROLS, storage);
     saveRenderPackPref(RETRO_PBR_PACK_ID, storage);
     saveAutomapPrefs({ followMode: false, grid: true }, storage);
+    saveTouchPrefs({ mode: 'on', opacity: 0.85, leftHanded: true }, storage);
     saveFilterConfigPreference({ ...createDefaultFilterConfig(), screen: 'crt' }, storage);
     saveWaterPbrPreference(true, storage);
     saveOptions({ ...DEFAULT_OPTIONS, gamma: 3 }, storage);
-    assert.equal(storage.map.size, 7);
+    assert.equal(storage.map.size, 8);
     clearAllPreferences(storage);
     assert.deepEqual([...storage.map.keys()], ['webgpu-doom:saves:v1']);
   });
@@ -173,6 +184,7 @@ describe('Hardened storage core', () => {
     assert.deepEqual(loadControlsPrefs(), DEFAULT_CONTROLS_PREFS);
     assert.equal(loadRenderPackPref(), null);
     assert.deepEqual(loadAutomapPrefs(), DEFAULT_AUTOMAP_PREFS);
+    assert.deepEqual(loadTouchPrefs(), DEFAULT_TOUCH_PREFS);
     assert.deepEqual(loadOptions(), DEFAULT_OPTIONS);
     assert.equal(loadWaterPbrPreference(), null);
     assert.equal(loadFilterConfigPreference(EFFECTS), null);
@@ -1002,5 +1014,49 @@ describe('Render Pack selector persistence (#render-pack)', () => {
       await tick();
       assert.equal(packs.activeId, RETRO_PBR_PACK_ID);
     });
+  });
+});
+
+// ---- 8. Touch controls preferences (webgpu-doom:touch:v1) ------------------
+
+describe('Touch controls preferences', () => {
+  it('round-trips mode, opacity, and leftHanded with clamping & corrupt-JSON recovery', () => {
+    const storage = createMemoryPreferenceStorage();
+    assert.deepEqual(loadTouchPrefs(storage), DEFAULT_TOUCH_PREFS);
+    assert.equal(isDefaultTouchPrefs(DEFAULT_TOUCH_PREFS), true);
+
+    const custom: TouchPrefs = { mode: 'on', opacity: 0.85, leftHanded: true };
+    assert.equal(isDefaultTouchPrefs(custom), false);
+    assert.equal(saveTouchPrefs(custom, storage), true);
+    assert.deepEqual(loadTouchPrefs(storage), custom);
+
+    // Clamping & bad fields fall back cleanly per field.
+    assert.deepEqual(
+      sanitizeTouchPrefs({ mode: 'bogus', opacity: 99, leftHanded: 'yes' }),
+      { mode: 'auto', opacity: 1.0, leftHanded: false },
+    );
+    assert.deepEqual(
+      sanitizeTouchPrefs({ mode: 'off', opacity: 0.01, leftHanded: true }),
+      { mode: 'off', opacity: 0.25, leftHanded: true },
+    );
+    assert.deepEqual(sanitizeTouchPrefs(null), DEFAULT_TOUCH_PREFS);
+
+    storage.setItem(TOUCH_STORAGE_KEY, '{not-json');
+    assert.deepEqual(loadTouchPrefs(storage), DEFAULT_TOUCH_PREFS);
+  });
+
+  it('parses ?touch= URL overrides cleanly without colliding with stored values', () => {
+    assert.equal(parseTouchModeFromSearch(''), null);
+    assert.equal(parseTouchModeFromSearch('?pack=retro'), null);
+    assert.equal(parseTouchModeFromSearch('?touch'), 'on');
+    assert.equal(parseTouchModeFromSearch('?touch='), 'on');
+    assert.equal(parseTouchModeFromSearch('?touch=on'), 'on');
+    assert.equal(parseTouchModeFromSearch('?touch=1'), 'on');
+    assert.equal(parseTouchModeFromSearch('?touch=true'), 'on');
+    assert.equal(parseTouchModeFromSearch('?touch=off'), 'off');
+    assert.equal(parseTouchModeFromSearch('?touch=0'), 'off');
+    assert.equal(parseTouchModeFromSearch('?touch=false'), 'off');
+    assert.equal(parseTouchModeFromSearch('?touch=auto'), 'auto');
+    assert.equal(parseTouchModeFromSearch('?touch=invalid'), null);
   });
 });

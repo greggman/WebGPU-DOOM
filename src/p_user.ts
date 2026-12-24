@@ -170,6 +170,23 @@ export function P_SelectWeapon(
     newWeapon = WP.wp_supershotgun;
   }
 
+  return P_SetPendingWeapon(player, newWeapon, gameMode);
+}
+
+/**
+ * Schedule a switch to one exact weapon (already resolved from a slot, or picked
+ * by Next/Previous weapon cycling), applying the same ownership, ammo, shareware
+ * and lowering rules as P_SelectWeapon. Returns true if a change was scheduled.
+ */
+export function P_SetPendingWeapon(
+  player: PPlayer,
+  newWeapon: number,
+  gameMode: GameMode = userEnv.gameMode(),
+): boolean {
+  if (player.state === PST_DEAD || player.health <= 0) return false;
+
+  const currentWeapon = player.pendingWeapon !== WP_NOCHANGE ? player.pendingWeapon : player.readyWeapon;
+
   // Do not go to plasma or BFG in shareware, even if cheated (p_user.c).
   if (gameMode === 'shareware' && (newWeapon === WP.wp_plasma || newWeapon === WP.wp_bfg)) {
     return false;

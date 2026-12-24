@@ -40,9 +40,13 @@ export interface WadUIHandle {
   destroy(): void;
 }
 
+// Control keys that must reach the focused WAD button/panel control natively
+// (activation, focus traversal, scrolling) but never the game's window-level
+// keydown handler, which preventDefaults them. Propagation is stopped on the
+// button/panel (before the event bubbles to window); defaults are untouched.
 const PANEL_KEY_GUARD = new Set([
   'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown',
-  'Home', 'End', 'PageUp', 'PageDown', 'Space', 'Enter',
+  'Home', 'End', 'PageUp', 'PageDown', 'Space', 'Enter', 'NumpadEnter', 'Tab',
 ]);
 
 function formatEpisodeSummary(episodes: readonly number[]): string {
@@ -523,6 +527,7 @@ export function wireWadUI(
   }
   panel.addEventListener('click', stopEvent);
   panel.addEventListener('keydown', onPanelKeyDown);
+  button.addEventListener('keydown', onPanelKeyDown);
 
   button.addEventListener('click', onButtonClick);
   closeBtn.addEventListener('click', onCloseClick);
@@ -550,6 +555,7 @@ export function wireWadUI(
     }
     panel.removeEventListener('click', stopEvent);
     panel.removeEventListener('keydown', onPanelKeyDown);
+    button!.removeEventListener('keydown', onPanelKeyDown);
     button!.removeEventListener('click', onButtonClick);
     closeBtn.removeEventListener('click', onCloseClick);
     loadBtn.removeEventListener('click', onLoadBtnClick);

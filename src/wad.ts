@@ -111,6 +111,41 @@ export class Wad {
     }
   }
 
+  private fingerprint: string | null = null;
+
+  /**
+   * Stable 64-bit content fingerprint (16 hex chars) of the base WAD and its
+   * ordered overlays. Any byte edit, reorder, or added/removed overlay changes
+   * it; filenames don't. Two independent 32-bit word hashes (FNV-1a and a
+   * murmur3-style mix) run in one pass, ~tens of ms for a 28 MB IWAD; cached.
+   */
+  contentFingerprint(): string {
+    if (this.fingerprint !== null) return this.fingerprint;
+    let h1 = 0x811c9dc5 | 0;
+    let h2 = 0x9747b28c | 0;
+    const mix = (k: number): void => {
+      h1 = Math.imul(h1 ^ k, 0x01000193);
+      let m = Math.imul(k, 0xcc9e2d51);
+      m = (m << 15) | (m >>> 17);
+      m = Math.imul(m, 0x1b873593);
+      h2 ^= m;
+      h2 = (h2 << 13) | (h2 >>> 19);
+      h2 = (Math.imul(h2, 5) + 0xe6546b64) | 0;
+    };
+    for (const src of this.sources) {
+      mix(src.byteLength); // separates sources so boundaries/order matter
+      const words = src.byteLength >>> 2;
+      const view = new DataView(src.buffer, src.byteOffset, src.byteLength);
+      for (let i = 0; i < words; i++) mix(view.getUint32(i * 4, true));
+      let tail = 0;
+      for (let i = words * 4; i < src.byteLength; i++) tail = (tail << 8) | src[i];
+      mix(tail);
+    }
+    const hex = (n: number): string => (n >>> 0).toString(16).padStart(8, '0');
+    this.fingerprint = hex(h1) + hex(h2);
+    return this.fingerprint;
+  }
+
   /** W_CheckNumForName — returns -1 if absent. */
   checkNumForName(name: string): number {
     const i = this.index.get(name.toUpperCase());
@@ -197,7 +232,10 @@ export interface WadInfo {
   readonly title: string;
   /** Compact toolbar pill label, e.g. "Ultimate DOOM" or "Shareware". */
   readonly shortLabel: string;
-  /** Stable short fingerprint for scoping saves to custom WADs. */
+  /**
+   * Save-slot scope: '' for unmodified bundled Shareware (legacy keys), else
+   * `<gameMode>:<content fingerprint of base + ordered overlays>`.
+   */
   readonly saveScopeKey: string;
 }
 
@@ -206,7 +244,7 @@ export const CANONICAL_SHAREWARE_V19_BYTES = 4_196_020;
 
 /** Inspect a loaded WAD and return human-readable edition metadata for UI & diagnostics. */
 export function inspectWad(
-  wad: Pick<Wad, 'checkNumForName' | 'lumps' | 'byteLength'>,
+  wad: Pick<Wad, 'checkNumForName' | 'lumps' | 'byteLength' | 'contentFingerprint'>,
   opts: {
     source?: WadSource;
     fileName?: string;
@@ -246,9 +284,11 @@ export function inspectWad(
   }
 
   // Bundled doom1.wad without PWADs keeps empty scope key so existing localStorage save slots remain untouched.
+  // Everything else is keyed by content, not size/lump count/filenames, so an
+  // edited WAD never shares (and overwrites) another WAD's save slots.
   const saveScopeKey = source === 'bundled' && pwadNames.length === 0
     ? ''
-    : `${gameMode}:${wad.lumps.length}:${wad.byteLength}:${pwadNames.join('+')}`.slice(0, 64);
+    : `${gameMode}:${wad.contentFingerprint()}`;
 
   return {
     source,

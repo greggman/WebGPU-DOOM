@@ -27,8 +27,12 @@ import {
   clearStoredPwads,
   sanitizeWadFileName,
   storeUserWadBuffer,
+  urlWithoutSharewareBypass,
+  validateWadPayloads,
 } from '../src/wad-store.js';
 import { wireWadUI, type WadUIController } from '../src/wad-ui.js';
+import { initSpriteDefs } from '../src/sprites.js';
+import { spriteTextures } from '../src/things.js';
 import { G_LoadLevel } from '../src/g_level.js';
 import { P_Ticker } from '../src/p_ticker.js';
 import { P_UseSpecialLine } from '../src/p_spec.js';
@@ -137,6 +141,24 @@ function buildSyntheticIwad(extraLumps: readonly RawLump[]): ArrayBuffer {
     { name: 'S_START', data: EMPTY },
     { name: 'S_END', data: EMPTY },
     ...extraLumps,
+  ]);
+}
+
+/** Every lump of a loaded WAD, in directory order, as RawLumps (copies). */
+function wadLumps(wad: Wad): RawLump[] {
+  return wad.lumps.map((l, i) => ({ name: l.name, data: wad.lumpNum(i).slice() }));
+}
+
+/**
+ * A decodable retail-shaped IWAD: doom1.wad's real payloads plus E2M1/E3M1/E4M1
+ * cloned from E1M1, so it passes both name-level and payload validation.
+ */
+function buildPlayableRetailIwad(): ArrayBuffer {
+  return buildWadBuffer('IWAD', [
+    ...wadLumps(doom1Wad),
+    ...cloneMapLumps(doom1Wad, 'E1M1', 'E2M1'),
+    ...cloneMapLumps(doom1Wad, 'E1M1', 'E3M1'),
+    ...cloneMapLumps(doom1Wad, 'E1M1', 'E4M1'),
   ]);
 }
 
@@ -282,7 +304,107 @@ test('Wad.compose overlays multiple PWADs on top of an IWAD (last lump wins, zer
     pwadNames: ['patch1.wad', 'patch2.wad'],
   });
   assert.deepEqual(info.pwadNames, ['patch1.wad', 'patch2.wad']);
-  assert.ok(info.saveScopeKey.includes('patch1.wad'), 'PWAD overlays get isolated save scope');
+  assert.match(info.saveScopeKey, /^retail:[0-9a-f]{16}$/, 'PWAD overlays get isolated save scope');
+});
+
+test('save scope is a content fingerprint: edits and overlay order change it, filenames do not', () => {
+  const base = buildSyntheticIwad([{ name: 'E1M1', data: EMPTY }, { name: 'DATA', data: new Uint8Array([1, 2, 3, 4]) }]);
+  // Same size, same lump count, same filename, one byte different.
+  const edited = base.slice(0);
+  const dataPos = new DataView(edited).getInt32(new DataView(edited).getInt32(8, true) + 7 * 16, true);
+  new Uint8Array(edited)[dataPos] ^= 0xff;
+  const scope = (iwad: ArrayBuffer, pwads: ArrayBuffer[] = [], name = 'DOOM.WAD', pwadNames: string[] = []): string =>
+    inspectWad(Wad.compose(iwad, pwads), { source: 'custom', fileName: name, pwadNames }).saveScopeKey;
+
+  assert.equal(scope(base), scope(base.slice(0)), 'fingerprint is stable for identical content');
+  assert.equal(scope(base, [], 'DOOM.WAD'), scope(base, [], 'renamed.wad'), 'filename does not affect scope');
+  assert.notEqual(scope(base), scope(edited), 'same-size edit gets its own save scope');
+
+  const p1 = buildWadBuffer('PWAD', [{ name: 'A', data: new Uint8Array([1]) }]);
+  const p2 = buildWadBuffer('PWAD', [{ name: 'A', data: new Uint8Array([2]) }]);
+  assert.notEqual(scope(base, [p1, p2], 'DOOM.WAD', ['x.wad', 'y.wad']), scope(base, [p2, p1], 'DOOM.WAD', ['x.wad', 'y.wad']),
+    'overlay order is part of the fingerprint');
+  assert.notEqual(scope(base, [p1]), scope(base), 'adding an overlay changes the scope');
+
+  assert.equal(inspectWad(doom1Wad, { source: 'bundled', fileName: 'doom1.wad' }).saveScopeKey, '',
+    'unmodified bundled shareware keeps the legacy (empty) scope');
+});
+
+test('PWAD sprite namespaces merge with the IWAD (last wins, untouched IWAD sprites kept)', () => {
+  const baseDefs = initSpriteDefs(doom1Wad);
+  const trooA1 = doom1Wad.lump('TROOA1');
+  const replacement = trooA1.slice();
+  // PWAD with its own S_START/S_END replacing one Imp rotation.
+  const pwad = buildWadBuffer('PWAD', [
+    { name: 'S_START', data: EMPTY },
+    { name: 'TROOA1', data: replacement },
+    { name: 'S_END', data: EMPTY },
+  ]);
+  const merged = Wad.compose(doom1Buf, [pwad]);
+  const defs = initSpriteDefs(merged);
+  assert.equal(defs.size, baseDefs.size, 'every IWAD sprite is still defined');
+  const pwadTroo = merged.checkNumForName('TROOA1');
+  assert.equal(merged.lumps[pwadTroo].sourceIndex, 1);
+  assert.equal(defs.get('TROO')!.frames[0].lump[0], pwadTroo, 'PWAD lump replaces the IWAD rotation');
+  assert.equal(defs.get('TROO')!.frames[0].lump[1], doom1Wad.checkNumForName('TROOA2A8'), 'other rotations keep IWAD lumps');
+  assert.equal(defs.get('POSS')!.frames[0].lump[0], doom1Wad.checkNumForName('POSSA1'), 'unrelated sprites keep IWAD lumps');
+
+  // A same-named sprite lump outside any markers in a later PWAD also wins.
+  const loose = Wad.compose(doom1Buf, [buildWadBuffer('PWAD', [{ name: 'TROOA1', data: replacement }])]);
+  assert.equal(initSpriteDefs(loose).get('TROO')!.frames[0].lump[0], loose.checkNumForName('TROOA1'));
+  assert.equal(spriteTextures(loose, initSpriteDefs(loose)).length, spriteTextures(doom1Wad, baseDefs).length);
+
+  // A later source may turn an 8-rotation frame into a rot-0 frame and back.
+  const rot0 = Wad.compose(doom1Buf, [buildWadBuffer('PWAD', [
+    { name: 'S_START', data: EMPTY }, { name: 'TROOA0', data: replacement }, { name: 'S_END', data: EMPTY },
+  ])]);
+  const f = initSpriteDefs(rot0).get('TROO')!.frames[0];
+  assert.equal(f.rotate, false);
+  assert.ok(f.lump.every((l) => l === rot0.checkNumForName('TROOA0')));
+
+  // Within a single source, mixing rot-0 and rotations is still malformed.
+  const bad = Wad.compose(doom1Buf, [buildWadBuffer('PWAD', [
+    { name: 'S_START', data: EMPTY },
+    { name: 'XXXXA0', data: replacement },
+    { name: 'XXXXA1', data: replacement },
+    { name: 'S_END', data: EMPTY },
+  ])]);
+  assert.throws(() => initSpriteDefs(bad), /rotations and a rot=0 lump/);
+});
+
+test('corrupt core payloads (e.g. empty PNAMES override) are rejected before persisting and cleared at startup', async () => {
+  const store = createMemoryWadStore();
+  const mockFetch = (async () => new Response(doom1Buf.slice(0), { status: 200 })) as unknown as typeof fetch;
+
+  assert.deepEqual(validateWadPayloads(doom1Wad), { ok: true });
+
+  const emptyPnames = buildWadBuffer('PWAD', [{ name: 'PNAMES', data: EMPTY }]);
+  const composed = Wad.compose(doom1Buf, [emptyPnames]);
+  assert.equal(validatePlayableWad(composed).ok, true, 'name-only validation accepts it');
+  const deep = validateWadPayloads(composed);
+  assert.equal(deep.ok, false);
+
+  const res = await storeUserWadBuffer(emptyPnames, 'broken.wad', { store, fetchImpl: mockFetch });
+  assert.equal(res.ok, false);
+  assert.deepEqual(await store.getPwads(), [], 'corrupt PWAD is never persisted');
+
+  const shortPal = buildWadBuffer('PWAD', [{ name: 'PLAYPAL', data: new Uint8Array(768) }]);
+  assert.equal((await storeUserWadBuffer(shortPal, 'pal.wad', { store, fetchImpl: mockFetch })).ok, false);
+
+  // Already-persisted corrupt overlay (e.g. stored by an older build) is cleared on startup.
+  store.pwads = [{ version: 1, fileName: 'broken.wad', data: emptyPnames, byteLength: emptyPnames.byteLength, savedAt: 1 }];
+  const init = await loadInitialWad({ store, fetchImpl: mockFetch, search: '' });
+  assert.equal(init.info.source, 'bundled');
+  assert.deepEqual(init.info.pwadNames, []);
+  assert.ok(init.warning && /reset to bundled/i.test(init.warning));
+  assert.deepEqual(await store.getPwads(), []);
+});
+
+test('urlWithoutSharewareBypass strips only the ?wad=shareware recovery parameter', () => {
+  assert.equal(urlWithoutSharewareBypass('https://x.test/index.html?wad=shareware'), 'https://x.test/index.html');
+  assert.equal(urlWithoutSharewareBypass('https://x.test/?pp=crt&wad=Shareware#a'), 'https://x.test/?pp=crt#a');
+  assert.equal(urlWithoutSharewareBypass('https://x.test/?pp=crt'), null);
+  assert.equal(urlWithoutSharewareBypass('https://x.test/?wad=other'), null);
 });
 
 // ---- 2. Ultimate DOOM Engine Parity (E1M1 Courtyard Switch, Skies, E4 Bosses) ----
@@ -665,12 +787,7 @@ test('WadStore lifecycle persists custom retail IWAD & PWAD, handles ?wad=sharew
   assert.equal(init1.warning, undefined);
 
   // 2) Store a synthetic retail Ultimate DOOM IWAD
-  const retailBuf = buildSyntheticIwad([
-    { name: 'E1M1', data: EMPTY },
-    { name: 'E2M1', data: EMPTY },
-    { name: 'E3M1', data: EMPTY },
-    { name: 'E4M1', data: EMPTY },
-  ]);
+  const retailBuf = buildPlayableRetailIwad();
   const resRetail = await storeUserWadBuffer(retailBuf, 'C:\\Steam\\DOOM.WAD', { store, fetchImpl: mockFetch });
   assert.equal(resRetail.ok, true);
   assert.equal(resRetail.info.source, 'custom');
@@ -922,6 +1039,18 @@ test('wireWadUI places #wad-btn before #controls-btn, updates status/reset witho
   (root.querySelector('#wad-reset-btn')!).click();
   await Promise.resolve();
   assert.equal(resetCalls, 1);
+
+  // Enter/Space/Tab on the button or panel must not bubble to the game's
+  // window keydown handler, but must keep their native default.
+  for (const el of [handle.button as unknown as MockEl, handle.panel as unknown as MockEl]) {
+    for (const code of ['Enter', 'Space', 'Tab']) {
+      let stopped = 0;
+      let prevented = 0;
+      el.dispatch('keydown', { code, stopPropagation() { stopped++; }, preventDefault() { prevented++; } });
+      assert.equal(stopped, 1, `${code} propagation stopped on ${el.id}`);
+      assert.equal(prevented, 0, `${code} default kept on ${el.id}`);
+    }
+  }
 
   handle.destroy();
   assert.equal(root.querySelector('#wad-panel'), null);

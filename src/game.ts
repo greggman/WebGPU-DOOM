@@ -11,6 +11,7 @@ import {
   createIndexedDbWadStore,
   resetToSharewareWad,
   storeUserWadBuffer,
+  urlWithoutSharewareBypass,
   type WadApplyResult,
   type WadStore,
 } from './wad-store.js';
@@ -131,7 +132,13 @@ export async function runGame(
 ): Promise<void> {
   const wadInfo = opts.wadInfo ?? inspectWad(wad);
   const wadStore = opts.wadStore ?? createIndexedDbWadStore();
-  const reloadPage = opts.reloadPage ?? (() => { location.reload(); });
+  // Every caller reloads because the stored WAD just changed, so drop the
+  // `?wad=shareware` recovery bypass; otherwise startup would ignore the change.
+  const reloadPage = opts.reloadPage ?? (() => {
+    const next = urlWithoutSharewareBypass(location.href);
+    if (next) location.replace(next);
+    else location.reload();
+  });
   const startMap = `E${wadInfo.episodes[0] ?? 1}M1`;
   const freeCam = createFreeCamera();
   const renderPacks = createRenderPackController(renderer, renderPackRegistry);

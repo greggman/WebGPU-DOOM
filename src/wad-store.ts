@@ -14,12 +14,17 @@
 
 import {
   Wad,
+  availableEpisodes,
   inspectWad,
   readWadHeader,
   validatePlayableWad,
   type WadInfo,
   type WadMagic,
 } from './wad.js';
+import { COLORMAP_ROWS, PALETTE_COUNT } from './palette.js';
+import { loadTextureHeights, loadTextures } from './textures.js';
+import { initSpriteDefs } from './sprites.js';
+import { loadMap } from './map.js';
 
 export const WAD_DB_NAME = 'webgpu-doom:wads:v1';
 export const WAD_STORE_NAME = 'wads';
@@ -304,6 +309,72 @@ async function fetchDefaultWadBuffer(
   return res.arrayBuffer();
 }
 
+/** True when a query string carries the `?wad=shareware` recovery bypass. */
+export function isSharewareBypass(search: string): boolean {
+  return new URLSearchParams(search).get('wad')?.trim().toLowerCase() === 'shareware';
+}
+
+/**
+ * The URL to reload after the stored WAD changes: `href` minus the
+ * `?wad=shareware` bypass, which would otherwise make startup ignore the WAD
+ * the player just loaded. Returns null when there is nothing to strip.
+ */
+export function urlWithoutSharewareBypass(href: string): string | null {
+  const url = new URL(href);
+  if (!isSharewareBypass(url.search)) return null;
+  url.searchParams.delete('wad');
+  return url.href;
+}
+
+/**
+ * Decode the payloads startup depends on (palette, colormap, wall textures,
+ * sprites, the starting map) so a WAD that passes the lump-name checks but
+ * would throw during renderer/game setup is rejected before it is persisted,
+ * and cleared if it is already stored. Name-only validation can't catch e.g.
+ * an empty PNAMES override, which would otherwise brick every reload.
+ */
+export function validateWadPayloads(wad: Wad): { ok: true } | { ok: false; reason: string } {
+  const step = (what: string, fn: () => void): string | null => {
+    try {
+      fn();
+      return null;
+    } catch (err) {
+      return `${what}: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  };
+  const failure =
+    step('PLAYPAL', () => {
+      const n = wad.lump('PLAYPAL').byteLength;
+      if (n < PALETTE_COUNT * 256 * 3) throw new Error(`too small (${n} bytes)`);
+    }) ??
+    step('COLORMAP', () => {
+      const n = wad.lump('COLORMAP').byteLength;
+      if (n < COLORMAP_ROWS * 256) throw new Error(`too small (${n} bytes)`);
+    }) ??
+    step('wall textures', () => {
+      loadTextures(wad);
+      loadTextureHeights(wad);
+    }) ??
+    step('sprites', () => {
+      initSpriteDefs(wad);
+    }) ??
+    (() => {
+      const startMap = `E${availableEpisodes(wad)[0] ?? 1}M1`;
+      return step(startMap, () => {
+        const map = loadMap(wad, startMap);
+        if (map.sectors.length === 0 || map.lineDefs.length === 0) throw new Error('map has no geometry');
+      });
+    })();
+  return failure ? { ok: false, reason: `WAD data is corrupt (${failure}).` } : { ok: true };
+}
+
+/** validatePlayableWad (lump names / episodes) plus validateWadPayloads (decoding). */
+function validateWadForStartup(wad: Wad): { ok: true } | { ok: false; reason: string } {
+  const check = validatePlayableWad(wad);
+  if (!check.ok) return check;
+  return validateWadPayloads(wad);
+}
+
 export interface LoadInitialWadOptions {
   defaultUrl?: string;
   store?: WadStore;
@@ -324,7 +395,7 @@ export async function loadInitialWad(opts: LoadInitialWadOptions = {}): Promise<
   const fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
   const search = opts.search ?? (typeof location !== 'undefined' ? location.search : '');
 
-  const forceShareware = new URLSearchParams(search).get('wad')?.trim().toLowerCase() === 'shareware';
+  const forceShareware = isSharewareBypass(search);
 
   let savedIwad: StoredWadFile | null = null;
   let savedPwads: StoredWadFile[] = [];
@@ -343,7 +414,7 @@ export async function loadInitialWad(opts: LoadInitialWadOptions = {}): Promise<
   if (savedIwad) {
     try {
       const wad = Wad.compose(savedIwad.data, savedPwads.map((p) => p.data));
-      const check = validatePlayableWad(wad);
+      const check = validateWadForStartup(wad);
       if (check.ok) {
         const info = inspectWad(wad, {
           source: 'custom',
@@ -366,7 +437,7 @@ export async function loadInitialWad(opts: LoadInitialWadOptions = {}): Promise<
   if (!forceShareware && savedPwads.length > 0 && !warning) {
     try {
       const wad = Wad.compose(defaultBuf, savedPwads.map((p) => p.data));
-      const check = validatePlayableWad(wad);
+      const check = validateWadForStartup(wad);
       if (check.ok) {
         const info = inspectWad(wad, {
           source: 'bundled',
@@ -424,7 +495,7 @@ export async function storeUserWadBuffer(
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'Corrupt IWAD file.' };
     }
-    const check = validatePlayableWad(wad);
+    const check = validateWadForStartup(wad);
     if (!check.ok) return { ok: false, error: check.reason };
 
     const record: StoredWadFile = {
@@ -490,7 +561,7 @@ export async function storeUserWadBuffer(
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Failed to apply PWAD.' };
   }
-  const check = validatePlayableWad(composed);
+  const check = validateWadForStartup(composed);
   if (!check.ok) return { ok: false, error: check.reason };
 
   const saved = await store.savePwads(nextPwads);

@@ -107,6 +107,16 @@ class FakeNode {
     }
     return child;
   }
+  get parentElement(): FakeNode | null { return this.parentNode; }
+  /** Enough of querySelectorAll for the sheet's focusable-element lookup. */
+  querySelectorAll(_sel: string): FakeNode[] {
+    const out: FakeNode[] = [];
+    for (const c of this.children) {
+      if (['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA'].includes(c.tagName) || (c.tagName === 'A' && c.href)) out.push(c);
+      out.push(...c.querySelectorAll(_sel));
+    }
+    return out;
+  }
   contains(other: unknown): boolean {
     if (other === this) return true;
     return this.children.some((c) => c.contains(other));
@@ -531,6 +541,80 @@ describe('Mobile web config sheet docking, tabs, pause hooks, and desktop round-
     );
 
     h.ui.destroy();
+    h.controlsUi.destroy();
+  });
+  it('moves focus into the open sheet, traps Tab inside it, and restores focus on close', () => {
+    const h = buildTestPage({ postProcess: true, touchActive: true, compactViewport: true });
+    const sheet = h.ui.sheet as unknown as FakeNode;
+    const trigger = h.ui.trigger as unknown as FakeNode;
+    trigger.focus();
+    trigger.dispatch('click');
+    assert.equal(h.ui.isOpen(), true);
+    const tabControls = h.doc.querySelector('#mcfg-tab-controls')!;
+    assert.ok(h.doc.activeElement === tabControls, 'focus moves to the first sheet control');
+
+    // Shift+Tab from the first control wraps to the last; Tab from the last wraps to the first.
+    const shiftTab = h.win.dispatch('keydown', { key: 'Tab', code: 'Tab', shiftKey: true });
+    assert.equal(shiftTab.defaultPrevented, true);
+    const last = h.doc.activeElement!;
+    assert.ok(sheet.contains(last) && last !== tabControls, 'Shift+Tab from the first control wraps to the last');
+    const tab = h.win.dispatch('keydown', { key: 'Tab', code: 'Tab' });
+    assert.equal(tab.defaultPrevented, true);
+    assert.ok(h.doc.activeElement === tabControls, 'Tab from the last control wraps to the first');
+
+    // Focus that escaped the sheet is pulled back in.
+    h.canvas.focus();
+    h.win.dispatch('keydown', { key: 'Tab', code: 'Tab' });
+    assert.ok(sheet.contains(h.doc.activeElement), 'Tab pulls focus back into the sheet');
+
+    // Done restores focus to the trigger that opened the sheet.
+    h.doc.querySelector('#mcfg-close')!.dispatch('click');
+    assert.equal(h.ui.isOpen(), false);
+    assert.ok(h.doc.activeElement === trigger, 'focus returns to the trigger');
+
+    h.ui.destroy();
+    h.controlsUi.destroy();
+  });
+
+  it('consumes Escape on a tablet in Auto touch mode even though the key switches touch mode off first', () => {
+    const h = buildTestPage({ postProcess: true, touchActive: true, compactViewport: false });
+    assert.equal(h.ui.isMobileMode(), true);
+    // TouchDetector's window capture listener is registered before the sheet's.
+    h.win.listeners.get('keydown')!.unshift({ fn: () => h.setTouchActive(false), capture: true });
+
+    h.ui.open('controls');
+    const esc = h.win.dispatch('keydown', { code: 'Escape', key: 'Escape' });
+    assert.equal(esc.immStopped, true, 'Escape never reaches the game menu');
+    assert.equal(esc.defaultPrevented, true);
+    assert.equal(h.ui.isOpen(), false);
+    assert.equal(h.ui.isMobileMode(), false, 'deferred switch to desktop applies once the sheet closes');
+    assert.ok(h.controlsUi.panel.parentNode === (h.doc.body as unknown), 'controls panel restored to desktop slot');
+
+    h.ui.destroy();
+    h.controlsUi.destroy();
+  });
+
+  it('re-evaluates the layout when the shader editor opens or closes', () => {
+    const h = buildTestPage({ postProcess: true, touchActive: false, compactViewport: false });
+    h.doc.body.classList.add('editing');
+    h.win.dispatch('resize');
+    h.setCompact(true);
+    assert.equal(h.ui.isMobileMode(), false, 'editor suppresses the mobile sheet');
+
+    // Closing the editor removes body.editing and fires a window resize.
+    h.doc.body.classList.remove('editing');
+    h.win.dispatch('resize');
+    assert.equal(h.ui.isMobileMode(), true);
+
+    // Opening it again while docked returns the panels to the desktop toolbar.
+    h.doc.body.classList.add('editing');
+    h.win.dispatch('resize');
+    assert.equal(h.ui.isMobileMode(), false);
+    assert.ok(h.packWrap.parentNode === h.toolbar, 'render pack restored to toolbar');
+
+    const resizeListeners = h.win.listeners.get('resize')!.length;
+    h.ui.destroy();
+    assert.equal(h.win.listeners.get('resize')!.length, resizeListeners - 1, 'destroy removes the resize listener');
     h.controlsUi.destroy();
   });
 });

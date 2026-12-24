@@ -129,6 +129,18 @@ interface DockAnchor {
   placeholder: Node;
 }
 
+const FOCUSABLE_SELECTOR =
+  'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
+
+/** True if `el` is enabled and not inside a `hidden` ancestor (up to `root`) or otherwise unrendered. */
+function isFocusableShown(el: HTMLElement, root: HTMLElement): boolean {
+  if ((el as HTMLButtonElement).disabled) return false;
+  for (let n: HTMLElement | null = el; n && n !== root; n = n.parentElement) {
+    if (n.hidden) return false;
+  }
+  return typeof el.getClientRects !== 'function' || el.getClientRects().length > 0;
+}
+
 function createPlaceholder(doc: Document, label: string): Node {
   if (typeof doc.createComment === 'function') return doc.createComment(label);
   const span = doc.createElement('span');
@@ -364,6 +376,10 @@ export function wireMobileConfigUI(
   let controlsAnchor: DockAnchor | null = null;
   let filterAnchor: DockAnchor | null = null;
   let backdropPointerDown = false;
+  /** Element focused before the sheet opened, restored when it closes. */
+  let focusBeforeOpen: HTMLElement | null = null;
+  /** A touch-mode switch to desktop arrived while the sheet was open; apply it on close. */
+  let modeCheckDeferred = false;
 
   const focusCanvas = (): void => {
     try {
@@ -371,6 +387,20 @@ export function wireMobileConfigUI(
     } catch {
       canvas.focus();
     }
+  };
+
+  const focusEl = (el: HTMLElement): void => {
+    try {
+      el.focus({ preventScroll: true });
+    } catch {
+      el.focus();
+    }
+  };
+
+  const focusableInSheet = (): HTMLElement[] => {
+    if (typeof sheet.querySelectorAll !== 'function') return [];
+    return Array.from(sheet.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR))
+      .filter((el) => isFocusableShown(el, sheet));
   };
 
   const syncMetaCard = (): void => {
@@ -488,6 +518,11 @@ export function wireMobileConfigUI(
     syncStatus();
     if (!wasOpen) {
       bodyEl.scrollTop = 0;
+      // aria-modal dialog: move focus inside (restored on close).
+      const prev = doc.activeElement as HTMLElement | null;
+      focusBeforeOpen = prev && prev !== doc.body && !sheet.contains(prev) ? prev : null;
+      const first = focusableInSheet()[0] ?? closeBtn;
+      focusEl(first);
       bindings.onOpenChange?.(true);
     }
   };
@@ -511,7 +546,17 @@ export function wireMobileConfigUI(
     if (wasOpen) {
       bindings.onOpenChange?.(false);
     }
-    if (returnFocus) focusCanvas();
+    const restoreTo = focusBeforeOpen;
+    focusBeforeOpen = null;
+    if (modeCheckDeferred) evaluateMode();
+    if (returnFocus) {
+      // Back to whatever had focus before opening (e.g. the trigger), else the game canvas.
+      if (wasOpen && restoreTo && restoreTo.isConnected !== false && (restoreTo !== trigger || mobileMode)) {
+        focusEl(restoreTo);
+      } else {
+        focusCanvas();
+      }
+    }
   };
 
   const toggle = (tab?: MobileConfigTab): void => {
@@ -562,6 +607,7 @@ export function wireMobileConfigUI(
 
   const undock = (): void => {
     if (!mobileMode) return;
+    modeCheckDeferred = false;
     if (openState) close(false);
     mobileMode = false;
 
@@ -584,15 +630,27 @@ export function wireMobileConfigUI(
     bindings.onModeChange?.(false);
   };
 
-  const evaluateMode = (): void => {
+  const evaluateMode = (deferWhileOpen = false): void => {
+    modeCheckDeferred = false;
     const editing = Boolean(doc.body?.classList.contains('editing'));
     const wantMobile = shouldUseMobileConfigLayout(
       bindings.isTouchActive(),
       Boolean(mql?.matches),
       editing,
     );
-    if (wantMobile && !mobileMode) dock();
-    else if (!wantMobile && mobileMode) undock();
+    if (wantMobile && !mobileMode) {
+      dock();
+    } else if (!wantMobile && mobileMode) {
+      // A key press on a tablet in Auto touch mode (Tab, or the Escape that should
+      // close this sheet) switches touch mode off in TouchDetector's earlier
+      // capture listener. Keep the open sheet until it closes so its own key
+      // handling still sees it open and consumes that key.
+      if (deferWhileOpen && openState) {
+        modeCheckDeferred = true;
+        return;
+      }
+      undock();
+    }
   };
 
   // ---- Event wiring -------------------------------------------------------
@@ -633,6 +691,24 @@ export function wireMobileConfigUI(
       close(true);
       e.preventDefault();
       e.stopImmediatePropagation();
+      return;
+    }
+    if (e.key === 'Tab') {
+      // Keep keyboard focus inside the modal sheet.
+      const items = focusableInSheet();
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = doc.activeElement as HTMLElement | null;
+      let next: HTMLElement | null = null;
+      if (!first || !last) next = closeBtn;
+      else if (!active || !sheet.contains(active)) next = e.shiftKey ? last : first;
+      else if (e.shiftKey && active === first) next = last;
+      else if (!e.shiftKey && active === last) next = first;
+      if (next) {
+        e.preventDefault();
+        e.stopPropagation();
+        focusEl(next);
+      }
     }
   };
   const onPpSync = (): void => syncStatus();
@@ -659,7 +735,10 @@ export function wireMobileConfigUI(
     if (typeof mql.addEventListener === 'function') mql.addEventListener('change', onMediaChange);
     else if (typeof mql.addListener === 'function') mql.addListener(onMediaChange);
   }
-  const unsubTouch = bindings.onTouchActiveChange(() => evaluateMode());
+  const unsubTouch = bindings.onTouchActiveChange(() => evaluateMode(true));
+  // The shader editor toggles body.editing and then dispatches a window resize.
+  const onWinResize = (): void => evaluateMode();
+  win.addEventListener('resize', onWinResize);
 
   evaluateMode();
   syncStatus();
@@ -686,6 +765,7 @@ export function wireMobileConfigUI(
     sheet.removeEventListener('keydown', onSheetKeyDown);
     win.removeEventListener('keydown', onWinKeyDownCapture, true);
     win.removeEventListener('pp-ui-sync', onPpSync);
+    win.removeEventListener('resize', onWinResize);
     if (triggerWrap.parentNode) triggerWrap.parentNode.removeChild(triggerWrap);
     if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
   };

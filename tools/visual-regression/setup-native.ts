@@ -4,12 +4,14 @@
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { cpus, homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
 export const CHOCOLATE_DOOM_TAG = 'chocolate-doom-3.1.1';
 export const CHOCOLATE_DOOM_REPO = 'https://github.com/chocolate-doom/chocolate-doom.git';
+/** Commit the chocolate-doom-3.1.1 tag points at; reused checkouts must be exactly this. */
+export const CHOCOLATE_DOOM_COMMIT = '410d96855b5df5410ff591a90efeafa889119224';
 
 /** Core shared Chocolate Doom sources (platform I/O & networking replaced by headless_driver.c). */
 const SHARED_SOURCES = [
@@ -160,6 +162,7 @@ function resolveMacOsSysrootFlags(): string[] {
 function computeDriverFingerprint(nativeDir: string, chocolateSrc: string): string {
   const hash = createHash('sha256');
   hash.update(CHOCOLATE_DOOM_TAG);
+  hash.update(CHOCOLATE_DOOM_COMMIT);
   hash.update(chocolateSrc);
   const files = [
     join(nativeDir, 'headless_driver.c'),
@@ -178,8 +181,47 @@ function computeDriverFingerprint(nativeDir: string, chocolateSrc: string): stri
   return hash.digest('hex').slice(0, 16);
 }
 
+/**
+ * Throws unless `chocolateSrc` is a git checkout of CHOCOLATE_DOOM_COMMIT with no
+ * modified tracked files and no untracked C sources/headers under src/.
+ */
+function verifyChocolateDoomCheckout(chocolateSrc: string): void {
+  const git = (args: string[]) =>
+    spawnSync('git', ['-C', chocolateSrc, ...args], { encoding: 'utf8' });
+  const head = git(['rev-parse', 'HEAD']);
+  if (head.status !== 0) {
+    throw new Error(
+      `${chocolateSrc} is not a git checkout of ${CHOCOLATE_DOOM_TAG}; cannot verify it is the pinned reference. ` +
+        'Delete it (or unset CHOCOLATE_DOOM_SRC) to let the harness clone a fresh copy.',
+    );
+  }
+  const rev = head.stdout.trim();
+  if (rev !== CHOCOLATE_DOOM_COMMIT) {
+    throw new Error(
+      `${chocolateSrc} is at ${rev}, not ${CHOCOLATE_DOOM_TAG} (${CHOCOLATE_DOOM_COMMIT}). ` +
+        `Run \`git -C ${chocolateSrc} checkout ${CHOCOLATE_DOOM_TAG}\` or point CHOCOLATE_DOOM_SRC at a clean ${CHOCOLATE_DOOM_TAG} checkout.`,
+    );
+  }
+  const status = git(['status', '--porcelain', '--untracked-files=all', '--', 'src']);
+  if (status.status !== 0) {
+    throw new Error(`git status failed in ${chocolateSrc}:\n${status.stderr}`);
+  }
+  const dirty = status.stdout
+    .split('\n')
+    .filter((line) => line.length > 0)
+    .filter((line) => !line.startsWith('?? ') || /\.[ch]$/.test(line));
+  if (dirty.length > 0) {
+    throw new Error(
+      `${chocolateSrc} has local changes to ${CHOCOLATE_DOOM_TAG} sources, so it is not the unmodified reference:\n${dirty.join('\n')}`,
+    );
+  }
+}
+
 function ensureChocolateDoomClone(chocolateSrc: string, quiet: boolean): void {
-  if (existsSync(join(chocolateSrc, 'src', 'doom', 'd_main.c'))) return;
+  if (existsSync(chocolateSrc)) {
+    verifyChocolateDoomCheckout(chocolateSrc);
+    return;
+  }
   mkdirSync(dirname(chocolateSrc), { recursive: true });
   if (!quiet) {
     console.log(`[native-doom] Cloning ${CHOCOLATE_DOOM_TAG} into ${chocolateSrc}...`);
@@ -189,6 +231,7 @@ function ensureChocolateDoomClone(chocolateSrc: string, quiet: boolean): void {
     ['clone', '--depth', '1', '--branch', CHOCOLATE_DOOM_TAG, CHOCOLATE_DOOM_REPO, chocolateSrc],
     { stdio: quiet ? 'pipe' : 'inherit' },
   );
+  verifyChocolateDoomCheckout(chocolateSrc);
 }
 
 export async function ensureNativeDoomBinary(opts: NativeBuildOptions): Promise<string> {
@@ -203,6 +246,11 @@ export async function ensureNativeDoomBinary(opts: NativeBuildOptions): Promise<
   ensureChocolateDoomClone(chocolateSrc, quiet);
 
   const fingerprint = computeDriverFingerprint(nativeDir, chocolateSrc);
+  // Objects are only reusable if they were compiled under the same fingerprint
+  // (driver, shim headers, upstream revision); otherwise rebuild every object.
+  const objStampPath = join(objDir, '.fingerprint');
+  const objsCurrent =
+    existsSync(objStampPath) && readFileSync(objStampPath, 'utf8').trim() === fingerprint;
   if (!forceRebuild && existsSync(binPath) && existsSync(stampPath)) {
     const existing = readFileSync(stampPath, 'utf8').trim();
     if (existing === fingerprint) return binPath;
@@ -238,11 +286,11 @@ export async function ensureNativeDoomBinary(opts: NativeBuildOptions): Promise<
 
   // Compile only stale/missing translation units, in parallel batches across CPU cores.
   const toCompile = allSources.filter(({ src, obj }) => {
-    if (forceRebuild || !existsSync(obj)) return true;
-    // Always recompile headless_driver.c when fingerprint changed
-    if (src.endsWith('headless_driver.c')) return true;
+    if (forceRebuild || !objsCurrent || !existsSync(obj)) return true;
     return statSync(src).mtimeMs > statSync(obj).mtimeMs;
   });
+  // Invalidate the object stamp before compiling so an interrupted build is never reused.
+  rmSync(objStampPath, { force: true });
 
   if (!quiet) {
     console.log(
@@ -283,6 +331,7 @@ export async function ensureNativeDoomBinary(opts: NativeBuildOptions): Promise<
     throw new Error(`Link failed for ${binPath} (exit ${linkRes.status}):\n${linkRes.stderr}`);
   }
 
+  writeFileSync(objStampPath, `${fingerprint}\n`, 'utf8');
   writeFileSync(stampPath, `${fingerprint}\n`, 'utf8');
   if (!quiet) {
     const sec = ((performance.now() - t0) / 1000).toFixed(2);

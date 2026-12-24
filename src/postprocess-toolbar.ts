@@ -1,5 +1,5 @@
 // Shared wiring for the post-process toolbar and expanded per-object filter
-// panel (index-postprocess.html and index-postprocess-webgl2.html).
+// panel on the unified index.html page (works identically on WebGPU & WebGL2).
 //
 // Clearly separates:
 //   1. Screen Effect (whole-viewport post-processing: CRT, VHS, DOF, etc.)
@@ -38,6 +38,8 @@ function setLink(el: HTMLAnchorElement, href: string | undefined, text: string):
   el.textContent = href ? text : '';
   el.href = href ?? '';
   el.style.display = href ? '' : 'none';
+  const wrap = el.closest<HTMLElement>('.c-info');
+  if (wrap) wrap.hidden = !href;
 }
 
 function populateSelect(
@@ -271,9 +273,13 @@ export function wirePostProcessToolbar(canvas: HTMLCanvasElement, pp: PostProces
 
   function showMeta(name: string): void {
     const info = byName.get(name);
+    const authorHref = info?.authorUrl ?? (info?.author ? '#' : undefined);
+    const licenseHref = info?.licenseUrl ?? (info?.license ? '#' : undefined);
     setLink(srcEl, info?.src, 'src');
-    setLink(authorEl, info?.authorUrl ?? (info?.author ? '#' : undefined), info?.author ?? '');
-    setLink(licenseEl, info?.licenseUrl ?? (info?.license ? '#' : undefined), info?.license ?? '');
+    setLink(authorEl, authorHref, info?.author ?? '');
+    setLink(licenseEl, licenseHref, info?.license ?? '');
+    const sep = document.querySelector<HTMLElement>('#info-sep');
+    if (sep) sep.hidden = !(info?.src || authorHref || licenseHref);
   }
 
   function setSelectValue(sel: HTMLSelectElement | null, value: string): void {

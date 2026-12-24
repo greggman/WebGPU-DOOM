@@ -77,8 +77,8 @@ const GBUFFER_CLEAR = { r: 0, g: 0, b: 0, a: 0 };
 const GUV_FORMAT: GPUTextureFormat = 'rgba16uint';
 const GUV_CLEAR = { r: 0, g: 0, b: 0, a: 0 };
 
-/** Builds the post-process filter. Injected by main-postprocess.ts so the plain
- *  entry (main.ts) tree-shakes the whole effect library out of its bundle. */
+/** Builds the post-process filter. Injected by doom-webgpu.ts so the backend
+ *  stays decoupled from the effect library. */
 export type PostProcessFactory = (device: GPUDevice, format: GPUTextureFormat) => PostProcess;
 
 interface HdGpuSet {

@@ -3,7 +3,7 @@
 WebGPU-DOOM includes a single-command visual regression harness that renders deterministic gameplay scenarios in **both**:
 
 1. **Original DOOM (Native reference)** — unmodified **Chocolate Doom 3.1.1** (100% vanilla DOS DOOM 1.9 playsim + software renderer + `PLAYPAL`/`COLORMAP` + status bar + automap) compiled with a zero-dependency pure-C headless capture driver (`tools/visual-regression/native/headless_driver.c`). Runs completely offscreen at 1000+ tics/sec and writes exact `320×200` RGBA PNGs + per-tic playsim telemetry JSON.
-2. **WebGPU-DOOM (Browser)** — isolated headless Chromium launched by `playwright-core` (with hardware WebGPU enabled; never connects to any existing Chrome CDP session) running `index.html?dev&nostats&pack=retro` (or `index-webgl2.html` with `--backend webgl2`) against an ephemeral localhost (`127.0.0.1`) HTTP server.
+2. **WebGPU-DOOM (Browser)** — isolated headless Chromium launched by `playwright-core` (with hardware WebGPU enabled; never connects to any existing Chrome CDP session) running `index.html?renderer=webgpu&dev&nostats&pack=retro` (or `?renderer=webgl` with `--backend webgl2`) against an ephemeral localhost (`127.0.0.1`) HTTP server.
 
 Both engines run on the exact same `doom1.wad`, step the exact same deterministic tics, and are compared side-by-side on both **perceptual/pixel visual metrics** and **bit-exact playsim telemetry** (`x`, `y`, `z`, `angle`, `health`, `armorPoints`, `readyWeapon`, `palette`, `automapActive`, `prndIndex`).
 

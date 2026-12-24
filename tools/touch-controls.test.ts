@@ -1,7 +1,7 @@
 // Unit tests for touch-only device detection (src/touch-detect.ts),
 // touch-to-DOOM input mapping (src/touch-input.ts), Menu save-name/slider
 // touch hooks (src/m_menu.ts), Automap touch pan/pinch (src/am_map.ts),
-// WebGPU fallback URL preservation (src/webgpu-fallback.ts), and Controls panel
+// WebGPU/WebGL fallback URL preservation (src/renderer-select.ts), and Controls panel
 // touch settings (src/controls-ui.ts).
 //
 //   npm run test:touch
@@ -42,7 +42,7 @@ import { P_SetPendingWeapon, PST_LIVE } from '../src/p_user.js';
 import type { PPlayer } from '../src/p_local.js';
 import { Menu } from '../src/m_menu.js';
 import { createAutomapCore } from '../src/am_map.js';
-import { buildWebGL2FallbackHref, isWebGPUUnavailable } from '../src/webgpu-fallback.js';
+import { applyRendererModeChange, buildUrlWithoutRendererParam, isWebGPUUnavailable } from '../src/renderer-select.js';
 import { DEFAULT_CONTROLS_PREFS, DEFAULT_TOUCH_PREFS, type TouchMode, type TouchPrefs } from '../src/preferences.js';
 import { wireControlsUI } from '../src/controls-ui.js';
 
@@ -600,13 +600,29 @@ describe('Touch-to-DOOM input mapping (src/touch-input.ts)', () => {
     assert.notEqual(am.centerX, cx0);
   });
 
-  it('preserves full query string and hash in WebGL2 fallback URLs and recognizes null-context errors', () => {
+  it('preserves full query string and hash across renderer switches/fallbacks and recognizes null-context errors', () => {
     assert.equal(
-      buildWebGL2FallbackHref('./index-postprocess-webgl2.html', '?pack=retro-pbr&touch=on', '#top'),
-      './index-postprocess-webgl2.html?pack=retro-pbr&touch=on#top',
+      buildUrlWithoutRendererParam({ pathname: '/index.html', search: '?renderer=webgpu&pack=retro-pbr&touch=on', hash: '#top' }),
+      '/index.html?pack=retro-pbr&touch=on#top',
     );
-    assert.equal(buildWebGL2FallbackHref('./index-webgl2.html', '', ''), './index-webgl2.html');
-    assert.equal(isWebGPUUnavailable(new Error('WebGPU canvas context not available')), true);
+    assert.equal(
+      buildUrlWithoutRendererParam({ pathname: '/index.html', search: '', hash: '' }),
+      null,
+    );
+    // When storage is blocked, switching to WebGL carries ?renderer=webgl while preserving ?pack= and ?touch= and #hash.
+    let replacedUrl = '';
+    applyRendererModeChange('webgl', {
+      storage: null,
+      location: {
+        pathname: '/index.html',
+        search: '?pack=retro-pbr&touch=on',
+        hash: '#top',
+        reload() {},
+        replace(u) { replacedUrl = u; },
+      },
+    });
+    assert.equal(replacedUrl, '/index.html?pack=retro-pbr&touch=on&renderer=webgl#top');
+    assert.equal(isWebGPUUnavailable(new Error('WebGPU canvas context not available'), { navigator: { gpu: {} } }), true);
   });
 
   it('wires the Touch Controls section inside #controls-panel and resets cleanly', () => {

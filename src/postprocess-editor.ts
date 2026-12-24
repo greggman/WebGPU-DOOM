@@ -1,9 +1,9 @@
-// Live shader editor for the post-process pages. The toolbar "edit" button splits
+// Live shader editor for the unified entry page. The toolbar "edit" button splits
 // the stage (game | draggable divider | editor); typing recompiles the current
 // effect live via PostProcessControl.setCustomSource, showing compile errors both
 // inline (CodeMirror lint markers, when available) and in a word-wrapped panel.
 // "save" deflates the shader into the URL fragment (#post=<base64>) and copies the
-// link. Backend-agnostic: WGSL on the WebGPU page, GLSL on the WebGL2 page.
+// link. Backend-agnostic: WGSL when running WebGPU, GLSL when running WebGL2.
 //
 // CodeMirror 6 (+ its lint addon) load from a CDN on first open, via variable
 // specifiers so the bundler leaves them external; a <textarea> is the fallback.
@@ -226,6 +226,9 @@ export function wirePostProcessEditor(canvas: HTMLCanvasElement, pp: PostProcess
     q.delete('pp');
     q.delete('screen');
     q.delete('obj');
+    // Tag the shader language's backend so shared #post= links open cleanly on
+    // any browser without overwriting the recipient's saved preference.
+    q.set('renderer', pp.language === 'wgsl' ? 'webgpu' : 'webgl');
     const qs = q.toString();
     history.replaceState(null, '', location.pathname + (qs ? `?${qs}` : '') + '#' + payload);
     try {

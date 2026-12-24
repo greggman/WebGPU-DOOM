@@ -1,13 +1,13 @@
 # WebGPU post-processing — writing a WGSL filter
 
-The post-process page (`index-postprocess.html`) renders DOOM into a small
+The unified page (`index.html`, using WebGPU by default or `?renderer=webgpu`) renders DOOM into a small
 **G-buffer** — colour plus a second target holding the world normal and linear
 depth — then runs a full-screen **WGSL** filter over it before the screen melt.
 Click **edit** in the toolbar to open the live editor; your shader recompiles as
 you type, with errors shown inline and in the panel below.
 
-The WebGL2 page (`index-postprocess-webgl2.html`) is the same, but you write
-**GLSL** — see [post-process-glsl.md](post-process-glsl.md).
+When running on WebGL2 (`?renderer=webgl` or via the toolbar `renderer:` selector),
+it works the same way, but you write **GLSL** — see [post-process-glsl.md](post-process-glsl.md).
 
 ## Your entry point
 

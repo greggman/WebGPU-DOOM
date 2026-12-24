@@ -20,10 +20,13 @@ import {
   CONTROLS_STORAGE_KEY,
   DEFAULT_AUTOMAP_PREFS,
   DEFAULT_CONTROLS_PREFS,
+  DEFAULT_RENDERER_MODE,
   DEFAULT_TOUCH_PREFS,
   FILTER_STORAGE_KEY,
   OPTIONS_STORAGE_KEY,
   PREFERENCE_KEYS,
+  RENDERER_MODES,
+  RENDERER_STORAGE_KEY,
   RENDER_PACK_ID_PATTERN,
   RENDER_PACK_STORAGE_KEY,
   TOUCH_STORAGE_KEY,
@@ -36,7 +39,9 @@ import {
   loadAutomapPrefs,
   loadControlsPrefs,
   loadRenderPackPref,
+  loadRendererModePref,
   loadTouchPrefs,
+  parseRendererMode,
   parseTouchModeFromSearch,
   readPreferenceItem,
   readPreferenceJson,
@@ -44,14 +49,17 @@ import {
   sanitizeAutomapPrefs,
   sanitizeControlsPrefs,
   sanitizeRenderPackId,
+  sanitizeRendererMode,
   sanitizeTouchPrefs,
   saveAutomapPrefs,
   saveControlsPrefs,
   saveRenderPackPref,
+  saveRendererModePref,
   saveTouchPrefs,
   writePreferenceJson,
   type ControlsPrefs,
   type PreferenceStorage,
+  type RendererMode,
   type TouchPrefs,
 } from '../src/preferences.js';
 import { DEFAULT_OPTIONS, loadOptions, saveOptions } from '../src/options.js';
@@ -143,6 +151,7 @@ describe('Preference key registry', () => {
       waterPbr: 'webgpu-doom:water-pbr:v1',
       automap: 'webgpu-doom:automap:v1',
       touch: 'webgpu-doom:touch:v1',
+      renderer: 'webgpu-doom:renderer:v1',
     });
     assert.equal(new Set(ALL_PREFERENCE_KEYS).size, ALL_PREFERENCE_KEYS.length);
     for (const key of ALL_PREFERENCE_KEYS) assert.match(key, /^webgpu-doom:[a-z-]+:v\d+$/);
@@ -154,6 +163,7 @@ describe('Preference key registry', () => {
     assert.equal(WATER_PBR_STORAGE_KEY, PREFERENCE_KEYS.waterPbr);
     assert.equal(AUTOMAP_STORAGE_KEY, PREFERENCE_KEYS.automap);
     assert.equal(TOUCH_STORAGE_KEY, PREFERENCE_KEYS.touch);
+    assert.equal(RENDERER_STORAGE_KEY, PREFERENCE_KEYS.renderer);
   });
 
   it('clearAllPreferences forgets every family and leaves unrelated keys (save slots) alone', () => {
@@ -165,7 +175,8 @@ describe('Preference key registry', () => {
     saveFilterConfigPreference({ ...createDefaultFilterConfig(), screen: 'crt' }, storage);
     saveWaterPbrPreference(true, storage);
     saveOptions({ ...DEFAULT_OPTIONS, gamma: 3 }, storage);
-    assert.equal(storage.map.size, 8);
+    saveRendererModePref('webgl', storage);
+    assert.equal(storage.map.size, 9);
     clearAllPreferences(storage);
     assert.deepEqual([...storage.map.keys()], ['webgpu-doom:saves:v1']);
   });
@@ -188,6 +199,7 @@ describe('Hardened storage core', () => {
     assert.deepEqual(loadOptions(), DEFAULT_OPTIONS);
     assert.equal(loadWaterPbrPreference(), null);
     assert.equal(loadFilterConfigPreference(EFFECTS), null);
+    assert.equal(loadRendererModePref(), DEFAULT_RENDERER_MODE);
   });
 
   it('only accepts a real Web Storage object once a document exists (blocked, missing or shimmed storage -> null)', () => {
@@ -241,12 +253,16 @@ describe('Hardened storage core', () => {
       assert.equal(saveWaterPbrPreference(true, s), false);
       assert.deepEqual(resolveInitialFilterConfig('', EFFECTS, s), createDefaultFilterConfig());
       assert.equal(resolveInitialWaterPbrPreference('', s), false);
+      assert.equal(loadRendererModePref(s), DEFAULT_RENDERER_MODE);
+      assert.equal(saveRendererModePref('webgl', s), false);
+      assert.deepEqual(loadTouchPrefs(s), DEFAULT_TOUCH_PREFS);
+      assert.equal(saveTouchPrefs({ mode: 'on', opacity: 0.8, leftHanded: true }, s), false);
     });
   }
 
   it('treats corrupt JSON, non-object JSON and non-string values as "nothing stored"', () => {
     for (const bad of ['{not valid json', '', 'null', '42', '"str"', '[1,2]', 'true']) {
-      const s = createMemoryPreferenceStorage({ [CONTROLS_STORAGE_KEY]: bad, [RENDER_PACK_STORAGE_KEY]: bad, [AUTOMAP_STORAGE_KEY]: bad, [OPTIONS_STORAGE_KEY]: bad, [FILTER_STORAGE_KEY]: bad, [WATER_PBR_STORAGE_KEY]: bad });
+      const s = createMemoryPreferenceStorage({ [CONTROLS_STORAGE_KEY]: bad, [RENDER_PACK_STORAGE_KEY]: bad, [AUTOMAP_STORAGE_KEY]: bad, [OPTIONS_STORAGE_KEY]: bad, [FILTER_STORAGE_KEY]: bad, [WATER_PBR_STORAGE_KEY]: bad, [TOUCH_STORAGE_KEY]: bad, [RENDERER_STORAGE_KEY]: bad });
       assert.deepEqual(loadControlsPrefs(s), DEFAULT_CONTROLS_PREFS, `controls <- ${JSON.stringify(bad)}`);
       // A bare JSON string is a well-formed id by design (registration is checked later by the registry).
       assert.equal(loadRenderPackPref(s), bad === '"str"' ? 'str' : null, `render pack <- ${JSON.stringify(bad)}`);
@@ -254,6 +270,8 @@ describe('Hardened storage core', () => {
       assert.deepEqual(loadOptions(s), DEFAULT_OPTIONS, `options <- ${JSON.stringify(bad)}`);
       assert.equal(loadFilterConfigPreference(EFFECTS, s), null, `filters <- ${JSON.stringify(bad)}`);
       assert.equal(loadWaterPbrPreference(s), null, `water <- ${JSON.stringify(bad)}`);
+      assert.deepEqual(loadTouchPrefs(s), DEFAULT_TOUCH_PREFS, `touch <- ${JSON.stringify(bad)}`);
+      assert.equal(loadRendererModePref(s), DEFAULT_RENDERER_MODE, `renderer <- ${JSON.stringify(bad)}`);
     }
     const odd = { getItem: () => 12345 as unknown as string, setItem() {}, removeItem() {} };
     assert.equal(readPreferenceItem('x', odd), null);
@@ -1017,7 +1035,7 @@ describe('Render Pack selector persistence (#render-pack)', () => {
   });
 });
 
-// ---- 8. Touch controls preferences (webgpu-doom:touch:v1) ------------------
+// ---- 11. Touch controls preferences (webgpu-doom:touch:v1) -----------------
 
 describe('Touch controls preferences', () => {
   it('round-trips mode, opacity, and leftHanded with clamping & corrupt-JSON recovery', () => {
@@ -1058,5 +1076,44 @@ describe('Touch controls preferences', () => {
     assert.equal(parseTouchModeFromSearch('?touch=false'), 'off');
     assert.equal(parseTouchModeFromSearch('?touch=auto'), 'auto');
     assert.equal(parseTouchModeFromSearch('?touch=invalid'), null);
+  });
+});
+
+// ---- 12. Renderer mode preference (webgpu-doom:renderer:v1) ----------------
+
+describe('Renderer mode preference (Auto / WebGPU / WebGL)', () => {
+  it('defaults to "auto" and exposes the exact canonical mode list', () => {
+    assert.equal(DEFAULT_RENDERER_MODE, 'auto');
+    assert.deepEqual(RENDERER_MODES, ['auto', 'webgpu', 'webgl']);
+    assert.equal(loadRendererModePref(createMemoryPreferenceStorage()), 'auto');
+  });
+
+  it('round-trips every valid mode as a versioned JSON payload', () => {
+    const s = createMemoryPreferenceStorage();
+    for (const mode of RENDERER_MODES) {
+      assert.equal(saveRendererModePref(mode, s), true);
+      assert.equal(loadRendererModePref(s), mode);
+      const raw = JSON.parse(s.getItem(RENDERER_STORAGE_KEY)!) as Record<string, unknown>;
+      assert.deepEqual(raw, { v: 1, mode });
+    }
+  });
+
+  it('parses case-insensitive tokens and accepts webgl2 as an alias for webgl', () => {
+    assert.equal(parseRendererMode('auto'), 'auto');
+    assert.equal(parseRendererMode('  WebGPU '), 'webgpu');
+    assert.equal(parseRendererMode('WebGL'), 'webgl');
+    assert.equal(parseRendererMode('WEBGL2'), 'webgl');
+    assert.equal(parseRendererMode({ v: 1, mode: 'webgl2' }), 'webgl');
+    assert.equal(sanitizeRendererMode({ mode: 'WEBGPU' }), 'webgpu');
+  });
+
+  it('rejects malformed or unknown values cleanly and falls back to auto', () => {
+    const s = createMemoryPreferenceStorage();
+    for (const bad of ['', '   ', 'vulkan', 'canvas2d', 'webgl1', 42, null, undefined, [], { mode: 'invalid' }]) {
+      assert.equal(parseRendererMode(bad), null, `parseRendererMode(${JSON.stringify(bad)})`);
+      assert.equal(sanitizeRendererMode(bad), 'auto', `sanitizeRendererMode(${JSON.stringify(bad)})`);
+    }
+    assert.equal(saveRendererModePref('vulkan' as RendererMode, s), false);
+    assert.equal(s.getItem(RENDERER_STORAGE_KEY), null);
   });
 });

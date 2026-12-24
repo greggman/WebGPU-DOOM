@@ -239,29 +239,51 @@ export class WebGpuDoomSession {
       const pageErrors: string[] = [];
       page.on('pageerror', (err) => pageErrors.push(err.message));
 
-      const htmlFile = backend === 'webgl2' ? 'index-webgl2.html' : 'index.html';
-      const url = `${baseUrl}/${htmlFile}?dev&nostats&pack=retro`;
+      const rendererParam = backend === 'webgl2' ? 'webgl' : 'webgpu';
+      const url = `${baseUrl}/index.html?renderer=${rendererParam}&dev&nostats&pack=retro`;
       await page.goto(url, { waitUntil: 'domcontentloaded' });
 
       // Hide web chrome so #screen fills the exact 4:3 viewport cleanly (640x480).
       await page.addStyleTag({
         content: `
-          #toolbar, .ctrl-floating, .ctrl-panel, .fx-panel { display: none !important; }
+          #toolbar, .ctrl-floating, .ctrl-panel, .fx-panel, .wad-floating, #wad-panel, #config-trigger-wrap, #mobile-config-backdrop, #touch-hud { display: none !important; }
           html, body, #stage, #screen { width: 100vw !important; height: 100vh !important; margin: 0 !important; padding: 0 !important; }
         `,
       });
 
       await page.waitForFunction(
-        () => Boolean((window as unknown as { __dev?: { renderFrame?: unknown } }).__dev?.renderFrame),
+        () => Boolean(
+          (window as unknown as { __dev?: { renderFrame?: unknown } }).__dev?.renderFrame
+          || document.querySelector('#renderer-unavailable')
+          || document.querySelector('#boot-error'),
+        ),
         undefined,
         { timeout: 25_000 },
       );
 
-      // Ensure WebGPU didn't fall back to WebGL2 page when WebGPU was explicitly requested.
-      if (backend === 'webgpu' && page.url().includes('index-webgl2.html')) {
+      // Ensure the requested GPU backend actually booted (no unavailability overlay or silent fallback).
+      const bootFailure = await page.evaluate(() => {
+        const el = document.querySelector('#renderer-unavailable') ?? document.querySelector('#boot-error');
+        return el ? (el.textContent?.trim() || 'renderer unavailable') : null;
+      });
+      if (bootFailure) {
+        throw new Error(
+          backend === 'webgpu'
+            ? `WebGPU was unavailable in headless Chromium (${bootFailure}). Pass --backend webgl2 or ensure GPU WebGPU is available.`
+            : `WebGL2 backend failed to initialize in headless Chromium (${bootFailure}).`,
+        );
+      }
+      const activeBackend = await page.evaluate(() => {
+        const g = (window as unknown as { __game?: { getRendererBackend?: () => string } }).__game;
+        return g?.getRendererBackend?.() ?? null;
+      });
+      if (backend === 'webgpu' && activeBackend === 'webgl') {
         throw new Error(
           'WebGPU was unavailable in headless Chromium and fell back to WebGL2. Pass --backend webgl2 or ensure GPU WebGPU is available.',
         );
+      }
+      if (backend === 'webgl2' && activeBackend === 'webgpu') {
+        throw new Error('Requested --backend webgl2, but WebGPU backend booted instead.');
       }
       if (pageErrors.length > 0) {
         throw new Error(`Page error during startup: ${pageErrors.join('; ')}`);

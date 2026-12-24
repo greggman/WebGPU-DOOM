@@ -1,6 +1,6 @@
 // Top web UI Controls dropdown/popover for movement (Always Run), mouse,
-// vertical mouselook, auto-aim, and crosshair settings across all 4
-// WebGPU-DOOM entry pages.
+// vertical mouselook, auto-aim, crosshair, and GPU renderer settings on the
+// unified WebGPU-DOOM entry page.
 //
 // Keeps DOOM's 320×200 in-game Options menu clean and vanilla while exposing
 // new options in a scrollable top-bar web UI popover with bidirectional
@@ -18,16 +18,22 @@ import {
   mouseSensitivityDisplay,
 } from './mouse_controls.js';
 import {
+  DEFAULT_RENDERER_MODE,
   TOUCH_OPACITY_MAX,
   TOUCH_OPACITY_MIN,
   TOUCH_OPACITY_STEP,
   clampTouchOpacity,
   isDefaultControlsPrefs,
   isDefaultTouchPrefs,
+  parseRendererMode,
   type ControlsPrefs,
   type TouchMode,
   type TouchPrefs,
 } from './preferences.js';
+import {
+  updateRendererSelectOptions,
+  type RendererController,
+} from './renderer-select.js';
 
 /** The live Controls state the panel renders; identical to the persisted ControlsPrefs. */
 export type ControlsState = ControlsPrefs;
@@ -53,6 +59,8 @@ export interface ControlsBindings {
   resetDefaults(): void;
   /** Optional Touch Controls settings section (always wired by game.ts; optional for legacy unit tests). */
   touch?: TouchControlsPanelBindings;
+  /** Optional GPU renderer controller (auto / webgpu / webgl) mirrored in a Graphics section. */
+  renderer?: RendererController;
 }
 
 export interface ControlsUIEnv {
@@ -416,6 +424,47 @@ export function wireControlsUI(
     panel.appendChild(touchSection);
   }
 
+  // Optional Section 5: Graphics (Renderer backend selector, synced with #renderer-select)
+  let rendererSelect: HTMLSelectElement | null = null;
+  if (bindings.renderer) {
+    const gfxSection = doc.createElement('div');
+    gfxSection.className = 'ctrl-section';
+
+    const gfxHeading = doc.createElement('div');
+    gfxHeading.className = 'ctrl-section-title';
+    gfxHeading.textContent = 'Graphics';
+    gfxSection.appendChild(gfxHeading);
+
+    const row = doc.createElement('div');
+    row.className = 'ctrl-row ctrl-select-row';
+
+    const textCol = doc.createElement('span');
+    textCol.className = 'ctrl-row-text';
+
+    const labelEl = doc.createElement('label');
+    labelEl.htmlFor = 'ctrl-renderer';
+    labelEl.className = 'ctrl-row-title';
+    labelEl.textContent = 'Renderer';
+
+    const hintEl = doc.createElement('span');
+    hintEl.id = 'ctrl-renderer-hint';
+    hintEl.className = 'ctrl-row-hint';
+    hintEl.textContent = 'Reloads page to switch GPU backend';
+
+    textCol.appendChild(labelEl);
+    textCol.appendChild(hintEl);
+
+    rendererSelect = doc.createElement('select');
+    rendererSelect.id = 'ctrl-renderer';
+    rendererSelect.className = 'ctrl-select';
+    rendererSelect.setAttribute('aria-label', 'Renderer');
+
+    row.appendChild(textCol);
+    row.appendChild(rendererSelect);
+    gfxSection.appendChild(row);
+    panel.appendChild(gfxSection);
+  }
+
   doc.body.appendChild(panel);
 
   const isDockedInMobileSheet = (): boolean =>
@@ -521,7 +570,15 @@ export function wireControlsUI(
       touchCustomized = !isDefaultTouchPrefs(ts);
     }
 
-    const customized = !isDefaultState(s) || touchCustomized;
+    let rendererCustom = false;
+    if (bindings.renderer && rendererSelect) {
+      const mode = bindings.renderer.getMode();
+      const active = bindings.renderer.getActiveBackend();
+      updateRendererSelectOptions(rendererSelect, mode, active, doc);
+      rendererCustom = mode !== DEFAULT_RENDERER_MODE;
+    }
+
+    const customized = !isDefaultState(s) || touchCustomized || rendererCustom;
     resetBtn.disabled = !customized;
     if (customized) button!.dataset.custom = 'true';
     else delete button!.dataset.custom;
@@ -590,6 +647,22 @@ export function wireControlsUI(
   const onSensPointerUp = (): void => {
     sensInput.blur();
     focusCanvas();
+  };
+
+  const onRendererChange = (): void => {
+    if (!rendererSelect || !bindings.renderer) return;
+    const chosen = parseRendererMode(rendererSelect.value);
+    if (!chosen) return;
+    rendererSelect.blur();
+    bindings.renderer.setMode(chosen);
+  };
+
+  const onRendererKeyDown = (e: KeyboardEvent): void => {
+    if (isDockedInMobileSheet()) {
+      if (e.key !== 'Escape') e.stopPropagation();
+      return;
+    }
+    e.stopPropagation();
   };
 
   // Chromium synthesizes a click with detail === 0 and focuses the input when
@@ -679,6 +752,10 @@ export function wireControlsUI(
   sensInput.addEventListener('input', onSensInput);
   sensInput.addEventListener('change', onSensInput);
   sensInput.addEventListener('pointerup', onSensPointerUp);
+  if (rendererSelect) {
+    rendererSelect.addEventListener('change', onRendererChange);
+    rendererSelect.addEventListener('keydown', onRendererKeyDown);
+  }
 
   const unbindToggles = [
     bindToggle(alwaysRunRow, (on) => bindings.setAlwaysRun(on)),
@@ -750,6 +827,10 @@ export function wireControlsUI(
     sensInput.removeEventListener('input', onSensInput);
     sensInput.removeEventListener('change', onSensInput);
     sensInput.removeEventListener('pointerup', onSensPointerUp);
+    if (rendererSelect) {
+      rendererSelect.removeEventListener('change', onRendererChange);
+      rendererSelect.removeEventListener('keydown', onRendererKeyDown);
+    }
     for (const unbind of unbindToggles) unbind();
     for (const unbind of unbindTouch) unbind();
     doc.removeEventListener('pointerdown', onDocPointerDown);

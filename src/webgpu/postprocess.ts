@@ -1,4 +1,4 @@
-// Post-processing (index-postprocess.html). The scene renders into a small
+// Post-processing (WebGPU backend). The scene renders into a small
 // G-buffer — colour + world normal/depth + integer surface/sprite metadata —
 // and this pass composites any per-object/surface filters followed by an
 // optional whole-screen post-process filter before the melt/present.

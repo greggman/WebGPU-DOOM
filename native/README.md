@@ -2,7 +2,7 @@
 
 This directory holds the build tooling, pure-C ABI bridge headers, Porffor runtime shims, reproducible upstream patches, and `mozconfig` template for compiling **unchanged WebGPU-DOOM TypeScript (`src/doom-webgpu.ts`, via `native/doom/entry.ts` with zero WebGL2 code bundled)** ahead-of-time via **Porffor** to native C/ARM64 and statically linking it directly into **Gecko**'s native C++ DOM, WebGPU (Metal/wgpu), Event, Storage, and Web Audio subsystems under `about:webgpu-doom` (staged directly from the unified `index.html`) with **zero JavaScript engine execution** (`js_eval_count=0`).
 
-See [docs/native-porffor-gecko.md](../docs/native-porffor-gecko.md) for the complete user/developer guide, verification proof, and honest SpiderMonkey pruning & feature boundaries, [docs/native-porffor-gecko-plan.md](../docs/native-porffor-gecko-plan.md) for the Stage 1 architecture audit & C ABI deep dive, and [docs/gecko-coverage-pruning.md](../docs/gecko-coverage-pruning.md) for the complete Stage 1 + Stage 2 + Chromeless Shell coverage-guided Gecko binary pruning pipeline (**424 MiB → 62 MiB → 50 MiB**, `-88.2%`).
+See [docs/native-porffor-gecko.md](../docs/native-porffor-gecko.md) for the complete user/developer guide, verification proof, and honest SpiderMonkey pruning & feature boundaries, [docs/native-porffor-gecko-plan.md](../docs/native-porffor-gecko-plan.md) for the Stage 1 architecture audit & C ABI deep dive, and [docs/gecko-coverage-pruning.md](../docs/gecko-coverage-pruning.md) for the complete Stage 1 + Stage 2 + Chromeless Shell coverage-guided Gecko binary pruning pipeline (**424 MiB → 62 MiB → 52 MiB** (`51.33 MiB` real), `-87.7%`, incl. full unified `index.html` + 32 live Metal WGSL post-process shaders).
 
 ## Layout
 
@@ -18,7 +18,7 @@ See [docs/native-porffor-gecko.md](../docs/native-porffor-gecko.md) for the comp
 | `scripts/porffor-loader.mjs` | Node 25 ESM loader hook for Porffor's `with { type: 'text' }` imports | Verified (Stage 1–3) |
 | `scripts/compile-porffor.mjs` | `esbuild --inject` (with WebGL2 zero-leakage assertion & offline CDN stubbing) + Porffor AOT C + parallel Clang `.a` archive driver | Verified (Stage 1–3) |
 | `scripts/configure-nightly-app.sh` | Post-build macOS `Nightly.app` configurator: sets isolated `MOZ_APP_DATA`/`MOZ_LOCAL_APP_DATA` in `Info.plist` `LSEnvironment` (avoiding macOS `com.apple.macl` TCC `EPERM` on `~/Library/Application Support/Firefox`) and sets `about:webgpu-doom` as default startup page | Verified (Stage 3) |
-| `scripts/verify-gecko-doom.mjs` | Automated Stage 3 end-to-end interactive gameplay, chromeless lockdown (`Cmd+T/L/N`, 0 browser chrome), DOM Controls, audio, localStorage & zero-JS verifier (26 checks) | Verified (Stage 3 + Chromeless) |
+| `scripts/verify-gecko-doom.mjs` | Automated Stage 3 end-to-end interactive gameplay, chromeless lockdown (`Cmd+T/L/N`, 0 browser chrome), unified WGSL post-process + offline `<textarea>` editor + DOM Controls, audio, localStorage & zero-JS verifier (29 checks) | Verified (Stage 3 + Chromeless) |
 | `scripts/verify-gecko-triangle.mjs` | Automated Stage 2 WebGPU triangle & zero-JS verifier (11 checks) | Verified (Stage 2–3) |
 | `build-gecko.sh` | Single-command reproducible build script (`--target doom` [default] or `--target triangle`); runs `configure-nightly-app.sh` post-build | Verified (Stage 2–3) |
 | `launch-gecko.sh` | Clean CLI launcher (`npm run start:native`) that starts `Nightly.app` directly at `about:webgpu-doom` with an isolated WebGPU-DOOM profile | Verified (Stage 3) |
@@ -77,9 +77,9 @@ npm run build:native:triangle
 node native/scripts/verify-gecko-triangle.mjs
 ```
 
-### Coverage-Guided Pruned Chromeless Build (`424 MiB → 62 MiB → 50 MiB`, `-88.2%`)
+### Coverage-Guided Pruned Chromeless Build (`424 MiB → 62 MiB → 52 MiB`, `-87.7%`)
 
-Build and launch the standalone, chromeless, coverage-pruned **50 MiB (`49.49 MiB` real bytes, 65 files, 0 symlinks)** `WebGPU-DOOM.app` in its own objdir (`obj-webgpu-doom-pruned`, keeping the 424 MiB baseline `obj-webgpu-doom` untouched):
+Build and launch the standalone, chromeless, coverage-pruned **52 MiB (`51.33 MiB` real bytes, 65 files, 0 symlinks)** `WebGPU-DOOM.app` (with full unified `index.html` + 32 live Metal WGSL post-process shaders, Per-Object Filters, Water PBR, BYO-WAD, Touch/Mobile UI & offline WGSL editor) in its own objdir (`obj-webgpu-doom-pruned`, keeping the 424 MiB baseline `obj-webgpu-doom` untouched):
 
 ```sh
 # 1. (First time) Build instrumented Gecko & collect cross-language LLVM IR PGO coverage + traces

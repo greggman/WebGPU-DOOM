@@ -1,6 +1,6 @@
 # Gecko Coverage-Guided Binary Pruning (Stage 1 + Stage 2 + Chromeless Shell Report)
 
-This document records the complete **Stage 1** instrumentation & runtime coverage profiling, **Stage 2** build-time subsystem pruning, LLVM 23 ThinLTO zero-coverage function clipping, and minimal self-contained packaging, and **Stage 3 (Chromeless Game Shell)** replacement of Firefox's browser chrome with a standalone locked-down game window (`chrome://webgpu-doom/content/shell.xhtml`) that together shrank the native Porffor + Gecko `about:webgpu-doom` macOS ARM64 app from **424 MiB (`404.22 MiB` real bytes, 8,479 files)** → **62 MiB (`61.61 MiB`, browser chrome)** → **50 MiB (`49.49 MiB` real bytes, 65 files, 0 symlinks — an 88.2% disk / 87.8% real-byte / 8.5× reduction)** with **zero traps hit**, **zero crashes**, and **`js_eval_count = 0`** across every verification suite and LaunchServices double-click test.
+This document records the complete **Stage 1** instrumentation & runtime coverage profiling, **Stage 2** build-time subsystem pruning, LLVM 23 ThinLTO zero-coverage function clipping, and minimal self-contained packaging, and **Stage 3 (Chromeless Game Shell on Unified Single-Entrypoint `index.html`)** replacement of Firefox's browser chrome with a standalone locked-down game window (`chrome://webgpu-doom/content/shell.xhtml`) that together shrank the native Porffor + Gecko `about:webgpu-doom` macOS ARM64 app from **424 MiB (`404.22 MiB` real bytes, 8,479 files)** → **62 MiB (`61.61 MiB`, browser chrome)** → **52 MiB (`51.33 MiB` / `53,820,770 B` real bytes, 65 files, 0 symlinks — an 87.7% disk / 87.3% real-byte / 8.2× reduction)** — while upgrading from base `index.html` to the full **single unified `index.html`** with all 32 live Metal WGSL post-process shaders, Per-Object Filters, Water PBR, Ultimate DOOM/BYO-WAD, Touch/Mobile UI, and offline `<textarea>` WGSL shader editor (`0` WebGL2 files bundled, **zero traps hit**, **zero crashes**, and **`js_eval_count = 0`** across every verification suite and LaunchServices double-click test).
 
 ---
 
@@ -8,7 +8,7 @@ This document records the complete **Stage 1** instrumentation & runtime coverag
 
 1. **Stage 1 (Instrumentation & Coverage Collection)**: Running our expanded multi-session native `about:webgpu-doom` coverage suite against a cross-language instrumented Gecko build (`obj-webgpu-doom-cov`, Clang 23.1.8 + `rustc 1.100.1` LLVM IR PGO with `-disable-preinline`) captured **236 non-empty `.profraw` profiles** (Stage 1 browser-chrome baseline) and **188 non-empty `.profraw` profiles** (Chromeless shell) with **0 `LLVM Profile Error` lines**, **0 JS evaluations**, and full runtime `DYLD_PRINT_LIBRARIES=1` + syscall file-open (`open`/`openat`/`fopen`/`dlopen`) tracing.
 2. **Stage 2 (3-Layer Pruning & Packaging into `WebGPU-DOOM.app`, Browser Chrome)**: Combining build-time subsystem pruning (`mozconfig.pruned.template`), link-time LLVM 23 ThinLTO coverage-guided function clipping (`ClipUnusedFunctions.cpp` inside `ld64.lld --icf=all -dead_strip`), and runtime-traced resource/dylib packaging (`package-minimal-app.py`) reduced the standalone app bundle to **62 MiB (`du -shL`) / 61.61 MiB (`64,598,983 B`)**.
-3. **Stage 3 (Chromeless Standalone Game Shell + Re-Pruning — `62 MiB → 50 MiB`)**: Replacing Firefox's full browser chrome (`browser.xhtml`, tab strip, editable URL bar, bookmarks/toolbars, `BrowserGlue`, `Tabbrowser`, `Urlbar`, `Places`, `SessionStore`, `AddonManager`, `DevToolsStartup`) with a 14 KiB standalone chromeless Gecko window (`chrome://webgpu-doom/content/shell.xhtml` + `hiddenWindow.xhtml`, `0004-chromeless-webgpu-doom-shell.patch`) hosting ONLY `about:webgpu-doom` full-bleed unlocked **+110,421 newly zero-coverage functions**, cut `Contents/Resources` by another **-55.9%** (`browser/omni.ja`: `2.66 MiB → 0.04 MiB`, `-98.5%`), increased LLVM ThinLTO clipped functions to **221,557 / 432,410 (51.2%)**, and shrank the final shippable `WebGPU-DOOM.app` below 50 MiB to **50 MiB (`du -shL`) / 49.49 MiB (`51,892,560 B`)** — including the embedded **4.00 MiB `doom1.wad`** and **~3.3 MiB native Porffor DOOM**!
+3. **Stage 3 (Chromeless Standalone Game Shell + Unified Single-Entrypoint Re-Pruning — `62 MiB → 52 MiB`)**: Replacing Firefox's full browser chrome (`browser.xhtml`, tab strip, editable URL bar, bookmarks/toolbars, `BrowserGlue`, `Tabbrowser`, `Urlbar`, `Places`, `SessionStore`, `AddonManager`, `DevToolsStartup`) with a 14 KiB standalone chromeless Gecko window (`chrome://webgpu-doom/content/shell.xhtml` + `hiddenWindow.xhtml`, `0004-chromeless-webgpu-doom-shell.patch`) hosting ONLY `about:webgpu-doom` full-bleed (staged directly from root unified `index.html` via `stage-about-html.mjs` with WebGPU-only `native/doom/entry.ts` and `0` WebGL2 files bundled) unlocked **+100,844 newly zero-coverage functions**, cut `Contents/Resources` by another **-55.5%** (`browser/omni.ja`: `2.66 MiB → 0.04 MiB`, `-98.3%`), increased LLVM ThinLTO clipped functions to **218,650 / 432,410 (50.6%)**, and produced a **52 MiB (`du -shL`) / 51.33 MiB (`53,820,770 B`)** shippable `WebGPU-DOOM.app` (just `+1.84 MiB` over the pre-unification base-only `49.49 MiB` build while adding all 32 live Metal WGSL post-process shaders, Per-Object Filters, Water PBR, Ultimate DOOM/BYO-WAD, Touch/Mobile config sheet CSS Grid + custom properties, offline `<textarea>` WGSL editor, and hardened LaunchServices coverage!) — including the embedded **4.00 MiB `doom1.wad`** and **native Porffor AOT DOOM (`libwebgpu_doom_porf.a` `7.12 MB`)**!
 
 | Stage / Variant | `du -shL` (Disk) | Exact Real Bytes | Files (Symlinks) | `XUL` Size | `XUL` `__text` | `Contents/Resources` | Delta vs Baseline |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -16,7 +16,8 @@ This document records the complete **Stage 1** instrumentation & runtime coverag
 | **Layer 3 + `strip -x` alone** (baseline code, minimal pack) | 182 MiB | 181.39 MiB (`190,197,271 B`) | 65 (0) | 159.05 MiB | 114.41 MiB | 10.02 MiB | **-57.1%** disk (`-55.1%` bytes) |
 | **Layer 1 + Layer 3** (`mozconfig.pruned` `-Oz` + cross-ThinLTO, unclipped) | 117 MiB | 116.61 MiB (`122,270,111 B`) | 65 (0) | 98.95 MiB | 55.28 MiB | 10.02 MiB | **-72.4%** disk (`-71.2%` bytes) |
 | **Stage 2: Browser-Chrome `WebGPU-DOOM.app` (Layers 1 + 2 + 3)** | 62 MiB | 61.61 MiB (`64,598,983 B`) | 65 (0) | 48.84 MiB | 22.25 MiB | 10.02 MiB | **-85.4%** disk (`-84.8%` bytes) |
-| **Final Chromeless `WebGPU-DOOM.app` (`shell.xhtml`, Layers 1 + 2 + 3)** | **50 MiB** | **49.49 MiB** (`51,892,560 B`) | **65 (0)** | **42.43 MiB** | **17.98 MiB** | **4.42 MiB** | **-88.2%** disk (**-87.8%** bytes, **8.5× smaller**) |
+| **Stage 3 (pre-unification base `index.html` only)** | 50 MiB | 49.49 MiB (`51,892,560 B`) | 65 (0) | 42.43 MiB | 17.98 MiB | 4.42 MiB | **-88.2%** disk (`-87.8%` bytes) |
+| **Final Unified Chromeless `WebGPU-DOOM.app` (`shell.xhtml` + 32 WGSL filters + WAD/Mobile, L1+2+3)** | **52 MiB** | **51.33 MiB** (`53,820,770 B`) | **65 (0)** | **44.24 MiB** | **19.08 MiB** | **4.46 MiB** | **-87.7%** disk (**-87.3%** bytes, **8.2× smaller**) |
 | *Reference: Headless Chocolate Doom (`doom-native-capture`)* | *678 KiB* | *678 KiB (+ 4.00 MiB `doom1.wad` = 4.66 MiB)* | *1 (+1 WAD)* | *—* | *—* | *—* | *Pure C/no HTML/CSS/WebGPU* |
 
 ### Stage 1 Empirical Profiling vs. Stage 2 Realized Savings
@@ -362,41 +363,42 @@ Opening the Stage 2 bundle still launched a full Firefox browser window (`browse
   - `browser/components/{components.conf,profiles/components.conf,installerprefs/components.conf,taskbartabs/components.conf}`: empties browser command-line handlers so `toolkit/components/DefaultCLH.sys.mjs` opens `toolkit.defaultChromeURI = "chrome://webgpu-doom/content/shell.xhtml"` directly as a singleton window.
   - `toolkit/mozapps/extensions/amManager.sys.mjs`: gates `AddonManager` / `XPIProvider` startup on `webgpu-doom.disableAddons = true`, preventing built-in `moz-extension://` add-ons from loading.
 
-### 8B.2 Fresh Chromeless Coverage & Re-Pruning Results (`61.61 MiB → 49.49 MiB`)
+### 8B.2 Fresh Unified Single-Entrypoint Chromeless Coverage & Re-Pruning Results (`61.61 MiB → 51.33 MiB`)
 
-Re-running the full cross-language LLVM IR PGO + `dyld` + `[fs-trace]` pipeline (`188` `.profraw` files, `0 LLVM Profile Error` lines) and `audit` → fatal `diag` (0 `[CLIP-TRAP]` firings) → release `trap` on the chromeless shell revealed huge newly-dead code & resource savings:
+Re-running the full cross-language LLVM IR PGO + `dyld` + `[fs-trace]` pipeline (`188` `.profraw` files across 28 PIDs, `0 LLVM Profile Error` lines) and `audit` → fatal `diag` (0 `[CLIP-TRAP]` firings) → release `trap` on the rebased **unified single-entrypoint** chromeless shell (`stage-about-html.mjs` from root `index.html`, WebGPU-only `native/doom/entry.ts` with `0` WebGL2 files bundled) delivered full live Metal WGSL post-processing + Per-Object Filters + Ultimate DOOM/BYO-WAD + Touch/Mobile config sheet + offline `<textarea>` WGSL editor for only `+1.84 MiB` over the pre-unification base-only chromeless build (`49.49 MiB → 51.33 MiB`):
 
-| Metric | Stage 2 Browser Chrome (`browser.xhtml`) | Stage 3 Chromeless (`shell.xhtml`) | Additional Savings |
-| --- | ---: | ---: | ---: |
-| **Total `WebGPU-DOOM.app` (`du -shL` / real)** | **62 MiB** (`61.61 MiB` / `64,598,983 B`) | **50 MiB** (`49.49 MiB` / `51,892,560 B`) | **-12.12 MiB (-19.7%)**; **-88.2% / 8.5×** vs 424 MiB |
-| **Profiled functions executed (PGO)** | 483,327 / 1,976,645 (24.5%) | **372,906 / 1,976,645 (18.9%)** | **+110,421 newly zero-coverage funcs!** |
-| **`XUL` `__text` executed (PGO)** | 28.27 MiB (87,563 funcs) | **20.72 MiB (63,770 funcs)** | **-7.55 MiB (-26.7%)** executed code |
-| **ThinLTO functions clipped (Layer 2)** | 203,857 / 432,410 (47.1%) | **221,557 / 432,410 (51.2%)** | **+17,700 more clipped** (`198,803` C/C++ [54.9%] + `22,754` Rust [32.4%]) |
-| **`XUL` final stripped file size** | 48.84 MiB | **42.43 MiB** (`-80.3%` vs 215.62 MiB) | **-6.41 MiB (-13.1%)** |
-| **`XUL` `__TEXT,__text`** | 22.25 MiB | **17.98 MiB** (`-84.3%` vs 114.41 MiB) | **-4.27 MiB (-19.2%)** (incl. ~3.3 MiB Porffor DOOM!) |
-| **`XUL` `__TEXT,__const` + `__cstring`** | 21.36 MiB (`19.52` + `1.84`) | **20.34 MiB** (`18.92` + `1.42`) | **-1.02 MiB** (`__cstring` `-22.8%`) |
-| **`XUL` `__DATA_CONST` + `__DATA` + `__LINKEDIT`** | 5.03 MiB (`2.55` + `1.98` + `0.50`) | **3.91 MiB** (`1.66` + `1.84` + `0.41`) | **-1.12 MiB** (`__DATA_CONST` `-34.9%`) |
-| **Accessed `Contents/Resources` (raw)** | 1,325 files (`32.12 MiB`) | **319 files (`9.00 MiB` incl. 4 MiB WAD)** | **-1,006 files (-75.9%)**, `-23.12 MiB` |
-| **`Contents/Resources/omni.ja` (DEFLATE-9)** | 5.91 MiB (881 files) | **2.93 MiB (288 files)** | **-2.98 MiB (-50.5%)** (`1.67 MiB` is `doom1.wad`!) |
-| **`Contents/Resources/browser/omni.ja`** | 2.66 MiB (437 files) | **0.04 MiB (26 files, 46 KiB)** | **-2.62 MiB (-98.3%)** |
-| **Total `Contents/Resources/`** | 10.02 MiB | **4.42 MiB** (`-97.4%` vs 169 MiB disk) | **-5.60 MiB (-55.9%)** |
-| **Helper dylibs (`libnss3`, `libmozglue`, etc.)** | 2.50 MiB (`libnss3`: `1.39 MiB`) | **2.40 MiB** (`libnss3`: `1.30 MiB`, `libmozglue`: `0.20 MiB`) | **-0.10 MiB** |
-| **Audit symbols harvested (`audit_executed_symbols.txt`)** | 1,195 symbols | **679 symbols** | **-516 symbols (-43.2%)** |
+| Metric | Stage 2 Browser Chrome (`browser.xhtml`) | Stage 3 Pre-Unification (`shell.xhtml`, base HTML) | Stage 3 Unified Chromeless (`shell.xhtml` + 32 WGSL filters + WAD/Mobile) | Delta vs Stage 2 / Baseline |
+| --- | ---: | ---: | ---: | ---: |
+| **Total `WebGPU-DOOM.app` (`du -shL` / real)** | **62 MiB** (`61.61 MiB` / `64,598,983 B`) | 50 MiB (`49.49 MiB` / `51,892,560 B`) | **52 MiB** (`51.33 MiB` / `53,820,770 B`) | **-10.28 MiB (-16.7%)** vs #35; **-87.7% / 8.2×** vs 424 MiB |
+| **Profiled functions executed (PGO)** | 483,327 / 1,976,645 (24.5%) | 372,906 / 1,976,645 (18.9%) | **382,483 / 1,976,645 (19.4%)** | **+100,844 newly zero-coverage funcs** (`1,594,162`, 80.7%) |
+| **ThinLTO functions clipped (Layer 2)** | 203,857 / 432,410 (47.1%) | 221,557 / 432,410 (51.2%) | **218,650 / 432,410 (50.6%)** | **+14,793 more clipped** (`exec=56,756`, `allow=146,475`) |
+| **`XUL` final stripped file size** | 48.84 MiB | 42.43 MiB | **44.24 MiB** (`-79.5%` vs 215.62 MiB) | **-4.60 MiB (-9.4%)** (incl. Porffor WGSL + WAD/Mobile UI) |
+| **`XUL` `__TEXT,__text`** | 22.25 MiB | 17.98 MiB | **19.08 MiB** (`-83.3%` vs 114.41 MiB) | **-3.17 MiB (-14.2%)** |
+| **`XUL` `__TEXT,__const` + `__cstring`** | 21.36 MiB (`19.52` + `1.84`) | 20.34 MiB (`18.92` + `1.42`) | **20.81 MiB** (`19.34` + `1.48`) | **-0.55 MiB** (`__cstring` `-19.6%`) |
+| **`XUL` `__DATA_CONST` + `__DATA`** | 4.53 MiB (`2.55` + `1.98`) | 3.50 MiB (`1.66` + `1.84`) | **3.71 MiB** (`1.84` + `1.87`) | **-0.82 MiB** (`__DATA_CONST` `-27.8%`) |
+| **Accessed `Contents/Resources` (raw)** | 1,325 files (`32.12 MiB`) | 319 files (`9.00 MiB`) | **347 files** (+28 toolkit `<select>`/`<textarea>` CSS) | **-978 files (-73.8%)** |
+| **`Contents/Resources/omni.ja` (DEFLATE-9)** | 5.91 MiB (881 files) | 2.93 MiB (288 files) | **2.97 MiB (317 files)** | **-2.94 MiB (-49.7%)** (`1.67 MiB` is `doom1.wad`!) |
+| **`Contents/Resources/browser/omni.ja`** | 2.66 MiB (437 files) | 0.04 MiB (26 files) | **0.04 MiB (25 files, 46 KiB)** | **-2.62 MiB (-98.3%)** |
+| **Total `Contents/Resources/`** | 10.02 MiB | 4.42 MiB | **4.46 MiB** (`-97.4%` vs 169 MiB disk) | **-5.56 MiB (-55.5%)** |
+| **Helper dylibs (`libnss3`, `libmozglue`, etc.)** | 2.50 MiB (`libnss3`: `1.39 MiB`) | 2.40 MiB (`libnss3`: `1.30 MiB`) | **2.40 MiB** (`libnss3`: `1.30 MiB`, `libmozglue`: `0.20 MiB`) | **-0.10 MiB** |
+| **Audit symbols harvested (`audit_executed_symbols.txt`)** | 1,195 symbols | 679 symbols | **1,605 symbols** (incl. LaunchServices, `<select>`/`<textarea>`, CSS Grid/custom-props/safe-area-inset for WAD + Mobile UI) | Full upstream feature audit |
 
 #### Final Chromeless Hardening Discoveries
-Testing the final stripped `trap` binary under real macOS LaunchServices (`open -n WebGPU-DOOM.app`) and full multi-session load caught three subtle concurrency/OS-lifecycle edge paths that we hardened in [native/coverage/safety_allowlist.txt](../native/coverage/safety_allowlist.txt) (adding only 16 KiB):
+Testing the final stripped `trap` binary under real macOS LaunchServices (`open -n WebGPU-DOOM.app`) and full multi-session load caught four subtle concurrency/OS-lifecycle edge paths that we hardened in [native/coverage/safety_allowlist.txt](../native/coverage/safety_allowlist.txt) (156 entries):
 1. **Rust multi-core lock contention (`parking_lot::raw_mutex::RawMutex::lock_slow`)**: Under GPU/CPU contention between `BgIOThreadPool #1` (`wgpu_bindings::server` `Device::poll`) and the main thread, `RawMutex::lock` branches off its fast-path `casab` into `lock_slow`. Allowlisting `11parking_lot`, `16parking_lot_core`, `8lock_api`, and `9MutexImpl` makes mutex contention trap-free.
 2. **Transient GPU startup hang notification & critical logger**: Cold LaunchServices GPU shader compilation can fire `PGPUParent::SendBHRThreadHang`, `CriticalLogger`, and `GPUProcessManager`. Allowlisting `BHRThreadHang`, `HangDetails`, `CriticalLogger`, and `GPUProcessManager` prevents transient startup hiccups from trapping.
-3. **macOS focus/blur & compacting GC**: Alt-tabbing / lowering the game window (`nsFocusManager::WindowLowered/Blur`, `StopIMEStateManagement`, `MenuBarListener`) and compacting GC wrapper moves (`ObjectMoved`, `const js::gc::*` via `_ZNK2js2gc`) are now protected too.
+3. **macOS focus/blur, compacting GC & popup/cache teardown**: Alt-tabbing / lowering the game window (`nsFocusManager::WindowLowered/Blur`, `StopIMEStateManagement`, `MenuBarListener`), compacting GC wrapper moves (`ObjectMoved`, `const js::gc::*` via `_ZNK2js2gc`), native `<select>`/`<textarea>` blur-cache expiration (`ExpirationTrackerObserver`), and popup APZ layer-tree removal (`NotifyLayerTreeRemoved`) are now protected too.
+4. **LaunchServices delayed timers & pointer hit-testing**: Cold/warm LaunchServices `open -n` auditing harvested `nsIWidget::TopLevelWidgetToScreenOffset`, APZ hit-testing/wheel-transaction, and delayed NSS/certStorage/SQLite startup paths into `audit_executed_symbols.txt`.
 
-### 8B.3 Final Chromeless `WebGPU-DOOM.app` Verification (100% Pass, 0 Traps, 0 Crashes)
+### 8B.3 Final Unified Chromeless `WebGPU-DOOM.app` Verification (100% Pass, 0 Traps, 0 Crashes)
 
-- **Fatal `GECKO_CLIP_MODE=diag` build (`55.09 MiB`)**: **0 `[CLIP-TRAP]` firings** across `verify-gecko-doom.mjs` (26/26), 4-session `run-coverage-suite.mjs --include-standalone` (`101.7 s`), and real macOS LaunchServices `open -n` cold/warm launches.
-- **Final Release `GECKO_CLIP_MODE=trap` `WebGPU-DOOM.app` (`50M` disk / `49.49 MiB`, 65 files, 0 symlinks, ad-hoc codesigned)**:
-  - **`verify-gecko-doom.mjs`**: **26/26 PASS** including all 4 chromeless lockdown assertions (single `about:webgpu-doom` context and single window after `Cmd+T/L/N/Shift+P/K/O/,`, full-bleed `1024×728` CSS viewport inside `1024×760` outer window, programmatic `browsingContext.create({type:'tab'})` rejected, `js_eval_count = 0`).
-  - **`run-coverage-suite.mjs --include-standalone` (Sessions 1–4)**: **100% PASS**, covering E1M1–E1M9 (15 builds), warm restart, standalone cold/warm BiDi, and plain non-remote cold/warm launches with 8/8 distinct checkpoints and `js_eval_count = 0`.
-  - **Real macOS LaunchServices double-click (`open -n WebGPU-DOOM.app`)**: Cold & warm launches both created isolated `~/Library/Application Support/WebGPU-DOOM`, reached 60+ Metal WebGPU frames cleanly, exited cleanly, and produced **0 new `.ips` crash reports**.
-  - **Web & Visual Regression Parity**: `npm run typecheck`, `npm run build`, full `npm test`, `npm run demotrace -- DEMO1/DEMO2/DEMO3`, and `npm run test:visual` (**8/8 scenarios, 32/32 frames PASS**) remain 100% green.
+- **Fatal `GECKO_CLIP_MODE=diag` build (`57.27 MiB`)**: **0 `[CLIP-TRAP]` firings** across `verify-gecko-doom.mjs` (29/29 PASS), 4-session `run-coverage-suite.mjs --include-standalone`, and extra upstream feature verification (WAD popover, Touch Controls -> mobile sheet -> Graphics/Controls tabs -> undock -> Auto round-trip, Render Pack offline fallback, responsive resize).
+- **Final Release `GECKO_CLIP_MODE=trap` `WebGPU-DOOM.app` (`52M` disk / `51.33 MiB` / `53,820,770 B`, 65 files, 0 symlinks, `codesign --verify --deep --strict` OK)**:
+  - **`verify-gecko-doom.mjs`**: **29/29 PASS** including all 4 chromeless lockdown assertions (single `about:webgpu-doom` context and single window after `Cmd+T/L/N/Shift+P/K/O/,`, full-bleed `1024×728` CSS viewport inside `1024×760` outer window, programmatic `browsingContext.create({type:'tab'})` rejected), unified `#renderer-select` disabled-WebGL verification, live Metal WGSL `MattiasCRT` post-processing + Graphical Filters panel + Water PBR toggle, offline `<textarea>` WGSL shader editor (`0` CDN errors), Controls + Crosshair, Automap, Audio, `localStorage`, and `js_eval_count = 0`.
+  - **`run-coverage-suite.mjs --include-standalone` (Sessions 1–4)**: **100% PASS in `106.8 s`**, covering E1M1–E1M9 (15 builds), unified filters/editor, warm restart, standalone cold/warm BiDi, and plain non-remote cold/warm launches with 8/8 distinct checkpoints and `js_eval_count = 0`.
+  - **Extra upstream feature verification**: WAD popover, Touch Controls On -> mobile config sheet (Graphics/Controls tabs) -> Off -> Auto round-trip, Render Pack offline fallback, and mobile/desktop responsive resize all passed cleanly with `js_eval_count = 0` and 0 traps.
+  - **Real macOS LaunchServices double-click (`open -n WebGPU-DOOM.app`)**: Cold & warm launches both created isolated `~/Library/Application Support/WebGPU-DOOM`, reached 180+ Metal WebGPU frames cleanly with `js_eval_count = 0`, exited cleanly, and produced **0 new `.ips` crash reports**.
+  - **Web Parity (untouched, `0` edits under `src/`)**: `npm run typecheck`, `npm run build`, full `npm test` (30/30 suites), `npm run test:visual`, and `npm run demotrace -- DEMO1/DEMO2/DEMO3` (0-byte diff vs `upstream/main`) remain 100% green.
 
 ---
 
@@ -440,16 +442,16 @@ open ~/src/mozilla-firefox+firefox/obj-webgpu-doom-pruned/dist/WebGPU-DOOM.app
 | [native/scripts/package-minimal-app.py](../native/scripts/package-minimal-app.py) | Stage 2 Layer 3 self-contained `WebGPU-DOOM.app` packager (DEFLATE-9 `omni.ja`, zero symlinks, isolated `MOZ_APP_DATA`, codesign) |
 | [native/gecko-patches/0004-chromeless-webgpu-doom-shell.patch](../native/gecko-patches/0004-chromeless-webgpu-doom-shell.patch) | Chromeless standalone `shell.xhtml` + `hiddenWindow.xhtml` bypassing Firefox browser chrome, `BrowserGlue`, `AddonManager`, and `DevToolsStartup` |
 | [native/coverage/coverage_manifest.json](../native/coverage/coverage_manifest.json) | Compact machine-readable empirical coverage summary |
-| [native/coverage/accessed_resources.txt](../native/coverage/accessed_resources.txt) | Runtime-traced `Contents/Resources/` keep manifest (319 files for chromeless shell, down from 1,325) |
-| [native/coverage/audit_executed_symbols.txt](../native/coverage/audit_executed_symbols.txt) | `-Oz`/`omni.ja`/plain-launch/LaunchServices audit keep-list (679 symbols, down from 1,195) |
-| [native/coverage/safety_allowlist.txt](../native/coverage/safety_allowlist.txt) | Safety allowlist substrings for `ClipUnusedFunctionsPass` (153 entries incl. lock-contention, BHR, focus/blur & GC) |
+| [native/coverage/accessed_resources.txt](../native/coverage/accessed_resources.txt) | Runtime-traced `Contents/Resources/` keep manifest (347 files for unified chromeless shell, down from 1,325) |
+| [native/coverage/audit_executed_symbols.txt](../native/coverage/audit_executed_symbols.txt) | `-Oz`/`omni.ja`/plain-launch/LaunchServices/WAD+Mobile CSS audit keep-list (1,605 symbols) |
+| [native/coverage/safety_allowlist.txt](../native/coverage/safety_allowlist.txt) | Safety allowlist substrings for `ClipUnusedFunctionsPass` (156 entries incl. lock-contention, BHR, focus/blur, popup teardown & GC) |
 | [native/coverage/loaded_dylibs.txt](../native/coverage/loaded_dylibs.txt), [unused_dylibs.txt](../native/coverage/unused_dylibs.txt) | Runtime loaded vs. 0-load `Contents/MacOS` binary manifests |
 
 ### Local Build Outputs (Outside Git)
 
 | Local Path | Size | Description |
 | --- | ---: | --- |
-| `~/src/mozilla-firefox+firefox/obj-webgpu-doom-pruned/dist/WebGPU-DOOM.app` | **50 MiB** (`49.49 MiB` real) | **Final self-contained chromeless pruned native app** (65 files, 0 symlinks, ad-hoc signed) |
+| `~/src/mozilla-firefox+firefox/obj-webgpu-doom-pruned/dist/WebGPU-DOOM.app` | **52 MiB** (`51.33 MiB` real) | **Final self-contained unified chromeless pruned native app** (65 files, 0 symlinks, ad-hoc signed) |
 | `~/src/mozilla-firefox+firefox/obj-webgpu-doom/dist/Nightly.app` | **424 MiB** (`404.22 MiB` real) | Untouched Stage 3 baseline Gecko build (kept intact for A/B comparison) |
 | `~/src/mozilla-firefox+firefox/obj-webgpu-doom-pruned/dist/WebGPU-DOOM-layer1.app` | **117 MiB** (`116.61 MiB` real) | Layer 1 + Layer 3 unclipped comparison bundle |
 | `/private/tmp/gecko-cov/analysis/{merged.profdata,zero_coverage_functions.txt,executed_functions.txt}` | 728 MiB | Merged LLVM IR PGO profile & exact symbol lists |

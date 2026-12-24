@@ -3,9 +3,10 @@
 #
 # Builds:
 #   1. Porffor AOT C -> ARM64 static archive (libwebgpu_doom_porf.a) from unchanged TS
-#      (--target doom     -> src/main.ts [default, full WebGPU-DOOM],
+#      (--target doom     -> native/doom/entry.ts -> src/doom-webgpu.ts [default, WebGPU-only],
 #       --target triangle -> native/triangle/main.ts [Stage 2 WebGPU triangle PoC])
-#   2. Copies gecko_bridge.h, libwebgpu_doom_porf.a, HTML/CSS, and doom1.wad into Gecko
+#   2. Copies gecko_bridge.h, libwebgpu_doom_porf.a, unified index.html (staged via
+#      stage-about-html.mjs), style.css, and doom1.wad into Gecko
 #   3. Applies native/gecko-patches/*.patch if Gecko tree is clean/unpatched
 #   4. Runs ./mach configure (when needed) and ./mach build with --disable-jit (JS_CODEGEN_NONE=1)
 #
@@ -56,9 +57,9 @@ case "$TARGET" in
     ABOUT_CSS="$REPO_ROOT/native/triangle/style.css"
     ;;
   doom)
-    ENTRY="$REPO_ROOT/src/main.ts"
+    ENTRY="$REPO_ROOT/native/doom/entry.ts"
     PORF_OUT="$REPO_ROOT/native/build/doom"
-    ABOUT_HTML="$REPO_ROOT/native/doom/about-index.html"
+    ABOUT_HTML=""
     ABOUT_CSS="$REPO_ROOT/style.css"
     ;;
   *)
@@ -112,7 +113,13 @@ fi
 # 4. Sync bridge header, static archive, and about:webgpu-doom page + WAD assets into Gecko tree
 mkdir -p "$GECKO_DIR/dom/webgpu_doom" "$GECKO_DIR/toolkit/content/webgpu-doom"
 cp "$REPO_ROOT/native/bridge/gecko_bridge.h" "$GECKO_DIR/dom/webgpu_doom/gecko_bridge.h"
-cp "$ABOUT_HTML" "$GECKO_DIR/toolkit/content/webgpu-doom/index.html"
+if [[ -n "$ABOUT_HTML" ]]; then
+  cp "$ABOUT_HTML" "$GECKO_DIR/toolkit/content/webgpu-doom/index.html"
+else
+  node "$REPO_ROOT/native/scripts/stage-about-html.mjs" \
+    "$REPO_ROOT/index.html" \
+    "$GECKO_DIR/toolkit/content/webgpu-doom/index.html"
+fi
 cp "$ABOUT_CSS" "$GECKO_DIR/toolkit/content/webgpu-doom/style.css"
 if [[ -f "$REPO_ROOT/doom1.wad" ]]; then
   if [[ ! -f "$GECKO_DIR/toolkit/content/webgpu-doom/doom1.wad" ]] || ! cmp -s "$REPO_ROOT/doom1.wad" "$GECKO_DIR/toolkit/content/webgpu-doom/doom1.wad"; then

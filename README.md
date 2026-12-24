@@ -241,7 +241,7 @@ If you own a legal copy of **The Ultimate DOOM** (`DOOM.WAD` from Steam, GOG, or
 
 ## Native Zero-JS Build (Porffor + Gecko)
 
-WebGPU-DOOM's unchanged `src/main.ts` TypeScript application can also be compiled ahead-of-time via **Porffor** to native ARM64 machine code (`libwebgpu_doom_porf.a`) and statically linked directly into **Gecko**'s native C++ DOM, Metal WebGPU, Event, Storage, and Web Audio subsystems at `about:webgpu-doom` with **zero JavaScript engine execution** (`js_eval_count=0`):
+WebGPU-DOOM's unchanged WebGPU TypeScript backend (`src/doom-webgpu.ts`, invoked via `native/doom/entry.ts` with zero WebGL2 code bundled and `about:webgpu-doom` HTML staged directly from the unified `index.html`) can also be compiled ahead-of-time via **Porffor** to native ARM64 machine code (`libwebgpu_doom_porf.a`) and statically linked directly into **Gecko**'s native C++ DOM, Metal WebGPU, Event, Storage, and Web Audio subsystems at `about:webgpu-doom` with **zero JavaScript engine execution** (`js_eval_count=0`):
 
 ```bash
 # Build full WebGPU-DOOM natively into Gecko (about:webgpu-doom)

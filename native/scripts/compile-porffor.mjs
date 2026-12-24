@@ -9,9 +9,9 @@
 //     --out native/build/triangle \
 //     --archive native/build/libwebgpu_doom_porf.a
 //
-// Example (Stage 3 full WebGPU-DOOM):
+// Example (Stage 3 full WebGPU-DOOM, single unified entry point — WebGPU only):
 //   node --import ./native/scripts/porffor-loader.mjs native/scripts/compile-porffor.mjs \
-//     --entry src/main.ts \
+//     --entry native/doom/entry.ts \
 //     --inject native/runtime/gecko-globals.ts \
 //     --out native/build/doom \
 //     --archive native/build/libwebgpu_doom_porf.a
@@ -71,20 +71,50 @@ async function main() {
 
   const bundlePath = path.join(outDir, '.bundle.mjs');
   const t0 = performance.now();
-  await esbuild.build({
+  const buildResult = await esbuild.build({
     entryPoints: [entryAbs],
     bundle: true,
     format: 'esm',
     target: 'es2022',
+    metafile: true,
     define: {
       'import.meta.url': '"about:webgpu-doom"',
     },
     inject: opts.inject.map((p) => path.resolve(p)),
+    plugins: [
+      {
+        name: 'native-offline-zero-js',
+        setup(build) {
+          // Offline zero-JS native mode cannot load CDN CodeMirror via dynamic
+          // `import(CM_URL)` / `import(LINT_URL)` (blocked by `script-src 'none'`).
+          // Replace those CDN imports at native bundle time with rejected promises
+          // so `postprocess-editor.ts` compiles cleanly via Porffor with zero edits
+          // to `src/` and falls back cleanly to its built-in offline `<textarea>`.
+          build.onLoad({ filter: /[/\\]src[/\\]postprocess-editor\.ts$/ }, (args) => {
+            let contents = fs.readFileSync(args.path, 'utf8');
+            contents = contents.replace(
+              /\bimport\s*\(\s*(CM_URL|LINT_URL)\s*\)/g,
+              'Promise.reject(new Error("CodeMirror CDN disabled in offline native zero-JS mode"))',
+            );
+            return { contents, loader: 'ts' };
+          });
+        },
+      },
+    ],
     outfile: bundlePath,
     logLevel: 'info',
   });
+  const bundledInputs = Object.keys(buildResult.metafile?.inputs ?? {});
+  const leakedWebGL = bundledInputs.filter((p) => /(?:^|[/\\])src[/\\](?:webgl2[/\\]|doom-webgl2\.ts$)/.test(p));
+  if (leakedWebGL.length > 0) {
+    throw new Error(
+      `[compile-porffor] Refusing to bundle dead WebGL2 backend code into native WebGPU-only archive: ${leakedWebGL.join(', ')}`
+    );
+  }
   const bundleBytes = fs.statSync(bundlePath).size;
-  console.log(`[compile-porffor] bundled ${opts.entry} -> ${bundlePath} (${(bundleBytes / 1024).toFixed(1)} KB in ${(performance.now() - t0).toFixed(0)}ms)`);
+  console.log(
+    `[compile-porffor] bundled ${opts.entry} -> ${bundlePath} (${(bundleBytes / 1024).toFixed(1)} KB, ${bundledInputs.length} inputs, 0 WebGL2 files in ${(performance.now() - t0).toFixed(0)}ms)`
+  );
 
   // Invoke Porffor directly without Node's libuv/ada-url runtimeGlobals.
   const { default: compile } = await import(path.join(PORFFOR_DIR, 'compiler', 'index.js'));

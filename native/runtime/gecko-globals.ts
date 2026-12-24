@@ -820,9 +820,11 @@ function cElementBlur(el: number): void {
 function cElementGetValue(el: number): string {
   let out: any;
   Porffor.c`{
-    char buf[4096];
-    size_t n = gd_element_get_value((gd_handle_t)GD_NUM(${el}), buf, sizeof(buf));
-    ${out} = porf_bstr_of(buf, (u32)n);
+    size_t cap = 65536;
+    char* buf = (char*)malloc(cap);
+    size_t n = buf ? gd_element_get_value((gd_handle_t)GD_NUM(${el}), buf, cap) : 0;
+    ${out} = porf_bstr_of(buf ? buf : "", (u32)n);
+    if (buf) free(buf);
   }`;
   return out;
 }
@@ -2524,6 +2526,7 @@ class GeckoEvent {
   button: number;
   buttons: number;
   detail: number;
+  pointerId: number;
   constructor(handle: number, type: string) {
     this._handle = handle;
     this.type = type;
@@ -2543,6 +2546,7 @@ class GeckoEvent {
     this.button = 0;
     this.buttons = 0;
     this.detail = 0;
+    this.pointerId = 1;
 
     if (type === 'keydown' || type === 'keyup' || type === 'keypress') {
       cEventReadKeyInfo(handle);
@@ -2681,6 +2685,8 @@ class GeckoStyle {
   set position(v: string) { cElementSetStyleProp(this._handle, 'position', v); }
   get cursor(): string { return cElementGetStyleProp(this._handle, 'cursor'); }
   set cursor(v: string) { cElementSetStyleProp(this._handle, 'cursor', v); }
+  get touchAction(): string { return cElementGetStyleProp(this._handle, 'touch-action'); }
+  set touchAction(v: string) { cElementSetStyleProp(this._handle, 'touch-action', v); }
 }
 
 class GeckoClassList {
@@ -2771,6 +2777,9 @@ class GeckoElement {
   _classList: GeckoClassList | null = null;
   _dataset: Record<string, string | undefined> | null = null;
   isContentEditable = false;
+  spellcheck = false;
+  selectionStart = 0;
+  selectionEnd = 0;
 
   constructor(handle: number, tag = '') {
     this._handle = handle;
@@ -2863,6 +2872,18 @@ class GeckoElement {
     cNodeAppendChild(this._handle, child._handle);
     return child;
   }
+  append(...nodes: Array<GeckoElement | string | null | undefined>): void {
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (n == null) continue;
+      if (typeof n === 'string') {
+        const tn = wrapElement(cDocumentCreateTextNode(n), '#text');
+        if (tn) cNodeAppendChild(this._handle, tn._handle);
+      } else {
+        cNodeAppendChild(this._handle, n._handle);
+      }
+    }
+  }
   removeChild(child: GeckoElement): GeckoElement {
     cNodeRemoveChild(this._handle, child._handle);
     return child;
@@ -2901,6 +2922,8 @@ class GeckoElement {
     cElementRequestPointerLock(this._handle, opts && opts.unadjustedMovement ? 1 : 0);
     return Promise.resolve();
   }
+  setPointerCapture(_pointerId: number): void {}
+  releasePointerCapture(_pointerId: number): void {}
   addEventListener(type: string, fn: any, options?: any): void {
     addNativeListener(this._handle, type, fn, options);
   }
@@ -3176,12 +3199,19 @@ export class Response {
   ok: boolean;
   headers: Headers;
   _buf: ArrayBuffer;
-  constructor(body: ArrayBuffer | null = null, init?: { status?: number; statusText?: string; headers?: Record<string, string> }) {
+  constructor(body: ArrayBuffer | { _bytes?: Uint8Array } | null = null, init?: { status?: number; statusText?: string; headers?: Record<string, string> }) {
     this.status = init?.status ?? 200;
     this.statusText = init?.statusText ?? '';
     this.ok = this.status >= 200 && this.status < 300;
     this.headers = new Headers(init?.headers);
-    this._buf = body ?? new ArrayBuffer(0);
+    if (body instanceof ArrayBuffer) {
+      this._buf = body;
+    } else if (body && typeof body === 'object' && (body as any)._bytes instanceof Uint8Array) {
+      const u8: Uint8Array = (body as any)._bytes;
+      this._buf = u8.slice().buffer;
+    } else {
+      this._buf = new ArrayBuffer(0);
+    }
   }
   async arrayBuffer(): Promise<ArrayBuffer> {
     return this._buf;
@@ -3194,6 +3224,158 @@ export class Response {
   }
   async blob(): Promise<Blob> {
     return new Blob([this._buf]);
+  }
+}
+
+// Minimal RFC 1950 zlib stored-block CompressionStream / DecompressionStream
+// shim so `postprocess-editor.ts` URL share/inflate degrades cleanly offline.
+function adler32(data: Uint8Array): number {
+  let a = 1;
+  let b = 0;
+  for (let i = 0; i < data.length; i++) {
+    a = (a + data[i]) % 65521;
+    b = (b + a) % 65521;
+  }
+  return ((b << 16) | a) >>> 0;
+}
+
+function zlibStoreDeflate(src: Uint8Array): Uint8Array {
+  const maxBlock = 65535;
+  const blocks = Math.max(1, Math.ceil(src.length / maxBlock));
+  const out = new Uint8Array(2 + src.length + blocks * 5 + 4);
+  out[0] = 0x78;
+  out[1] = 0x01;
+  let pos = 2;
+  let off = 0;
+  for (let b = 0; b < blocks; b++) {
+    const len = Math.min(maxBlock, src.length - off);
+    const isFinal = b === blocks - 1 ? 1 : 0;
+    out[pos++] = isFinal;
+    out[pos++] = len & 0xff;
+    out[pos++] = (len >> 8) & 0xff;
+    const nlen = (~len) & 0xffff;
+    out[pos++] = nlen & 0xff;
+    out[pos++] = (nlen >> 8) & 0xff;
+    if (len > 0) {
+      out.set(src.subarray(off, off + len), pos);
+      pos += len;
+      off += len;
+    }
+  }
+  const sum = adler32(src);
+  out[pos++] = (sum >>> 24) & 0xff;
+  out[pos++] = (sum >>> 16) & 0xff;
+  out[pos++] = (sum >>> 8) & 0xff;
+  out[pos++] = sum & 0xff;
+  return out.subarray(0, pos);
+}
+
+function zlibStoreInflate(src: Uint8Array): Uint8Array {
+  if (src.length < 6) return new Uint8Array(0);
+  let pos = 2;
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (pos < src.length - 4) {
+    const hdr = src[pos++];
+    const btype = (hdr >> 1) & 3;
+    if (btype !== 0 || pos + 4 > src.length) break;
+    const len = src[pos] | (src[pos + 1] << 8);
+    pos += 4;
+    if (pos + len > src.length) break;
+    chunks.push(src.subarray(pos, pos + len));
+    total += len;
+    pos += len;
+    if (hdr & 1) break;
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    out.set(chunks[i], off);
+    off += chunks[i].length;
+  }
+  return out;
+}
+
+export class CompressionStream {
+  readable: { _bytes: Uint8Array };
+  writable: { getWriter(): { write(chunk: Uint8Array): Promise<void>; close(): Promise<void> } };
+  constructor(_format: string) {
+    const chunks: Uint8Array[] = [];
+    const readable = { _bytes: new Uint8Array(0) };
+    this.readable = readable;
+    this.writable = {
+      getWriter() {
+        return {
+          write(chunk: Uint8Array): Promise<void> {
+            chunks.push(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk));
+            return Promise.resolve();
+          },
+          close(): Promise<void> {
+            let total = 0;
+            for (let i = 0; i < chunks.length; i++) total += chunks[i].length;
+            const merged = new Uint8Array(total);
+            let off = 0;
+            for (let i = 0; i < chunks.length; i++) {
+              merged.set(chunks[i], off);
+              off += chunks[i].length;
+            }
+            readable._bytes = zlibStoreDeflate(merged);
+            return Promise.resolve();
+          },
+        };
+      },
+    };
+  }
+}
+
+export class DecompressionStream {
+  readable: { _bytes: Uint8Array };
+  writable: { getWriter(): { write(chunk: Uint8Array): Promise<void>; close(): Promise<void> } };
+  constructor(_format: string) {
+    const chunks: Uint8Array[] = [];
+    const readable = { _bytes: new Uint8Array(0) };
+    this.readable = readable;
+    this.writable = {
+      getWriter() {
+        return {
+          write(chunk: Uint8Array): Promise<void> {
+            chunks.push(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk));
+            return Promise.resolve();
+          },
+          close(): Promise<void> {
+            let total = 0;
+            for (let i = 0; i < chunks.length; i++) total += chunks[i].length;
+            const merged = new Uint8Array(total);
+            let off = 0;
+            for (let i = 0; i < chunks.length; i++) {
+              merged.set(chunks[i], off);
+              off += chunks[i].length;
+            }
+            readable._bytes = zlibStoreInflate(merged);
+            return Promise.resolve();
+          },
+        };
+      },
+    };
+  }
+}
+
+export class Event {
+  type: string;
+  defaultPrevented = false;
+  constructor(type: string) {
+    this.type = '' + type;
+  }
+  preventDefault(): void { this.defaultPrevented = true; }
+  stopPropagation(): void {}
+  stopImmediatePropagation(): void {}
+}
+
+export class CustomEvent extends Event {
+  detail: any;
+  constructor(type: string, init?: { detail?: any }) {
+    super(type);
+    this.detail = init?.detail;
   }
 }
 
@@ -3532,20 +3714,29 @@ export const location = {
   get pathname(): string { return locState.pathname; },
   get search(): string { return locState.search; },
   get hash(): string { return locState.hash; },
-  set hash(v: string) { locState.hash = v.startsWith('#') ? v : '#' + v; },
+  set hash(v: string) {
+    locState.hash = v ? (v.startsWith('#') ? v : '#' + v) : '';
+    locState.href = locState.pathname + locState.search + locState.hash;
+  },
+  reload(): void {},
+  replace(url: string): void {
+    history.replaceState(null, '', url);
+  },
 };
 
 export const history = {
   replaceState(_state: any, _title: string, url?: string | null): void {
     if (typeof url === 'string') {
-      if (url.startsWith('?')) {
-        locState.search = url;
-        locState.href = locState.pathname + locState.search + locState.hash;
+      const hIdx = url.indexOf('#');
+      const noHash = hIdx >= 0 ? url.slice(0, hIdx) : url;
+      if (hIdx >= 0) locState.hash = url.slice(hIdx);
+      if (noHash.startsWith('?')) {
+        locState.search = noHash;
       } else {
-        const qIdx = url.indexOf('?');
-        locState.search = qIdx >= 0 ? url.slice(qIdx) : '';
-        locState.href = locState.pathname + locState.search + locState.hash;
+        const qIdx = noHash.indexOf('?');
+        locState.search = qIdx >= 0 ? noHash.slice(qIdx) : '';
       }
+      locState.href = locState.pathname + locState.search + locState.hash;
     }
   },
 };
@@ -3557,7 +3748,11 @@ export const localStorage = {
   clear(): void { cStorageClear(); },
 };
 
+let docTitle = 'WebGPU Doom';
+
 export const document = {
+  get title(): string { return docTitle; },
+  set title(v: string) { docTitle = '' + v; },
   get readyState(): string { return cDocumentGetReadyState(); },
   get hidden(): boolean { return cDocumentIsHidden() !== 0; },
   get body(): GeckoElement { return wrapElement(cDocumentGetBody(), 'body')!; },
@@ -3648,6 +3843,18 @@ export function removeEventListener(type: string, fn: any, options?: any): void 
   removeNativeListener(0, type, fn, options);
 }
 
+export function dispatchEvent(ev: Event): boolean {
+  if (!ev) return false;
+  const snapshot = listenerRecords.slice();
+  for (let i = 0; i < snapshot.length; i++) {
+    const r = snapshot[i];
+    if (r.target === 0 && r.type === ev.type) {
+      r.fn(ev);
+    }
+  }
+  return !ev.defaultPrevented;
+}
+
 export class Stats {
   REVISION = 16;
   dom: GeckoElement;
@@ -3698,6 +3905,10 @@ export const window: Record<string, any> = {
   Response,
   Headers,
   Blob,
+  CompressionStream,
+  DecompressionStream,
+  Event,
+  CustomEvent,
   URL,
   URLSearchParams,
   TextDecoder,
@@ -3718,6 +3929,7 @@ export const window: Record<string, any> = {
   clearTimeout,
   addEventListener,
   removeEventListener,
+  dispatchEvent,
   get devicePixelRatio(): number {
     return cGetDevicePixelRatio();
   },
@@ -3749,6 +3961,10 @@ g.fetch = fetch;
 g.Response = Response;
 g.Headers = Headers;
 g.Blob = Blob;
+g.CompressionStream = CompressionStream;
+g.DecompressionStream = DecompressionStream;
+g.Event = Event;
+g.CustomEvent = CustomEvent;
 g.URL = URL;
 g.URLSearchParams = URLSearchParams;
 g.TextDecoder = TextDecoder;
@@ -3769,3 +3985,4 @@ g.setTimeout = setTimeout;
 g.clearTimeout = clearTimeout;
 g.addEventListener = addEventListener;
 g.removeEventListener = removeEventListener;
+g.dispatchEvent = dispatchEvent;

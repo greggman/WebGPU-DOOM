@@ -1,13 +1,17 @@
 #!/usr/bin/env node
 // End-to-end interactive verification harness for Stage 3:
 // Launches our native Gecko build at `about:webgpu-doom` running unchanged
-// WebGPU-DOOM (`src/main.ts` compiled AOT by Porffor), verifies:
+// WebGPU-DOOM (`native/doom/entry.ts` -> `src/doom-webgpu.ts`, compiled AOT by
+// Porffor with zero WebGL2 code), staged from the single unified `index.html`,
+// and verifies:
 //   - HTML5 parse + 2 canary <script> tags skipped (canary="JS_CANARY_UNTOUCHED")
 //   - Zero JS engine execution (js_eval_count=0 across the entire session)
 //   - Offline chrome:// fetch of doom1.wad (4,196,020 bytes)
-//   - Native Metal WebGPU rendering (title screen -> E1M1 New Game)
+//   - Native Metal WebGPU MRT G-buffer + post-processing rendering (title -> E1M1)
 //   - Live keyboard/mouse input (movement, turning, firing pistol, Tab automap)
-//   - Native DOM Controls popover interaction + localStorage persistence
+//   - Unified single-entrypoint controls: Per-Object Filters panel, live Metal
+//     WGSL screen filter, offline <textarea> shader editor fallback (0 CDN errors),
+//     native WebGPU-only Renderer selector, and Controls popover + localStorage
 //   - Native zero-JS Web Audio (AudioContext + SFX + Porffor MusicPlayer)
 // Captures crisp screenshots under /tmp/feat-native-porffor-gecko/ (never committed).
 
@@ -51,6 +55,7 @@ async function main() {
     title: path.join(OUT_DIR, 'native-doom-title.png'),
     e1m1Start: path.join(OUT_DIR, 'native-doom-e1m1-start.png'),
     gameplay: path.join(OUT_DIR, 'native-doom-gameplay.png'),
+    postprocess: path.join(OUT_DIR, 'native-doom-postprocess.png'),
     automap: path.join(OUT_DIR, 'native-doom-automap.png'),
     controls: path.join(OUT_DIR, 'native-doom-controls.png'),
   };
@@ -95,18 +100,36 @@ async function main() {
     });
 
     let nextId = 1;
-    const send = (method, params = {}) =>
+    const send = (method, params = {}, timeoutMs = 15000) =>
       new Promise((resolve, reject) => {
+        if (ws.readyState !== WebSocket.OPEN) {
+          reject(new Error(`WebSocket closed before ${method}`));
+          return;
+        }
         const id = nextId++;
+        const cleanup = () => {
+          clearTimeout(timer);
+          ws.removeEventListener('message', onMsg);
+          ws.removeEventListener('close', onClose);
+        };
+        const timer = setTimeout(() => {
+          cleanup();
+          reject(new Error(`BiDi timeout (${timeoutMs}ms) on ${method}`));
+        }, timeoutMs);
+        const onClose = (ev) => {
+          cleanup();
+          reject(new Error(`WebSocket closed during ${method} (code=${ev.code}, geckoExit=${proc.exitCode}/${proc.signalCode})`));
+        };
         const onMsg = (ev) => {
           const msg = JSON.parse(ev.data.toString());
           if (msg.id === id) {
-            ws.removeEventListener('message', onMsg);
+            cleanup();
             if (msg.type === 'error') reject(new Error(JSON.stringify(msg)));
             else resolve(msg.result);
           }
         };
         ws.addEventListener('message', onMsg);
+        ws.addEventListener('close', onClose);
         ws.send(JSON.stringify({ id, method, params }));
       });
 
@@ -146,7 +169,17 @@ async function main() {
       });
     };
 
-    const mouseClick = async (x, y) => {
+    const locateNodes = async (css) => {
+      const res = await send('browsingContext.locateNodes', {
+        context: ctx.context,
+        locator: { type: 'css', value: css },
+      });
+      return res.nodes ?? [];
+    };
+
+    const clickElement = async (css) => {
+      const nodes = await locateNodes(css);
+      if (nodes.length === 0) throw new Error(`Element not found: ${css}`);
       await send('input.performActions', {
         context: ctx.context,
         actions: [
@@ -155,7 +188,13 @@ async function main() {
             id: 'mouse',
             parameters: { pointerType: 'mouse' },
             actions: [
-              { type: 'pointerMove', x: Math.round(x), y: Math.round(y), duration: 20 },
+              {
+                type: 'pointerMove',
+                origin: { type: 'element', element: { sharedId: nodes[0].sharedId } },
+                x: 0,
+                y: 0,
+                duration: 20,
+              },
               { type: 'pointerDown', button: 0 },
               { type: 'pause', duration: 60 },
               { type: 'pointerUp', button: 0 },
@@ -190,7 +229,7 @@ async function main() {
     const playBuf = await capture(shots.gameplay);
     console.log(`[verify-doom] Captured active gameplay (${playBuf.length} bytes)`);
 
-    // 4. Toggle Automap with Tab
+    // 4. Toggle Automap with Tab (while #screen has focus)
     await keyTap('\uE004', 80); // Tab
     await sleep(350);
     const mapBuf = await capture(shots.automap);
@@ -198,16 +237,48 @@ async function main() {
     await keyTap('\uE004', 80); // Close automap
     await sleep(250);
 
-    // 5. Open native DOM Controls popover via real mouse click on #controls-btn (top-right toolbar)
-    // In 1024x675 CSS viewport, #controls-btn sits at ~(962, 18) and Visual Crosshair toggle at ~(975, 600).
-    await mouseClick(962, 18);
+    // 5. Verify unified single-entrypoint UI controls:
+    //    - Native WebGPU-only #renderer-select with disabled WebGL option
+    //    - Per-Object / Graphical Filters panel + live Metal WGSL post-process effect
+    //    - Live WGSL Shader Editor offline <textarea> fallback (zero CDN errors)
+    const rendererWebglDisabled = (await locateNodes('#renderer-select option[value="webgl"][disabled]')).length > 0;
+    await clickElement('#filters-btn');
+    await sleep(300);
+    // Toggle Water/Liquid Realtime PBR + trigger a live WGSL screen filter via #fx-select-screen
+    await clickElement('#fx-water-pbr');
+    await sleep(150);
+    await clickElement('#fx-select-screen');
+    await sleep(150);
+    await keyTap('m', 60); // Select 'mattias-crt' / 'matrix' in focused native <select>
+    await keyTap('\uE007', 60); // Enter
+    await sleep(450);
+    const ppBuf = await capture(shots.postprocess);
+    console.log(`[verify-doom] Captured unified Graphical Filters + live WGSL post-process (${ppBuf.length} bytes)`);
+    await clickElement('#fx-reset-btn');
+    await sleep(250);
+    await clickElement('#fx-close-btn');
+    await sleep(200);
+
+    // Open live WGSL Shader Editor -> verifies offline <textarea> fallback works cleanly with 0 errors
+    await clickElement('#editbtn');
+    await sleep(400);
+    const offlineEditorTextareaOk = (await locateNodes('#editor-host textarea')).length > 0;
+    await clickElement('#editbtn');
+    await sleep(250);
+    console.log(
+      `[verify-doom] Unified controls: rendererWebglDisabled=${rendererWebglDisabled}, offlineEditorTextareaOk=${offlineEditorTextareaOk}`
+    );
+
+    // 6. Open native DOM Controls popover via element-targeted click on #controls-btn
+    await clickElement('#controls-btn');
     await sleep(350);
     // Toggle "Visual Crosshair" switch ON -> proves native DOM input change + localStorage.setItem + crosshair render
-    await mouseClick(975, 600);
+    await clickElement('#ctrl-crosshair');
     await sleep(350);
     const ctrlBuf = await capture(shots.controls);
     console.log(`[verify-doom] Captured DOM Controls popover + crosshair (${ctrlBuf.length} bytes)`);
 
+    globalThis.__unifiedUiOk = { rendererWebglDisabled, offlineEditorTextareaOk };
     ws.close();
   } finally {
     proc.kill('SIGTERM');
@@ -235,6 +306,18 @@ async function main() {
   ];
 
   const failures = [];
+  const unifiedUi = globalThis.__unifiedUiOk ?? {};
+  const unifiedChecks = [
+    ['Unified toolbar: #renderer-select disables WebGL option in native WebGPU-only mode', !!unifiedUi.rendererWebglDisabled],
+    ['Unified shader editor: #editbtn falls back cleanly to offline <textarea> (0 CDN errors)', !!unifiedUi.offlineEditorTextareaOk],
+  ];
+  for (const [label, ok] of unifiedChecks) {
+    if (ok) console.log(`  PASS: ${label}`);
+    else {
+      console.error(`  FAIL: ${label}`);
+      failures.push(label);
+    }
+  }
   for (const [label, needle] of checks) {
     if (log.includes(needle)) {
       console.log(`  PASS: ${label}`);
@@ -255,7 +338,7 @@ async function main() {
   if (log.includes('FAIL: CLASSIC SCRIPT') || log.includes('FAIL: MODULE SCRIPT')) {
     failures.push('Canary <script> executed!');
   }
-  if (log.includes('[webgpu-doom-porf ERR]')) {
+  if (log.includes('[webgpu-doom-porf ERROR]') || log.includes('[webgpu-doom-porf ERR]')) {
     failures.push('Porffor runtime logged console.error!');
   }
 
@@ -272,13 +355,15 @@ async function main() {
   const bufTitle = fs.readFileSync(shots.title);
   const bufStart = fs.readFileSync(shots.e1m1Start);
   const bufPlay = fs.readFileSync(shots.gameplay);
+  const bufPost = fs.readFileSync(shots.postprocess);
   const bufMap = fs.readFileSync(shots.automap);
   const bufCtrl = fs.readFileSync(shots.controls);
   if (bufTitle.equals(bufStart)) failures.push('Title screen and E1M1 start are identical!');
   if (bufStart.equals(bufPlay)) failures.push('E1M1 start and active gameplay are identical (input failed)!');
+  if (bufPlay.equals(bufPost)) failures.push('Gameplay and WGSL post-process filter screenshots are identical!');
   if (bufPlay.equals(bufMap)) failures.push('Gameplay and Automap are identical (Tab failed)!');
   if (bufPlay.equals(bufCtrl)) failures.push('Gameplay and Controls popover are identical (DOM click failed)!');
-  else console.log('  PASS: All 5 stages visually distinct (Title -> E1M1 -> Movement/Fire -> Automap -> Controls DOM)');
+  else console.log('  PASS: All 6 stages visually distinct (Title -> E1M1 -> Gameplay -> WGSL Post-Process -> Automap -> Controls DOM)');
 
   if (failures.length > 0) {
     console.error('\nRelevant Gecko logs:');

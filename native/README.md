@@ -1,6 +1,6 @@
 # Native Porffor + Gecko (Zero-JS) Build Pipeline
 
-This directory holds the build tooling, pure-C ABI bridge headers, Porffor runtime shims, reproducible upstream patches, and `mozconfig` template for compiling **unchanged WebGPU-DOOM TypeScript (`src/main.ts`)** ahead-of-time via **Porffor** to native C/ARM64 and statically linking it directly into **Gecko**'s native C++ DOM, WebGPU (Metal/wgpu), Event, Storage, and Web Audio subsystems under `about:webgpu-doom` with **zero JavaScript engine execution** (`js_eval_count=0`).
+This directory holds the build tooling, pure-C ABI bridge headers, Porffor runtime shims, reproducible upstream patches, and `mozconfig` template for compiling **unchanged WebGPU-DOOM TypeScript (`src/doom-webgpu.ts`, via `native/doom/entry.ts` with zero WebGL2 code bundled)** ahead-of-time via **Porffor** to native C/ARM64 and statically linking it directly into **Gecko**'s native C++ DOM, WebGPU (Metal/wgpu), Event, Storage, and Web Audio subsystems under `about:webgpu-doom` (staged directly from the unified `index.html`) with **zero JavaScript engine execution** (`js_eval_count=0`).
 
 See [docs/native-porffor-gecko.md](../docs/native-porffor-gecko.md) for the complete user/developer guide, verification proof, and honest SpiderMonkey pruning & feature boundaries, and [docs/native-porffor-gecko-plan.md](../docs/native-porffor-gecko-plan.md) for the Stage 1 architecture audit & C ABI deep dive.
 
@@ -11,11 +11,12 @@ See [docs/native-porffor-gecko.md](../docs/native-porffor-gecko.md) for the comp
 | `mozconfig.template` | Verified `./mach configure` & `./mach build` config (`--disable-jit` / `JS_CODEGEN_NONE=1`, Clang 23.1.8, `lld`, `sccache`, `MacOSX27.2.sdk`) | Verified (Stage 2–3) |
 | `bridge/gecko_bridge.h` | Pure C ABI contract between Porffor (`Porffor.c`) and Gecko C++ (`dom/webgpu_doom/`) covering DOM, WebGPU, Events, PointerLock, Fetch, Storage, and Web Audio | Verified (Stage 3) |
 | `runtime/gecko-globals.ts` | Porffor-side zero-JS browser global shims injected via `esbuild --inject` (zero edits to `src/`) | Verified (Stage 3) |
-| `doom/about-index.html` | `about:webgpu-doom` HTML shell for full WebGPU-DOOM (`script-src 'none'` CSP + 2 canary `<script>` traps) | Verified (Stage 3) |
+| `doom/entry.ts` | Native WebGPU-only bootstrapper importing `bootWebGPU` from `src/doom-webgpu.ts` (zero WebGL2 code bundled) and handling `#renderer-select` cleanly in WebGPU-only mode | Verified (Stage 3) |
+| `scripts/stage-about-html.mjs` | Generates `about:webgpu-doom` HTML directly from root unified `index.html` (`script-src 'none'` CSP + 2 canary `<script>` traps; zero duplicate HTML) | Verified (Stage 3) |
 | `triangle/main.ts` | Unchanged browser-style TS WebGPU triangle PoC (`--target triangle`) | Verified (Stage 2–3) |
 | `triangle/about-index.html`, `triangle/index.html`, `triangle/style.css` | `about:webgpu-doom` and standard-browser parity harnesses for `triangle/main.ts` | Verified (Stage 2–3) |
 | `scripts/porffor-loader.mjs` | Node 25 ESM loader hook for Porffor's `with { type: 'text' }` imports | Verified (Stage 1–3) |
-| `scripts/compile-porffor.mjs` | `esbuild --inject` + Porffor AOT C + parallel Clang `.a` archive driver | Verified (Stage 1–3) |
+| `scripts/compile-porffor.mjs` | `esbuild --inject` (with WebGL2 zero-leakage assertion & offline CDN stubbing) + Porffor AOT C + parallel Clang `.a` archive driver | Verified (Stage 1–3) |
 | `scripts/configure-nightly-app.sh` | Post-build macOS `Nightly.app` configurator: sets isolated `MOZ_APP_DATA`/`MOZ_LOCAL_APP_DATA` in `Info.plist` `LSEnvironment` (avoiding macOS `com.apple.macl` TCC `EPERM` on `~/Library/Application Support/Firefox`) and sets `about:webgpu-doom` as default startup page | Verified (Stage 3) |
 | `scripts/verify-gecko-doom.mjs` | Automated Stage 3 end-to-end interactive gameplay, DOM Controls, audio, localStorage & zero-JS verifier (22 checks) | Verified (Stage 3) |
 | `scripts/verify-gecko-triangle.mjs` | Automated Stage 2 WebGPU triangle & zero-JS verifier (11 checks) | Verified (Stage 2–3) |
@@ -35,7 +36,7 @@ Per workspace conventions, upstream checkouts live outside this repo under `~/sr
 
 ## Single-Command Build & Verification
 
-Build full native WebGPU-DOOM (`src/main.ts` -> Porffor AOT C -> `libwebgpu_doom_porf.a` -> Gecko `XUL`):
+Build full native WebGPU-DOOM (`native/doom/entry.ts` -> `src/doom-webgpu.ts` -> Porffor AOT C -> `libwebgpu_doom_porf.a` -> Gecko `XUL`, zero WebGL2 code):
 
 ```sh
 npm run build:native

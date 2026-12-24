@@ -47,16 +47,49 @@ function newFrame(): SpriteFrame {
   };
 }
 
+/**
+ * Sprite lumps in load order, merged across every S_START/S_END (and the
+ * SS_START/SS_END spelling some PWAD tools emit) namespace of every source.
+ *
+ * Vanilla only looks between the last S_START and the last S_END, so a PWAD
+ * carrying its own sprite markers would hide every IWAD sprite it doesn't
+ * replace. Instead each name resolves last-wins: a later namespace's lump
+ * replaces an earlier one of the same name, and a later same-named lump
+ * outside any markers (what W_CheckNumForName would return) replaces it too.
+ * Base frames the overlay doesn't touch are kept.
+ */
+export function spriteNamespaceLumps(wad: Pick<Wad, 'lumps' | 'checkNumForName'>): number[] {
+  const byName = new Map<string, number>();
+  let sawStart = false;
+  let sawEnd = false;
+  let inside = false;
+  for (let l = 0; l < wad.lumps.length; l++) {
+    const name = wad.lumps[l].name;
+    if (name === 'S_START' || name === 'SS_START') { inside = true; sawStart = true; continue; }
+    if (name === 'S_END' || name === 'SS_END') { inside = false; sawEnd = true; continue; }
+    if (!inside || name.length < 6) continue;
+    byName.set(name, l);
+  }
+  if (!sawStart || !sawEnd) throw new Error('WAD has no S_START/S_END');
+  const out: number[] = [];
+  for (const [name, l] of byName) {
+    const latest = wad.checkNumForName(name);
+    out.push(latest > l ? latest : l);
+  }
+  return out.sort((a, b) => a - b);
+}
+
 export function initSpriteDefs(wad: Wad): Map<string, SpriteDef> {
-  const start = wad.checkNumForName('S_START');
-  const end = wad.checkNumForName('S_END');
-  if (start < 0 || end < 0) throw new Error('WAD has no S_START/S_END');
+  const lumps = spriteNamespaceLumps(wad);
 
   // sprite name -> frame index -> frame. Frames are sparse until we know
   // maxframe, so collect into a map first.
   const acc = new Map<string, Map<number, SpriteFrame>>();
-  // Tracks which frames saw a rotation-0 lump, to catch mixed frames.
-  const sawRot0 = new Map<string, Set<number>>();
+  // Per frame: which WAD source installed each rotation, and which source (if
+  // any) installed a rotation-0 lump. Conflicts within one source mean the WAD
+  // is malformed (vanilla I_Errors); a later source simply replaces.
+  const rotSrc = new Map<SpriteFrame, number[]>();
+  const rot0Src = new Map<SpriteFrame, number>();
 
   const install = (
     sprName: string,
@@ -70,46 +103,60 @@ export function initSpriteDefs(wad: Wad): Map<string, SpriteDef> {
     if (frame >= 29 || rotation > 8) {
       throw new Error(`bad sprite frame chars in ${wad.lumps[lump].name}`);
     }
+    const src = wad.lumps[lump].sourceIndex;
     let frames = acc.get(sprName);
     if (!frames) { frames = new Map(); acc.set(sprName, frames); }
     let f = frames.get(frame);
-    if (!f) { f = newFrame(); frames.set(frame, f); }
-
-    let rot0 = sawRot0.get(sprName);
-    if (!rot0) { rot0 = new Set(); sawRot0.set(sprName, rot0); }
+    if (!f) {
+      f = newFrame();
+      frames.set(frame, f);
+      rotSrc.set(f, new Array(8).fill(-1));
+    }
+    const srcs = rotSrc.get(f)!;
+    const frameChar = String.fromCharCode(65 + frame);
 
     if (rotation === 0) {
-      if (f.rotate) {
-        throw new Error(`${sprName} frame ${String.fromCharCode(65 + frame)}: rotations and a rot=0 lump`);
+      if (f.rotate && srcs.includes(src)) {
+        throw new Error(`${sprName} frame ${frameChar}: rotations and a rot=0 lump`);
       }
-      rot0.add(frame);
+      rot0Src.set(f, src);
       f.rotate = false;
       for (let r = 0; r < 8; r++) {
         f.lump[r] = lump;
         f.flip[r] = flipped;
         f.height[r] = height;
         f.topOffset[r] = topOffset;
+        srcs[r] = src;
       }
       return;
     }
 
-    if (rot0.has(frame)) {
-      throw new Error(`${sprName} frame ${String.fromCharCode(65 + frame)}: rotations and a rot=0 lump`);
+    const r0 = rot0Src.get(f);
+    if (r0 !== undefined) {
+      if (r0 === src) {
+        throw new Error(`${sprName} frame ${frameChar}: rotations and a rot=0 lump`);
+      }
+      // A later source switches an angle-independent frame to 8 rotations:
+      // start the frame over rather than mixing in the old rot-0 lump.
+      rot0Src.delete(f);
+      f.lump.fill(-1);
+      f.flip.fill(false);
+      srcs.fill(-1);
     }
     f.rotate = true;
     const r = rotation - 1;
-    if (f.lump[r] !== -1) {
-      throw new Error(`${sprName} frame ${String.fromCharCode(65 + frame)} rot ${rotation}: two lumps mapped`);
+    if (f.lump[r] !== -1 && srcs[r] === src) {
+      throw new Error(`${sprName} frame ${frameChar} rot ${rotation}: two lumps mapped`);
     }
     f.lump[r] = lump;
     f.flip[r] = flipped;
     f.height[r] = height;
     f.topOffset[r] = topOffset;
+    srcs[r] = src;
   };
 
-  for (let l = start + 1; l < end; l++) {
+  for (const l of lumps) {
     const name = wad.lumps[l].name;
-    if (name.length < 6) continue;
 
     const raw = wad.lumpNum(l);
     const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);

@@ -33,6 +33,21 @@ export interface ParsedHolidayGreeting {
 // Control chars (C0/C1) + zero-width / bidirectional spoofing controls.
 const UNSAFE_CHARS_RE = /[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
 
+const graphemeSegmenter: Intl.Segmenter | null =
+  typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    : null;
+
+/**
+ * Split text into user-perceived characters (grapheme clusters) so length caps and
+ * line splits never cut an emoji's surrogate pair or detach a combining mark.
+ * Falls back to Unicode code points where Intl.Segmenter is unavailable.
+ */
+export function splitGraphemes(text: string): string[] {
+  if (graphemeSegmenter) return Array.from(graphemeSegmenter.segment(text), (s) => s.segment);
+  return [...text];
+}
+
 /**
  * Sanitize an untrusted greeting string for safe Canvas 2D rendering.
  * Returns null if the sanitized string is empty.
@@ -44,8 +59,9 @@ export function sanitizeHolidayGreeting(raw: string | null | undefined): string 
     .replace(/\s+/g, ' ')
     .trim();
   if (!cleaned) return null;
-  if (cleaned.length <= MAX_HOLIDAY_GREETING_LENGTH) return cleaned;
-  return cleaned.slice(0, MAX_HOLIDAY_GREETING_LENGTH).trimEnd() || null;
+  const chars = splitGraphemes(cleaned);
+  if (chars.length <= MAX_HOLIDAY_GREETING_LENGTH) return cleaned;
+  return chars.slice(0, MAX_HOLIDAY_GREETING_LENGTH).join('').trimEnd() || null;
 }
 
 /**
@@ -92,19 +108,21 @@ export function resolveHolidayBannerState(
 /** Split a greeting into 1 or 2 balanced uppercase display lines for the banner. */
 export function splitGreetingLines(text: string): string[] {
   const upper = (sanitizeHolidayGreeting(text) ?? DEFAULT_HOLIDAY_GREETING).toUpperCase();
-  if (upper.length <= 17) return [upper];
+  const glyphs = splitGraphemes(upper);
+  if (glyphs.length <= 17) return [upper];
 
   const words = upper.split(' ').filter(Boolean);
   if (words.length <= 1) {
-    const mid = Math.ceil(upper.length / 2);
-    return [upper.slice(0, mid), upper.slice(mid)];
+    const mid = Math.ceil(glyphs.length / 2);
+    return [glyphs.slice(0, mid).join(''), glyphs.slice(mid).join('')];
   }
 
+  const glyphLen = (s: string): number => splitGraphemes(s).length;
   let bestIdx = 1;
   let bestDiff = Infinity;
   for (let i = 1; i < words.length; i++) {
-    const leftLen = words.slice(0, i).join(' ').length;
-    const rightLen = words.slice(i).join(' ').length;
+    const leftLen = glyphLen(words.slice(0, i).join(' '));
+    const rightLen = glyphLen(words.slice(i).join(' '));
     const diff = Math.abs(leftLen - rightLen);
     if (diff < bestDiff) {
       bestDiff = diff;
@@ -257,8 +275,11 @@ export function renderDoomGreetingCanvas(
     ctx.lineJoin = 'miter';
     ctx.miterLimit = 3;
 
-    // Slight classic DOOM horizontal stretch + dramatic arched letter heights
-    const chars = [...line];
+    // Slight classic DOOM horizontal stretch + dramatic arched letter heights. The
+    // per-letter arch only suits basic Latin: any other script is drawn as one run so
+    // Canvas can shape it (Arabic joining, combining marks) and order it (RTL).
+    const perLetter = /^[\x20-\x7E]*$/.test(line);
+    const chars = perLetter ? [...line] : [line];
     const advances = chars.map((ch) => ctx.measureText(ch).width);
     const tracking = Math.max(2, fontPx * 0.035);
     const totalW = advances.reduce((a, b) => a + b, 0) + Math.max(0, chars.length - 1) * tracking;

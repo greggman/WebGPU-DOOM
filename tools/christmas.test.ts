@@ -72,12 +72,18 @@ import {
   GLSL_CHRISTMAS_HALO_FS,
   GLSL_CHRISTMAS_SNOW_FS,
   GLSL_CHRISTMAS_WIRE_FS,
+  GLSL_CHRISTMAS_WIRE_VS,
+  GLSL_CHRISTMAS_HALO_VS,
+  GLSL_CHRISTMAS_SNOW_VS,
   WGSL_CHRISTMAS_HALO_SHADER,
   WGSL_CHRISTMAS_SNOW_SHADER,
   WGSL_CHRISTMAS_WIRE_SHADER,
   evalBulbTwinkle,
+  distanceToSegments,
   evalSnowflakePos,
   extractChristmasSnow,
+  outdoorBoundarySegments,
+  snowflakeMaxReach,
   extractChristmasWallLights,
   mapSectorAtPoint,
 } from '../src/christmas.js';
@@ -91,6 +97,7 @@ import {
   parseHolidayGreetingFromSearch,
   resolveHolidayBannerState,
   sanitizeHolidayGreeting,
+  splitGraphemes,
   splitGreetingLines,
 } from '../src/christmas-greeting.js';
 import type { PostProcessControl, Renderer } from '../src/renderer.js';
@@ -557,6 +564,83 @@ test('loadAndPackUpscaledLayered and loadAndPackPbrLayered override only holiday
   }
 });
 
+test('loadAndPackUpscaledLayered falls back to the base bundle when an overlay tile fails to decode', async () => {
+  const baseBytes = new TextEncoder().encode('base-poss');
+  const badXmasBytes = new TextEncoder().encode('corrupt-xmas-poss-tile');
+  const manifest = (basePath: string, height: number) => ({
+    version: 1, scale: 4, format: 'webp', basePath,
+    categories: {
+      walls: {}, flats: {}, hud: {},
+      sprites: { POSSA1: { file: 'sprites/POSSA1.webp', origWidth: 41, origHeight: 55, width: 164, height, scale: 4, masked: true, tiling: false } },
+    },
+  });
+  const calls: string[] = [];
+  const origBitmap = (globalThis as Record<string, unknown>).createImageBitmap;
+  try {
+    (globalThis as Record<string, unknown>).createImageBitmap = async (blob: Blob) => {
+      if (blob.size === badXmasBytes.byteLength) throw new Error('decode failed');
+      return { width: 164, height: 220, close() {} };
+    };
+    const mockFetch: typeof fetch = async (input) => {
+      const u = String(input);
+      calls.push(u);
+      if (u === './fb-base/manifest.json') return new Response(JSON.stringify(manifest('./fb-base', 220)), { status: 200 });
+      if (u === './fb-xmas/manifest.json') return new Response(JSON.stringify(manifest('./fb-xmas', 272)), { status: 200 });
+      if (u === './fb-base/bundles/sprites.bin') return new Response(encodeTextureBundle([['sprites/POSSA1.webp', baseBytes]]), { status: 200 });
+      if (u === './fb-xmas/bundles/sprites.bin') return new Response(encodeTextureBundle([['sprites/POSSA1.webp', badXmasBytes]]), { status: 200 });
+      return new Response('missing', { status: 404 });
+    };
+    const gate = new AssetFetchGate({ maxInFlight: 6 });
+    // The overlay covers every requested sprite, so the base sprites bundle is not prefetched.
+    const packed = await loadAndPackUpscaledLayered(1, [{ layer: 0, category: 'sprites', name: 'POSSA1' }],
+      new UpscaledPackLoader('./fb-base/manifest.json', mockFetch, gate),
+      new UpscaledPackLoader('./fb-xmas/manifest.json', mockFetch, gate));
+    assert.ok(packed);
+    assert.equal(packed.loadedCount, 1, 'failed overlay tile falls back to the base tile');
+    assert.equal(packed.overlayCount, 0);
+    assert.equal(packed.bitmaps.get(0)?.height, 220);
+    assert.ok(calls.includes('./fb-base/bundles/sprites.bin'), 'fallback reads the base bundle');
+    assert.equal(calls.filter((u) => u.endsWith('.webp')).length, 0, 'zero per-tile WebP fetches');
+  } finally {
+    (globalThis as Record<string, unknown>).createImageBitmap = origBitmap;
+  }
+});
+
+test('loadAndPackPbrLayered never pairs base material maps with an overlay sprite whose maps failed', async () => {
+  const badNrm = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x00, 0x01, 0x02]);
+  const m = (basePath: string, height: number) => ({
+    version: 1, source: 'x', format: 'webp', basePath,
+    categories: {
+      walls: {}, flats: {}, hud: {},
+      sprites: { TROOA1: { normal: 'sprites/TROOA1.nrm.webp', orm: 'sprites/TROOA1.orm.webp', origWidth: 41, origHeight: 57, width: 41, height, scale: 1, tiling: false, masked: true } },
+    },
+  });
+  const origBitmap = (globalThis as Record<string, unknown>).createImageBitmap;
+  try {
+    (globalThis as Record<string, unknown>).createImageBitmap = async (blob: Blob) => {
+      if (blob.size === badNrm.byteLength) throw new Error('decode failed');
+      return { width: 41, height: 57, close() {} };
+    };
+    const fetchFn: typeof fetch = async (input) => {
+      const u = String(input);
+      if (u === './nb-base/manifest.json') return new Response(JSON.stringify(m('./nb-base', 57)), { status: 200 });
+      if (u === './nb-xmas/manifest.json') return new Response(JSON.stringify(m('./nb-xmas', 69)), { status: 200 });
+      if (u === './nb-base/bundles/sprites.bin') return new Response(encodeTextureBundle([['sprites/TROOA1.nrm.webp', new Uint8Array([1, 2])], ['sprites/TROOA1.orm.webp', new Uint8Array([3, 4])]]), { status: 200 });
+      if (u === './nb-xmas/bundles/sprites.bin') return new Response(encodeTextureBundle([['sprites/TROOA1.nrm.webp', badNrm], ['sprites/TROOA1.orm.webp', new Uint8Array([7, 8, 9])]]), { status: 200 });
+      return new Response('missing', { status: 404 });
+    };
+    const gate = new AssetFetchGate({ maxInFlight: 6 });
+    const packed = await loadAndPackPbrLayered(1, [{ layer: 0, category: 'sprites', name: 'TROOA1' }],
+      new PbrPackLoader('./nb-base/manifest.json', fetchFn, gate),
+      new PbrPackLoader('./nb-xmas/manifest.json', fetchFn, gate));
+    assert.ok(packed);
+    assert.equal(packed.loadedCount, 0, 'no maps installed for the holiday sprite');
+    assert.ok(packed.layout.infoData[4] < 0, 'layer left unmapped -> neutral materials, not the base sprite maps');
+  } finally {
+    (globalThis as Record<string, unknown>).createImageBitmap = origBitmap;
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 4. Outdoor F_SKY1 sector snowflake emitter bounds (zero indoor spawns!)
 // ---------------------------------------------------------------------------
@@ -571,6 +655,7 @@ test('extractChristmasSnow confines 100% of snowflakes and their full sway envel
     const map = loadMap(wad, mapName);
     const cells = buildSubsectorPolys(map);
     const snow = extractChristmasSnow(map, cells);
+    const boundary = outdoorBoundarySegments(map);
 
     assert.ok(snow.outdoorSectorCount > 0, `${mapName} has outdoor F_SKY1 sectors`);
     assert.ok(snow.count >= 360 && snow.count <= 2200, `${mapName} snowflake count (${snow.count}) in expected range`);
@@ -593,9 +678,22 @@ test('extractChristmasSnow confines 100% of snowflakes and their full sway envel
       const baseSec = mapSectorAtPoint(map, mx, my);
       assert.equal(map.sectors[baseSec]?.ceilingPic, 'F_SKY1', `${mapName} flake #${i} base must be in F_SKY1`);
 
-      for (const [dx, dy] of [[sway, 0], [-sway, 0], [0, sway], [0, -sway]]) {
-        const s = mapSectorAtPoint(map, mx + dx, my + dy);
-        assert.equal(map.sectors[s]?.ceilingPic, 'F_SKY1', `${mapName} flake #${i} sway edge must stay in F_SKY1`);
+      // Exact: the flake's whole reach (diagonal sway + billboard extent) clears every
+      // outdoor/indoor boundary line, so no animated position can cross indoors.
+      const clearance = distanceToSegments(boundary, mx, my);
+      assert.ok(clearance + 1e-6 >= snowflakeMaxReach(sway, size),
+        `${mapName} flake #${i} reach ${snowflakeMaxReach(sway, size).toFixed(2)} exceeds boundary clearance ${clearance.toFixed(2)}`);
+
+      // Animated: sample the real sway path (x and z move together, reaching the diagonals)
+      // and the billboard's corners at each sample.
+      for (let k = 0; k < 64; k++) {
+        const pos = evalSnowflakePos(mx, floorY, wz, spanH, phase, speed, sway, k * 0.37);
+        for (const [ox, oz] of [[0, 0], [size, size], [size, -size], [-size, size], [-size, -size]]) {
+          const s = mapSectorAtPoint(map, pos.x + ox, -(pos.z + oz));
+          if (map.sectors[s]?.ceilingPic !== 'F_SKY1') {
+            assert.fail(`${mapName} flake #${i} at t=${(k * 0.37).toFixed(2)} reaches indoor sector ${s}`);
+          }
+        }
       }
 
       // Check vertical & fade bounds across multiple animation timestamps
@@ -642,6 +740,12 @@ test('extractChristmasWallLights builds hanging catenary strands, skips doors/sw
   // Dynamic PBR lights incorporate Christmas wall strands without mutating playsim RNG
   const level = G_LoadLevel(wad, 'E1M1', 2);
   const geo = buildLevelGeometry(wad, level.map, wallTex, false);
+  // Christmas data is built on first access and cached per map: door/lift rebuilds and
+  // live pack switches reuse the same object instead of regenerating it.
+  assert.strictEqual(geo.christmas, geo.christmas, 'christmas data is cached after first access');
+  assert.strictEqual(buildLevelGeometry(wad, level.map, wallTex, false).christmas, geo.christmas,
+    'geometry rebuilds share the per-map christmas data');
+  assert.ok(geo.christmas.wallLights.haloCount > 0 && geo.christmas.snow.count > 0);
   const posRad = new Float32Array(MAX_PBR_LIGHTS * 4);
   const colInt = new Float32Array(MAX_PBR_LIGHTS * 4);
   const mo = level.player.mo!;
@@ -667,6 +771,20 @@ test('extractChristmasWallLights builds hanging catenary strands, skips doors/sw
     assert.ok(GLSL_CHRISTMAS_WIRE_FS(gb).includes('void main'));
     assert.ok(GLSL_CHRISTMAS_HALO_FS(gb).includes('void main'));
     assert.ok(GLSL_CHRISTMAS_SNOW_FS(gb).includes('void main'));
+    // smoothstep(e0, e1, x) is undefined when e0 >= e1 in both GLSL ES and WGSL.
+    const shaders = [
+      WGSL_CHRISTMAS_WIRE_SHADER(gb), WGSL_CHRISTMAS_HALO_SHADER(gb), WGSL_CHRISTMAS_SNOW_SHADER(gb),
+      GLSL_CHRISTMAS_WIRE_VS, GLSL_CHRISTMAS_HALO_VS, GLSL_CHRISTMAS_SNOW_VS,
+      GLSL_CHRISTMAS_WIRE_FS(gb), GLSL_CHRISTMAS_HALO_FS(gb), GLSL_CHRISTMAS_SNOW_FS(gb),
+    ];
+    for (const src of shaders) {
+      for (const m of src.matchAll(/smoothstep\(\s*([^,()]+?)\s*,\s*([^,()]+?)\s*,/g)) {
+        const [e0, e1] = [m[1], m[2]];
+        const lit = (v: string): number | null => (/^[0-9.]+$/.test(v) ? Number(v) : null);
+        assert.ok(!(lit(e0) !== null && lit(e1) !== null && lit(e0)! >= lit(e1)!), `descending smoothstep edges: ${m[0]}`);
+        assert.ok(!(e1 === `${e0} * 0.35` || e1.startsWith(`${e0} *`)), `descending smoothstep edges: ${m[0]}`);
+      }
+    }
   }
 });
 
@@ -725,4 +843,29 @@ test('Holiday greeting query params sanitize safely, cap length, default to Happ
   assert.ok(!holidayQuads.some((q) => q.name === 'M_DOOM'), 'Christmas mode replaces M_DOOM');
   const bannerQuad = holidayQuads.find((q) => q.name === HOLIDAY_BANNER_PATCH_NAME);
   assert.ok(bannerQuad && bannerQuad.w === HOLIDAY_BANNER_VIRT_W && bannerQuad.h === HOLIDAY_BANNER_VIRT_H);
+});
+
+test('Holiday greeting caps and splits by user-perceived character, never mid-emoji or mid-mark', () => {
+  const isWellFormed = (s: string): boolean => !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(s);
+
+  // 63 ASCII letters + an astral emoji straddling the old UTF-16 cut at 64.
+  const atLimit = sanitizeHolidayGreeting(`${'A'.repeat(63)}🎄🎅`)!;
+  assert.ok(isWellFormed(atLimit), 'cap must not split a surrogate pair');
+  assert.equal(splitGraphemes(atLimit).length, MAX_HOLIDAY_GREETING_LENGTH);
+  assert.ok(atLimit.endsWith('🎄'));
+
+  // All-emoji greeting: 64 emoji survive whole (128 UTF-16 units).
+  const emoji = sanitizeHolidayGreeting('🎄'.repeat(80))!;
+  assert.equal(splitGraphemes(emoji).length, MAX_HOLIDAY_GREETING_LENGTH);
+  assert.ok(isWellFormed(emoji));
+
+  // A long unspaced greeting splits into two well-formed lines.
+  const lines = splitGreetingLines('🎄🎅⛄'.repeat(7));
+  assert.equal(lines.length, 2);
+  for (const l of lines) assert.ok(isWellFormed(l), `line "${l}" must be well-formed`);
+  assert.equal(lines.join(''), '🎄🎅⛄'.repeat(7));
+
+  // Combining marks stay attached to their base letter at the cap.
+  const marked = sanitizeHolidayGreeting(`${'B'.repeat(63)}e\u0301x`)!;
+  assert.ok(marked.endsWith('e\u0301'), 'combining acute stays with its base letter');
 });

@@ -155,6 +155,7 @@ export interface PbrPackedAssets {
   normalBitmaps: Map<number, ImageBitmap>;
   ormBitmaps: Map<number, ImageBitmap>;
   emissiveBitmaps: Map<number, ImageBitmap>;
+  matchedCount: number;
   loadedCount: number;
   emissiveCount: number;
 }
@@ -277,6 +278,7 @@ export class PbrPackLoader {
     const hasEmissiveLayers = new Set<number>();
     const hasHudShadeLayers = new Set<number>();
     const hasLiquidLayers = new Set<number>();
+    let matchedCount = 0;
     let cursor = 0;
 
     const worker = async (): Promise<void> => {
@@ -285,6 +287,7 @@ export class PbrPackLoader {
         const upper = req.name.toUpperCase();
         const entry = manifest.categories[req.category]?.[upper];
         if (!entry) continue;
+        matchedCount++;
 
         const bundle = bundles.get(req.category) ?? null;
         const [nrmBmp, ormBmp, emiBmp] = await Promise.all([
@@ -344,6 +347,7 @@ export class PbrPackLoader {
       normalBitmaps,
       ormBitmaps,
       emissiveBitmaps,
+      matchedCount,
       loadedCount: items.length,
       emissiveCount: hasEmissiveLayers.size,
     };
@@ -398,6 +402,7 @@ export async function loadAndPackPbrLayered(
   const hasEmissiveLayers = new Set<number>();
   const hasHudShadeLayers = new Set<number>();
   const hasLiquidLayers = new Set<number>();
+  let matchedCount = 0;
   let cursor = 0;
 
   const worker = async (): Promise<void> => {
@@ -409,24 +414,20 @@ export async function loadAndPackPbrLayered(
       const useOverlay = Boolean(overlayEntry);
       const entry = overlayEntry ?? baseEntry;
       if (!entry) continue;
+      matchedCount++;
 
       const activeLoader = useOverlay ? overlayLoader : baseLoader;
       const bundle = (useOverlay ? overlayBundles : baseBundles).get(req.category) ?? null;
 
-      let [nrmBmp, ormBmp, emiBmp] = await Promise.all([
+      const [nrmBmp, ormBmp, emiBmp] = await Promise.all([
         activeLoader.loadFileBitmap(entry.normal, req.category, bundle),
         activeLoader.loadFileBitmap(entry.orm, req.category, bundle),
         entry.emissive ? activeLoader.loadFileBitmap(entry.emissive, req.category, bundle) : Promise.resolve(null),
       ]);
-      // Fall back to base entry if an overlay tile failed to decode
-      if ((!nrmBmp || !ormBmp) && useOverlay && baseEntry) {
-        const fbBundle = baseBundles.get(req.category) ?? await baseLoader.loadBundle(req.category);
-        [nrmBmp, ormBmp, emiBmp] = await Promise.all([
-          baseLoader.loadFileBitmap(baseEntry.normal, req.category, fbBundle),
-          baseLoader.loadFileBitmap(baseEntry.orm, req.category, fbBundle),
-          baseEntry.emissive ? baseLoader.loadFileBitmap(baseEntry.emissive, req.category, fbBundle) : Promise.resolve(null),
-        ]);
-      }
+      // If an overlay entry's maps fail, never substitute the base entry's maps: they
+      // are shaped for the original sprite, while the overlay's albedo (e.g. a taller
+      // holiday billboard) is still drawn. Leaving the layer unmapped gives neutral
+      // materials (flat normal, default ORM) that suit any albedo.
       if (!nrmBmp || !ormBmp) continue;
 
       normalBitmaps.set(req.layer, nrmBmp);
@@ -469,6 +470,7 @@ export async function loadAndPackPbrLayered(
     normalBitmaps,
     ormBitmaps,
     emissiveBitmaps,
+    matchedCount,
     loadedCount: items.length,
     emissiveCount: hasEmissiveLayers.size,
   };

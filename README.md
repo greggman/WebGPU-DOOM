@@ -218,6 +218,29 @@ You can click the "edit" button and edit any shader.
 Click "Save & Copy URL" and it will give you a URL you can share.
 Click the "?" icon for docs on the various inputs.
 
+## Visual Regression Tests (Original DOOM vs WebGPU-DOOM)
+
+Verify visual and playsim parity side-by-side against unmodified **Chocolate Doom 3.1.1** (vanilla Doom 1.9 software renderer) and headless Chromium **WebGPU-DOOM** (`retro` render pack) with a single command:
+
+```bash
+npm run test:visual
+```
+
+This builds the headless native Chocolate Doom runner (zero external dependencies beyond a C compiler and `zlib`), runs built-in demos (`DEMO1`–`DEMO3`), `TITLEPIC`, compiled vanilla `.lmp` demos, and scripted live-play scenarios (cheats, weapon switching, automap) in both engines, verifies visual metrics + bit-exact playsim telemetry, and writes side-by-side diff sheets and `test-results/visual-regression/report.html`. See [docs/visual-regression.md](docs/visual-regression.md) for CLI flags (`--scenario`, `--backend webgl2`, `--update-snapshots`) and how to author new regression scenarios.
+
+## WAD Files & Ultimate DOOM (`DOOM.WAD`)
+
+By default, WebGPU-DOOM ships with the freely redistributable **DOOM Shareware v1.9** game data file (`doom1.wad`, 4,196,020 bytes, MD5 `f0cefca49926d00903cf57551d901abe`, Episode 1 *Knee-Deep in the Dead* only — see [LICENSE.md](LICENSE.md#doom1wad)). Because id Software's open-source release covered only the C engine source code (never the commercial WAD assets), the original Shareware E1M1 map does **not** include the courtyard switch behind the green-armor stairs pillar or Episode 4 (*Thy Flesh Consumed*), which were added later in the commercial release of **The Ultimate DOOM** (`DOOM.WAD` v1.9u).
+
+### Loading Your Own `DOOM.WAD` (Bring-Your-Own-WAD)
+
+If you own a legal copy of **The Ultimate DOOM** (`DOOM.WAD` from Steam, GOG, or Bethesda), **DOOM Registered**, or the open-source **Freedoom: Phase 1** (`freedoom1.wad`):
+
+1. Click the **WAD** button in the top toolbar and choose **Load WAD (DOOM.WAD)…** — or simply drag and drop your `.wad` file anywhere onto the game viewport.
+2. Your WAD is validated and stored locally in your browser's **IndexedDB** (never uploaded anywhere), so it persists across page refreshes and return visits across all four WebGPU/WebGL2 entry pages.
+3. All four episodes (*Knee-Deep in the Dead*, *The Shores of Hell*, *Inferno*, *Thy Flesh Consumed*), the updated E1M1 courtyard switch, `SKY2`–`SKY4`, Episode 2–4 monsters/weapons/boss triggers (`E2M8`, `E3M8`, `E4M6`, `E4M8`), intermissions, finales, music, and `DEMO4` unlock automatically. Any Episode 2–4 texture not covered by a Shareware-only Render Pack falls back cleanly to original WAD textures / neutral PBR materials.
+4. You can also drop a `.wad` **PWAD** to overlay custom maps on top of your active IWAD, or click **Reset to Shareware** inside the WAD menu (or visit `?wad=shareware`) at any time to return to the bundled `doom1.wad`.
+
 # [LICENSE](LICENSE.md)
 
 ## Footnotes:

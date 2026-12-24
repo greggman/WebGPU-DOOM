@@ -57,6 +57,7 @@ ${withPbr ? `
 @group(0) @binding(12) var<storage, read> pbrInfo : array<HdEntry>;
 @group(0) @binding(13) var<uniform> pbr : PbrUniforms;
 @group(0) @binding(14) var pbrAttrSampler : sampler;
+@group(0) @binding(15) var pbrNormalSampler : sampler; // always linear+mips: albedo may be nearest (Christmas Retro)
 ` : ''}
 
 struct VsIn {
@@ -231,7 +232,7 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
     let pUv = pe.rect.xy + clampedPbrUV * pe.rect.zw;
     let pDx = duvdx * pe.rect.zw;
     let pDy = duvdy * pe.rect.zw;
-    nSample = textureSampleGrad(pbrNormalAtlas, hdSampler, pUv, page, pDx, pDy).rgb;
+    nSample = textureSampleGrad(pbrNormalAtlas, pbrNormalSampler, pUv, page, pDx, pDy).rgb;
     pbrOrm = textureSampleGrad(pbrOrmAtlas, pbrAttrSampler, pUv, page, pDx, pDy).rgb;
     if ((u32(pe.info.y) & PBR_FLAG_EMISSIVE) != 0u) {
       pbrEmi = textureSampleGrad(pbrEmiAtlas, pbrAttrSampler, pUv, page, pDx, pDy).rgb;
@@ -257,7 +258,9 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
   let duvdx = dpdx(in.uv);
   let duvdy = dpdy(in.uv);
   let hd = hdInfo[in.layer];
-  let useHdMask = g.useUpscaled != 0u && hd.info.x >= 0.0;
+  // Holiday Spectres have taller billboards than their WAD patch, so only they cut out
+  // with the upscaled alpha; every other pack keeps the original WAD silhouette.
+  let useHdMask = g.holidayMode != 0u && g.useUpscaled != 0u && hd.info.x >= 0.0;
   if (useHdMask) {
     let halfTexel = vec2f(0.5) / max(hd.info.zw, vec2f(1.0));
     let clampedUV = clamp(in.uv, halfTexel, vec2f(1.0) - halfTexel);
@@ -338,6 +341,7 @@ export function createBillboardPass(device: GPUDevice, format: GPUTextureFormat,
       { binding: 12, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
       { binding: 13, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
       { binding: 14, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 15, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
     ],
   });
 

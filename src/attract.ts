@@ -6,19 +6,22 @@ export type AttractStep =
   | { kind: 'demo'; num: number };
 
 /**
- * Compute step `seq` (0..5) of the Doom 1 attract loop:
+ * Compute step `seq` of the Doom 1 attract loop (d_main.c D_DoAdvanceDemo):
  *   0: TITLEPIC (170 tics) -> 1: DEMO1 -> 2: CREDIT (200 tics)
  *   3: DEMO2 -> 4: HELP2 (200 tics, or CREDIT if retail/missing) -> 5: DEMO3
+ *   [6: DEMO4 when `hasDemo4` is true (Ultimate DOOM retail / Freedoom Phase 1)]
  */
-export function attractStep(seq: number, hasHelp2 = true): AttractStep {
-  const s = ((seq % 6) + 6) % 6;
+export function attractStep(seq: number, hasHelp2 = true, hasDemo4 = false): AttractStep {
+  const period = hasDemo4 ? 7 : 6;
+  const s = ((seq % period) + period) % period;
   switch (s) {
     case 0: return { kind: 'page', name: 'TITLEPIC', tics: 170 };
     case 1: return { kind: 'demo', num: 1 };
     case 2: return { kind: 'page', name: 'CREDIT', tics: 200 };
     case 3: return { kind: 'demo', num: 2 };
     case 4: return { kind: 'page', name: hasHelp2 ? 'HELP2' : 'CREDIT', tics: 200 };
-    default: return { kind: 'demo', num: 3 };
+    case 5: return { kind: 'demo', num: 3 };
+    default: return { kind: 'demo', num: 4 };
   }
 }
 

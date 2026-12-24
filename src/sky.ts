@@ -23,7 +23,7 @@
 import { WGSL_DOOM_SHADE_HELPERS } from './upscaled.js';
 
 const shader = (gb: boolean): string => /* wgsl */ `
-${WGSL_DOOM_SHADE_HELPERS}
+${import.meta.LITE ? '' : WGSL_DOOM_SHADE_HELPERS}
 struct SkyGlobals {
   mvp         : mat4x4f,
   right       : vec3f,
@@ -43,9 +43,11 @@ struct SkyGlobals {
 // vec4f: xy = real size, zw = sprite anchor (unused here). Shared layout with
 // render.ts and billboard.ts.
 @group(0) @binding(3) var<storage, read> texInfo : array<vec4f>;
+${import.meta.LITE ? '' : `
 @group(0) @binding(4) var hdAtlas   : texture_2d_array<f32>;
 @group(0) @binding(5) var hdSampler : sampler;
 @group(0) @binding(6) var<storage, read> hdInfo : array<HdEntry>;
+`}
 
 struct VsOut {
   @builtin(position) clip : vec4f,
@@ -95,12 +97,13 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
   let v = clamp(rawV, 0.0, 1.0);
 
   var rgb : vec3f;
+  ${import.meta.LITE ? '' : `
   let hd = hdInfo[s.layer];
   if (s.useUpscaled != 0u && hd.info.x >= 0.0) {
     let sampleUV = hd.rect.xy + vec2f(u, v) * hd.rect.zw;
     let hdRgb = textureSampleLevel(hdAtlas, hdSampler, sampleUV, i32(hd.info.x), 0.0).rgb;
     rgb = applyDoomPaletteTint(hdRgb, s.paletteRow);
-  } else {
+  } else `}{
     // Clamp texel coordinates strictly to [0, size - 1] so v = 1.0 never reads
     // out-of-bounds black row 128.
     let maxTexel = vec2i(size) - vec2i(1);
@@ -142,9 +145,11 @@ export function createSkyPass(device: GPUDevice, format: GPUTextureFormat, gbuff
       { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
       { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'uint', viewDimension: '2d-array' } },
       { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
-      { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
-      { binding: 5, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-      { binding: 6, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+      ...(import.meta.LITE ? [] : [
+        { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+        { binding: 5, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 6, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+      ] satisfies GPUBindGroupLayoutEntry[]),
     ],
   });
   const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });

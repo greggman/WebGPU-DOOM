@@ -13,18 +13,84 @@ import { decodePatch, decodeFlat, type IndexedImage } from './patch.js';
 import type { Wad } from './wad.js';
 import { SID_HUD, SID_WEAPON } from './spriteid.js';
 import { VIRT_W, VIRT_H, clipHudQuad } from './view.js';
-import { createEmptyHdInfo, WGSL_DOOM_SHADE_HELPERS } from './upscaled.js';
+import { WGSL_DOOM_SHADE_HELPERS } from './upscaled.js';
 import { WGSL_HUD_PBR_HELPER } from './pbr.js';
-import { HOLIDAY_BANNER_PATCH_NAME } from './christmas-greeting.js';
+import { createHudPacks, hudPackLayoutEntries, type HudPacks } from './hud2d-packs.js';
 
 export { VIRT_W, VIRT_H };
+
+// Render Pack parts of the HUD shader, left out of the lite build (functions, so
+// esbuild can tree-shake them despite the interpolation).
+const HUD_PACK_BINDINGS = (): string => /* wgsl */ `
+@group(0) @binding(5) var hdAtlas   : texture_2d_array<f32>;
+@group(0) @binding(6) var hdSampler : sampler;
+@group(0) @binding(7) var<storage, read> hdInfo : array<HdEntry>;
+@group(0) @binding(8) var pbrNormalAtlas : texture_2d_array<f32>;
+@group(0) @binding(9) var pbrOrmAtlas    : texture_2d_array<f32>;
+@group(0) @binding(10) var pbrEmiAtlas   : texture_2d_array<f32>;
+@group(0) @binding(11) var<storage, read> pbrInfo : array<HdEntry>;
+@group(0) @binding(12) var pbrSampler : sampler; // always linear+mips: albedo may be nearest (Christmas Retro)
+`;
+
+// Ends in a dangling `else`: the classic WAD path below is its block.
+const HUD_PACK_SHADE = (): string => /* wgsl */ `
+  let duvdx = dpdx(in.uv);
+  let duvdy = dpdy(in.uv);
+
+  let hd = hdInfo[in.layer];
+  let useHd = hud.useUpscaled != 0u && hd.info.x >= 0.0;
+  // PBR Render Packs shade metallic panels + weapons; fuzzed (Partial Invisibility)
+  // and Invulnerability (COLORMAP row 32) weapon frames keep the vanilla paths.
+  let pe = pbrInfo[in.layer];
+  let shadePbr = hud.usePbr != 0u && in.fuzz == 0u && in.cmapRow != 32 && pe.info.x >= 0.0
+    && ((u32(pe.info.y) & PBR_FLAG_HUD_SHADE) != 0u);
+  if (shadePbr) {
+    var albedo0 : vec3f;
+    if (useHd) {
+      let halfTexel = vec2f(0.5) / max(hd.info.zw, vec2f(1.0));
+      let sampleUV = hd.rect.xy + clamp(in.uv, halfTexel, vec2f(1.0) - halfTexel) * hd.rect.zw;
+      let hdTex = textureSampleGrad(hdAtlas, hdSampler, sampleUV, i32(hd.info.x), duvdx * hd.rect.zw, duvdy * hd.rect.zw);
+      if (hdTex.a < 0.5) { discard; }
+      albedo0 = hdTex.rgb;
+    } else {
+      let size = sizes[in.layer];
+      let texel = vec2i(clamp(in.uv * size, vec2f(0.0), size - vec2f(1.0)));
+      let idx = textureLoad(atlas, texel, in.layer, 0);
+      if (idx.g == 0u) { discard; }   // patch transparency
+      albedo0 = textureLoad(palette, vec2i(i32(idx.r), 0), 0).rgb;
+    }
+    let page = i32(pe.info.x);
+    let halfTexel = vec2f(0.5) / max(pe.info.zw, vec2f(1.0));
+    let pUv = pe.rect.xy + clamp(in.uv, halfTexel, vec2f(1.0) - halfTexel) * pe.rect.zw;
+    let pDx = duvdx * pe.rect.zw;
+    let pDy = duvdy * pe.rect.zw;
+    let nSample = textureSampleGrad(pbrNormalAtlas, pbrSampler, pUv, page, pDx, pDy).rgb;
+    let ormSample = textureSampleGrad(pbrOrmAtlas, pbrSampler, pUv, page, pDx, pDy).rgb;
+    var emiSample = vec3f(0.0);
+    if ((u32(pe.info.y) & PBR_FLAG_EMISSIVE) != 0u) {
+      emiSample = textureSampleGrad(pbrEmiAtlas, pbrSampler, pUv, page, pDx, pDy).rgb;
+    }
+    // Weapon psprites carry their exact vanilla COLORMAP row (fullbright flash
+    // frames = row 0); map it onto the PBR key light instead of the sector uniform.
+    let rowLight = select(hud.playerLight, 1.0 - f32(clamp(in.cmapRow, 0, 31)) / 31.0, in.cmapRow >= 0);
+    rgb = shadeHudPbr(albedo0, nSample, ormSample, emiSample, in.uv, hud.yawRad, rowLight, hud.extraLight, in.sid == ${SID_WEAPON}u, in.palRow);
+  } else if (useHd && in.fuzz == 0u) {
+    let halfTexel = vec2f(0.5) / max(hd.info.zw, vec2f(1.0));
+    let sampleUV = hd.rect.xy + clamp(in.uv, halfTexel, vec2f(1.0) - halfTexel) * hd.rect.zw;
+    let hdTex = textureSampleGrad(hdAtlas, hdSampler, sampleUV, i32(hd.info.x), duvdx * hd.rect.zw, duvdy * hd.rect.zw);
+    if (hdTex.a < 0.5) { discard; }
+    if (in.cmapRow >= 0) {
+      rgb = applyDoomShade(hdTex.rgb, in.cmapRow, in.palRow);
+    } else {
+      rgb = applyDoomPaletteTint(hdTex.rgb, in.palRow);
+    }
+  } else `;
 
 // paletteRow, cmapRow, and fuzz are PER-INSTANCE, not shared uniforms, so
 // multiple HUD batches per frame (weapon, status bar, messages, menu) share
 // one instance buffer without clobbering each other's state.
 const shader = (gb: boolean): string => /* wgsl */ `
-${WGSL_DOOM_SHADE_HELPERS}
-${WGSL_HUD_PBR_HELPER}
+${import.meta.LITE ? '' : WGSL_DOOM_SHADE_HELPERS + WGSL_HUD_PBR_HELPER}
 struct HudGlobals {
   scale       : vec2f,   // centered 4:3 NDC scale (hudScaleX, hudScaleY)
   fuzzTick    : u32,     // 35Hz tic counter for animated Partial Invisibility fuzz
@@ -44,14 +110,7 @@ struct HudGlobals {
 @group(0) @binding(2) var<storage, read> sizes : array<vec2f>;
 @group(0) @binding(3) var colormap  : texture_2d<u32>;
 @group(0) @binding(4) var<uniform> hud : HudGlobals;
-@group(0) @binding(5) var hdAtlas   : texture_2d_array<f32>;
-@group(0) @binding(6) var hdSampler : sampler;
-@group(0) @binding(7) var<storage, read> hdInfo : array<HdEntry>;
-@group(0) @binding(8) var pbrNormalAtlas : texture_2d_array<f32>;
-@group(0) @binding(9) var pbrOrmAtlas    : texture_2d_array<f32>;
-@group(0) @binding(10) var pbrEmiAtlas   : texture_2d_array<f32>;
-@group(0) @binding(11) var<storage, read> pbrInfo : array<HdEntry>;
-@group(0) @binding(12) var pbrSampler : sampler; // always linear+mips: albedo may be nearest (Christmas Retro)
+${import.meta.LITE ? '' : HUD_PACK_BINDINGS()}
 
 struct Inst {
   @location(0) rect : vec4f,  // clipped x, y, w, h in 320x200 virtual space
@@ -97,60 +156,10 @@ ${gb ? 'struct FsOut { @location(0) color : vec4f, @location(1) nd : vec4f, @loc
 
 @fragment
 fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
-  let duvdx = dpdx(in.uv);
-  let duvdy = dpdy(in.uv);
-
-  let hd = hdInfo[in.layer];
-  let useHd = hud.useUpscaled != 0u && hd.info.x >= 0.0;
-  // PBR Render Packs shade metallic panels + weapons; fuzzed (Partial Invisibility)
-  // and Invulnerability (COLORMAP row 32) weapon frames keep the vanilla paths.
-  let pe = pbrInfo[in.layer];
-  let shadePbr = hud.usePbr != 0u && in.fuzz == 0u && in.cmapRow != 32 && pe.info.x >= 0.0
-    && ((u32(pe.info.y) & PBR_FLAG_HUD_SHADE) != 0u);
   var rgb : vec3f;
   var alpha = 1.0;
 
-  if (shadePbr) {
-    var albedo0 : vec3f;
-    if (useHd) {
-      let halfTexel = vec2f(0.5) / max(hd.info.zw, vec2f(1.0));
-      let sampleUV = hd.rect.xy + clamp(in.uv, halfTexel, vec2f(1.0) - halfTexel) * hd.rect.zw;
-      let hdTex = textureSampleGrad(hdAtlas, hdSampler, sampleUV, i32(hd.info.x), duvdx * hd.rect.zw, duvdy * hd.rect.zw);
-      if (hdTex.a < 0.5) { discard; }
-      albedo0 = hdTex.rgb;
-    } else {
-      let size = sizes[in.layer];
-      let texel = vec2i(clamp(in.uv * size, vec2f(0.0), size - vec2f(1.0)));
-      let idx = textureLoad(atlas, texel, in.layer, 0);
-      if (idx.g == 0u) { discard; }   // patch transparency
-      albedo0 = textureLoad(palette, vec2i(i32(idx.r), 0), 0).rgb;
-    }
-    let page = i32(pe.info.x);
-    let halfTexel = vec2f(0.5) / max(pe.info.zw, vec2f(1.0));
-    let pUv = pe.rect.xy + clamp(in.uv, halfTexel, vec2f(1.0) - halfTexel) * pe.rect.zw;
-    let pDx = duvdx * pe.rect.zw;
-    let pDy = duvdy * pe.rect.zw;
-    let nSample = textureSampleGrad(pbrNormalAtlas, pbrSampler, pUv, page, pDx, pDy).rgb;
-    let ormSample = textureSampleGrad(pbrOrmAtlas, pbrSampler, pUv, page, pDx, pDy).rgb;
-    var emiSample = vec3f(0.0);
-    if ((u32(pe.info.y) & PBR_FLAG_EMISSIVE) != 0u) {
-      emiSample = textureSampleGrad(pbrEmiAtlas, pbrSampler, pUv, page, pDx, pDy).rgb;
-    }
-    // Weapon psprites carry their exact vanilla COLORMAP row (fullbright flash
-    // frames = row 0); map it onto the PBR key light instead of the sector uniform.
-    let rowLight = select(hud.playerLight, 1.0 - f32(clamp(in.cmapRow, 0, 31)) / 31.0, in.cmapRow >= 0);
-    rgb = shadeHudPbr(albedo0, nSample, ormSample, emiSample, in.uv, hud.yawRad, rowLight, hud.extraLight, in.sid == ${SID_WEAPON}u, in.palRow);
-  } else if (useHd && in.fuzz == 0u) {
-    let halfTexel = vec2f(0.5) / max(hd.info.zw, vec2f(1.0));
-    let sampleUV = hd.rect.xy + clamp(in.uv, halfTexel, vec2f(1.0) - halfTexel) * hd.rect.zw;
-    let hdTex = textureSampleGrad(hdAtlas, hdSampler, sampleUV, i32(hd.info.x), duvdx * hd.rect.zw, duvdy * hd.rect.zw);
-    if (hdTex.a < 0.5) { discard; }
-    if (in.cmapRow >= 0) {
-      rgb = applyDoomShade(hdTex.rgb, in.cmapRow, in.palRow);
-    } else {
-      rgb = applyDoomPaletteTint(hdTex.rgb, in.palRow);
-    }
-  } else {
+  ${import.meta.LITE ? '' : HUD_PACK_SHADE()}{
     let size = sizes[in.layer];
     let texel = vec2i(clamp(in.uv * size, vec2f(0.0), size - vec2f(1.0)));
     let idx = textureLoad(atlas, texel, in.layer, 0);
@@ -176,45 +185,6 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
 }
 `;
 
-const bannerShader = (gb: boolean): string => /* wgsl */ `
-${WGSL_DOOM_SHADE_HELPERS}
-struct BannerGlobals {
-  rect   : vec4f, // x, y, w, h in 320x200 virtual space
-  scale  : vec2f, // hudScaleX, hudScaleY
-  palRow : u32,
-  _pad   : u32,
-};
-@group(0) @binding(0) var<uniform> b : BannerGlobals;
-@group(0) @binding(1) var bannerTex : texture_2d<f32>;
-@group(0) @binding(2) var bannerSampler : sampler;
-
-struct VsOut {
-  @builtin(position) clip : vec4f,
-  @location(0) uv         : vec2f,
-};
-${gb ? 'struct FsOut { @location(0) color : vec4f, @location(1) nd : vec4f, @location(2) mval : vec4u, };' : ''}
-
-@vertex
-fn vs(@builtin(vertex_index) vi : u32) -> VsOut {
-  var corner = array(vec2f(0,0), vec2f(1,0), vec2f(1,1), vec2f(0,0), vec2f(1,1), vec2f(0,1));
-  let c = corner[vi];
-  let px = b.rect.x + c.x * b.rect.z;
-  let py = b.rect.y + c.y * b.rect.w;
-  var out : VsOut;
-  out.clip = vec4f((px / ${VIRT_W}.0 * 2.0 - 1.0) * b.scale.x, (1.0 - py / ${VIRT_H}.0 * 2.0) * b.scale.y, 0.0, 1.0);
-  out.uv = c;
-  return out;
-}
-
-@fragment
-fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
-  let tex = textureSample(bannerTex, bannerSampler, in.uv);
-  if (tex.a < 0.02) { discard; }
-  let rgb = applyDoomPaletteTint(tex.rgb, b.palRow);
-  ${gb ? `var o : FsOut; o.color = vec4f(rgb, tex.a); o.nd = vec4f(0.0, 0.0, 0.0, 0.0); o.mval = vec4u(u32(in.uv.x * 65535.0), u32(in.uv.y * 65535.0), 0u, ${SID_HUD}u); return o;` : 'return vec4f(rgb, tex.a);'}
-}
-`;
-
 const FLOATS = 8; // vec4f rect + vec4f meta
 const INSTANCE_STRIDE = FLOATS * 4; // 32 bytes
 
@@ -227,16 +197,8 @@ export interface Hud2D {
   patchOf: Map<string, IndexedImage>;
   /** Update the centered 4:3 NDC scale and 35Hz fuzz tic counter. */
   setGlobals(scaleX: number, scaleY: number, fuzzTick: number): void;
-  /** Toggle sampling from the upscaled HD HUD atlas. */
-  setUpscaled(on: boolean, nearestFilter?: boolean): void;
-  /** Bind a loaded HD HUD atlas texture + HdEntry table. */
-  setHdAtlas(hdTexture: GPUTexture, hdInfoData: Float32Array<ArrayBuffer>): void;
-  /** Toggle realtime PBR HUD shading and feed its per-frame lighting inputs. */
-  setPbr(on: boolean, yawRad?: number, playerLight?: number, extraLight?: number, timeSec?: number): void;
-  /** Bind externally-owned PBR HUD atlas textures (normal / ORM / emissive) + HdEntry table. */
-  setPbrAtlas(nrmTex: GPUTexture, ormTex: GPUTexture, emiTex: GPUTexture, pbrInfoData: Float32Array<ArrayBuffer>): void;
-  /** Upload (or clear) the dynamic DOOM-styled holiday greeting banner canvas. */
-  setHolidayBanner(canvas: HTMLCanvasElement | null, nearestFilter?: boolean): void;
+  /** Render Pack hooks (HD/PBR atlases, holiday banner); null in the lite build. */
+  packs: HudPacks | null;
   /** Reset the per-frame instance cursor (and free any buffers retired last frame). */
   beginFrame(): void;
   /** Append a batch of quads and record a draw. Grows dynamically with no 512 cap. */
@@ -346,14 +308,7 @@ export function createHud2D(
       { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
       { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'uint' } },
       { binding: 4, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-      { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
-      { binding: 6, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-      { binding: 7, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
-      { binding: 8, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
-      { binding: 9, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
-      { binding: 10, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
-      { binding: 11, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
-      { binding: 12, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      ...(import.meta.LITE ? [] : hudPackLayoutEntries()),
     ],
   });
 
@@ -388,80 +343,17 @@ export function createHud2D(
     depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
   });
 
-  const hdSampler = device.createSampler({
-    label: 'hud-hd-sampler',
-    magFilter: 'linear',
-    minFilter: 'linear',
-    mipmapFilter: 'linear',
-    lodMaxClamp: 3,
+  // HD/PBR atlases + holiday banner for Render Packs. The lite build has none of them.
+  const packs = import.meta.LITE ? null : createHudPacks({
+    device,
+    gb: !!gbufferFormat,
+    targets,
+    layerCount: patches.length,
+    globalsF32: hudGlobalsF32,
+    globalsU32: hudGlobalsU32,
+    markGlobalsDirty: () => { globalsDirty = true; },
+    onBindingsChanged: () => { bindGroup = makeBindGroup(); },
   });
-  const hdNearestSampler = device.createSampler({
-    label: 'hud-hd-nearest-sampler',
-    magFilter: 'nearest',
-    minFilter: 'nearest',
-    mipmapFilter: 'nearest',
-    lodMaxClamp: 0,
-  });
-  let useNearestHdSampler = false;
-
-  // Dedicated lightweight pipeline for the dynamic DOOM holiday greeting banner texture
-  const bannerModule = device.createShaderModule({ label: 'hud-holiday-banner', code: bannerShader(!!gbufferFormat) });
-  const bannerLayout = device.createBindGroupLayout({
-    entries: [
-      { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-      { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-      { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-    ],
-  });
-  const bannerPipeline = device.createRenderPipeline({
-    label: 'hud-holiday-banner',
-    layout: device.createPipelineLayout({ bindGroupLayouts: [bannerLayout] }),
-    vertex: { module: bannerModule, entryPoint: 'vs' },
-    fragment: { module: bannerModule, entryPoint: 'fs', targets },
-    primitive: { topology: 'triangle-list' },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
-  });
-  const bannerUniformBuf = device.createBuffer({
-    label: 'hud-banner-uniform',
-    size: 32,
-    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-  });
-  const bannerUniformScratch = new ArrayBuffer(32);
-  const bannerUniformF32 = new Float32Array(bannerUniformScratch);
-  const bannerUniformU32 = new Uint32Array(bannerUniformScratch);
-  let holidayBannerTex: GPUTexture | null = null;
-  let holidayBannerBindGroup: GPUBindGroup | null = null;
-  const retiredTextures: GPUTexture[] = [];
-
-  const makeDummyTex = (label: string, r: number, g: number, b: number, a: number): GPUTexture => {
-    const t = device.createTexture({
-      label,
-      size: [1, 1, 1],
-      format: 'rgba8unorm',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    });
-    device.queue.writeTexture({ texture: t }, new Uint8Array([r, g, b, a]), { bytesPerRow: 4, rowsPerImage: 1 }, [1, 1, 1]);
-    return t;
-  };
-
-  let hdAtlasTex = makeDummyTex('hud-hd-dummy', 0, 0, 0, 0);
-  const emptyHdInfo = createEmptyHdInfo(patches.length);
-  let hdInfoBuf = device.createBuffer({
-    label: 'hud-hd-info',
-    size: Math.max(32, emptyHdInfo.byteLength),
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-  });
-  device.queue.writeBuffer(hdInfoBuf, 0, emptyHdInfo);
-  // PBR HUD maps: flat normal, rough non-metal ORM, black emissive until a pack binds real atlases.
-  let pbrNrmTex = makeDummyTex('hud-pbr-nrm-dummy', 128, 128, 255, 255);
-  let pbrOrmTex = makeDummyTex('hud-pbr-orm-dummy', 255, 192, 0, 255);
-  let pbrEmiTex = makeDummyTex('hud-pbr-emi-dummy', 0, 0, 0, 255);
-  let pbrInfoBuf = device.createBuffer({
-    label: 'hud-pbr-info',
-    size: Math.max(32, emptyHdInfo.byteLength),
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-  });
-  device.queue.writeBuffer(pbrInfoBuf, 0, emptyHdInfo);
 
   const makeBindGroup = (): GPUBindGroup => device.createBindGroup({
     layout,
@@ -471,17 +363,11 @@ export function createHud2D(
       { binding: 2, resource: { buffer: sizes } },
       { binding: 3, resource: colormapView },
       { binding: 4, resource: { buffer: hudGlobalsBuf } },
-      { binding: 5, resource: hdAtlasTex.createView({ dimension: '2d-array' }) },
-      { binding: 6, resource: useNearestHdSampler ? hdNearestSampler : hdSampler },
-      { binding: 7, resource: { buffer: hdInfoBuf } },
-      { binding: 8, resource: pbrNrmTex.createView({ dimension: '2d-array' }) },
-      { binding: 9, resource: pbrOrmTex.createView({ dimension: '2d-array' }) },
-      { binding: 10, resource: pbrEmiTex.createView({ dimension: '2d-array' }) },
-      { binding: 11, resource: { buffer: pbrInfoBuf } },
-      { binding: 12, resource: hdSampler },
+      ...(packs?.entries() ?? []),
     ],
   });
   let bindGroup = makeBindGroup();
+  let globalsDirty = false;
 
   let capacity = 512;
   let instanceData = new Float32Array(capacity * FLOATS);
@@ -511,12 +397,12 @@ export function createHud2D(
   // Per-frame cursor: each draw() batch occupies its own region so multiple
   // batches in one frame don't clobber each other's instance data.
   let cursor = 0;
-  let globalsDirty = false;
 
   return {
     layerOf,
     patchNames: patches.map((p) => p.name),
     patchOf,
+    packs,
     setGlobals(scaleX, scaleY, fuzzTick) {
       const tick = fuzzTick >>> 0;
       if (hudGlobalsF32[0] === scaleX && hudGlobalsF32[1] === scaleY && hudGlobalsU32[2] === tick) return;
@@ -525,82 +411,10 @@ export function createHud2D(
       hudGlobalsU32[2] = tick;
       globalsDirty = true;
     },
-    setUpscaled(on: boolean, nearestFilter = false) {
-      const v = on ? 1 : 0;
-      if (hudGlobalsU32[3] !== v) {
-        hudGlobalsU32[3] = v;
-        globalsDirty = true;
-      }
-      if (nearestFilter !== useNearestHdSampler) {
-        useNearestHdSampler = nearestFilter;
-        bindGroup = makeBindGroup();
-      }
-    },
-    setHdAtlas(nextTex: GPUTexture, nextInfo: Float32Array<ArrayBuffer>) {
-      retiredBufs.push(hdInfoBuf);
-      hdAtlasTex = nextTex;
-      hdInfoBuf = device.createBuffer({
-        label: 'hud-hd-info',
-        size: Math.max(32, nextInfo.byteLength),
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-      });
-      device.queue.writeBuffer(hdInfoBuf, 0, nextInfo);
-      bindGroup = makeBindGroup();
-    },
-    setPbr(on: boolean, yawRad = 0, playerLight = 0.8, extraLight = 0, timeSec = 0) {
-      const v = on ? 1 : 0;
-      if (
-        hudGlobalsU32[4] === v &&
-        (!on || (hudGlobalsF32[5] === yawRad && hudGlobalsF32[6] === playerLight && hudGlobalsF32[7] === extraLight && hudGlobalsF32[8] === timeSec))
-      ) return;
-      hudGlobalsU32[4] = v;
-      hudGlobalsF32[5] = yawRad;
-      hudGlobalsF32[6] = playerLight;
-      hudGlobalsF32[7] = extraLight;
-      hudGlobalsF32[8] = timeSec;
-      globalsDirty = true;
-    },
-    setPbrAtlas(nrmTex: GPUTexture, ormTex: GPUTexture, emiTex: GPUTexture, nextInfo: Float32Array<ArrayBuffer>) {
-      retiredBufs.push(pbrInfoBuf);
-      pbrNrmTex = nrmTex;
-      pbrOrmTex = ormTex;
-      pbrEmiTex = emiTex;
-      pbrInfoBuf = device.createBuffer({
-        label: 'hud-pbr-info',
-        size: Math.max(32, nextInfo.byteLength),
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-      });
-      device.queue.writeBuffer(pbrInfoBuf, 0, nextInfo);
-      bindGroup = makeBindGroup();
-    },
-    setHolidayBanner(canvas: HTMLCanvasElement | null, nearestFilter = false) {
-      if (holidayBannerTex) {
-        retiredTextures.push(holidayBannerTex);
-        holidayBannerTex = null;
-        holidayBannerBindGroup = null;
-      }
-      if (!canvas || canvas.width <= 0 || canvas.height <= 0) return;
-      const tex = device.createTexture({
-        label: 'hud-holiday-banner-tex',
-        size: [canvas.width, canvas.height],
-        format: 'rgba8unorm',
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
-      });
-      device.queue.copyExternalImageToTexture({ source: canvas }, { texture: tex }, [canvas.width, canvas.height]);
-      holidayBannerTex = tex;
-      holidayBannerBindGroup = device.createBindGroup({
-        layout: bannerLayout,
-        entries: [
-          { binding: 0, resource: { buffer: bannerUniformBuf } },
-          { binding: 1, resource: tex.createView() },
-          { binding: 2, resource: nearestFilter ? hdNearestSampler : hdSampler },
-        ],
-      });
-    },
     beginFrame() {
       cursor = 0;
       while (retiredBufs.length > 0) retiredBufs.pop()!.destroy();
-      while (retiredTextures.length > 0) retiredTextures.pop()!.destroy();
+      packs?.releaseRetired();
     },
     draw(rp, quads, paletteRow) {
       if (quads.length === 0) return;
@@ -651,24 +465,10 @@ export function createHud2D(
 
       let run: Quad[] = [];
       for (const q of quads) {
-        if (q.name === HOLIDAY_BANNER_PATCH_NAME && holidayBannerBindGroup) {
+        if (!import.meta.LITE && packs?.isBanner(q)) {
           flushAtlasBatch(run);
           run = [];
-          const img = patchOf.get(q.name);
-          const w = q.w ?? img?.width ?? 256;
-          const h = q.h ?? img?.height ?? 58;
-          bannerUniformF32[0] = q.x;
-          bannerUniformF32[1] = q.y;
-          bannerUniformF32[2] = w;
-          bannerUniformF32[3] = h;
-          bannerUniformF32[4] = hudGlobalsF32[0];
-          bannerUniformF32[5] = hudGlobalsF32[1];
-          bannerUniformU32[6] = paletteRow & 0xff;
-          bannerUniformU32[7] = 0;
-          device.queue.writeBuffer(bannerUniformBuf, 0, bannerUniformScratch);
-          rp.setPipeline(bannerPipeline);
-          rp.setBindGroup(0, holidayBannerBindGroup);
-          rp.draw(6);
+          packs.drawBanner(rp, q, patchOf.get(q.name), paletteRow);
         } else {
           run.push(q);
         }

@@ -12,8 +12,12 @@ for (const b of generateTextureBundles()) {
   console.log(`  ${b.path.padEnd(44)} ${String(b.files).padStart(5)} tiles ${(b.bytes / 1048576).toFixed(2).padStart(7)} MB${b.written ? '' : '  (unchanged)'}`);
 }
 
+// The plain WebGPU page. `import.meta.LITE` compiles the optional extras (Render
+// Packs, PBR, touch, web settings UI, WAD loader, ...) out to keep this bundle
+// small; every other bundle ships them. See src/build-flags.d.ts.
 const opts = {
   entryPoints: ['src/main.ts'],
+  define: { 'import.meta.LITE': 'true' },
   bundle: true,
   format: 'esm',
   target: 'es2022',

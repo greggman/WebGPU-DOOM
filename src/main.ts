@@ -1,8 +1,12 @@
-// WebGPU entry point. Creates the WebGPU render backend and hands it to the
+// Plain WebGPU entry point (index.html -> dist/doom.js), built with `import.meta.LITE`
+// so it stays small: vanilla DOOM on the bundled shareware WAD, none of the extras
+// (see build-flags.d.ts). main-postprocess.ts is the full-featured WebGPU page.
+//
+// Creates the WebGPU render backend and hands it to the
 // shared game loop (game.ts). The WebGL2 entry (webgl2/main-webgl2.ts) is the
 // same setup with a different backend.
 
-import { loadInitialWad } from './wad-store.js';
+import { Wad } from './wad.js';
 import { runGame } from './game.js';
 import { createWebGPUBackend } from './webgpu/backend.js';
 import { isWebGPUUnavailable, showWebGPUFallback } from './webgpu-fallback.js';
@@ -10,9 +14,11 @@ import { isWebGPUUnavailable, showWebGPUFallback } from './webgpu-fallback.js';
 async function main(): Promise<void> {
   if (!navigator.gpu) throw new Error('WebGPU not available in this browser');
   const canvas = document.querySelector<HTMLCanvasElement>('#screen')!;
-  const { wad, info } = await loadInitialWad();
+  const res = await fetch('./doom1.wad');
+  if (!res.ok) throw new Error(`doom1.wad: ${res.status}`);
+  const wad = new Wad(await res.arrayBuffer());
   const renderer = await createWebGPUBackend(canvas, wad);
-  await runGame(canvas, wad, renderer, { wadInfo: info });
+  await runGame(canvas, wad, renderer);
 }
 
 main().catch((err) => {

@@ -22,8 +22,8 @@ import { WGSL_DOOM_SHADE_HELPERS } from './upscaled.js';
 import { WGSL_PBR_CORE_HELPERS } from './pbr.js';
 
 const commonHeader = (gb: boolean, withPbr: boolean): string => /* wgsl */ `
-${WGSL_DOOM_SHADE_HELPERS}
-${withPbr ? WGSL_PBR_CORE_HELPERS : ''}
+${import.meta.LITE ? '' : WGSL_DOOM_SHADE_HELPERS}
+${!import.meta.LITE && withPbr ? WGSL_PBR_CORE_HELPERS : ''}
 struct Globals {
   mvp         : mat4x4f,
   paletteRow  : u32,
@@ -47,10 +47,12 @@ struct Camera {
 @group(0) @binding(3) var atlas    : texture_2d_array<u32>;
 @group(0) @binding(4) var<storage, read> texInfo : array<vec4f>;  // xy = size, zw = anchor
 @group(0) @binding(5) var<uniform> cam : Camera;
+${import.meta.LITE ? '' : `
 @group(0) @binding(6) var hdAtlas   : texture_2d_array<f32>;
 @group(0) @binding(7) var hdSampler : sampler;
 @group(0) @binding(8) var<storage, read> hdInfo : array<HdEntry>;
-${withPbr ? `
+`}
+${!import.meta.LITE && withPbr ? `
 @group(0) @binding(9) var pbrNormalAtlas : texture_2d_array<f32>;
 @group(0) @binding(10) var pbrOrmAtlas    : texture_2d_array<f32>;
 @group(0) @binding(11) var pbrEmiAtlas    : texture_2d_array<f32>;
@@ -93,6 +95,7 @@ fn vs(in : VsIn) -> VsOut {
   // -leftoffset from the thing's centre. Bounded floor-clipping lift for
   // grounded actors/corpses is applied on CPU (computeSpriteLift in sprites.ts)
   // so missiles, explosions, blood, puffs and ceiling sprites are never shifted.
+  ${import.meta.LITE ? '' : `
   // Holiday sprites with tall hats/antlers/bows carry extra headroom above the
   // original top edge (hd.info.w / scaleX > size.y) while keeping feet locked!
   let hd = hdInfo[u32(in.layer)];
@@ -104,7 +107,8 @@ fn vs(in : VsIn) -> VsOut {
       extraTop = max(0.0, worldH - size.y);
     }
   }
-  let top    = in.pos.y + topOffset + extraTop;
+`}
+  let top    = in.pos.y + topOffset${import.meta.LITE ? '' : ' + extraTop'};
   let bottom = in.pos.y + topOffset - size.y;
   let left   = -leftOffset;
   let right  = left + size.x;
@@ -161,9 +165,10 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
     row = clamp(startMap - (j / 2), 0, 31);
   }
 
+  var rgb : vec3f;
+  ${import.meta.LITE ? '' : `
   let hd = hdInfo[in.layer];
   let useHd = g.useUpscaled != 0u && hd.info.x >= 0.0;
-  var rgb : vec3f;
   if (useHd) {
     let halfTexel = vec2f(0.5) / max(hd.info.zw, vec2f(1.0));
     let clampedUV = clamp(in.uv, halfTexel, vec2f(1.0) - halfTexel);
@@ -171,7 +176,7 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
     let hdTex = textureSampleGrad(hdAtlas, hdSampler, sampleUV, i32(hd.info.x), duvdx * hd.rect.zw, duvdy * hd.rect.zw);
     if (hdTex.a < 0.5) { discard; }
     rgb = applyDoomShade(hdTex.rgb, row, g.paletteRow);
-  } else {
+  } else `}{
     let size = texInfo[in.layer].xy;
     let texel = vec2i(clamp(in.uv * size, vec2f(0.0), size - vec2f(1.0)));
     let idx = textureLoad(atlas, texel, in.layer, 0);
@@ -257,6 +262,7 @@ const FUZZ_DARKEN = array<f32, 50>(${FUZZ_DARKEN.join(', ')});
 fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
   let duvdx = dpdx(in.uv);
   let duvdy = dpdy(in.uv);
+  ${import.meta.LITE ? '' : `
   let hd = hdInfo[in.layer];
   // Holiday Spectres have taller billboards than their WAD patch, so only they cut out
   // with the upscaled alpha; every other pack keeps the original WAD silhouette.
@@ -267,7 +273,7 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
     let sampleUV = hd.rect.xy + clampedUV * hd.rect.zw;
     let hdTex = textureSampleGrad(hdAtlas, hdSampler, sampleUV, i32(hd.info.x), duvdx * hd.rect.zw, duvdy * hd.rect.zw);
     if (hdTex.a < 0.5) { discard; }
-  } else {
+  } else `}{
     let size = texInfo[in.layer].xy;
     let texel = vec2i(clamp(in.uv * size, vec2f(0.0), size - vec2f(1.0)));
     let idx = textureLoad(atlas, texel, in.layer, 0);
@@ -293,6 +299,7 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
   let py = clamp(i32(in.clip.y) + dyPx, 0, texSize.y - 1);
   let bg = textureLoad(fuzzBg, vec2i(px, py), 0).rgb;
   var rgb = bg * fuzzDark[fuzzIdx];
+  ${import.meta.LITE ? '' : `
   if (g.holidayMode != 0u) {
     // Festive Spectre fuzz: subtle frosty silver/ruby/emerald holiday shimmer!
     let spark = f32((colHash ^ (vy * 2654435761u)) & 255u) / 255.0;
@@ -303,7 +310,7 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
     );
     rgb = clamp(rgb + tint * (0.20 + 0.22 * spark), vec3f(0.0), vec3f(1.0));
   }
-
+`}
   ${gb ? 'var o : FsOut; o.color = vec4f(rgb, 1.0); o.nd = vec4f(in.normal, in.viewDepth); o.mval = _meta; return o;' : 'return vec4f(rgb, 1.0);'}
 }
 `;
@@ -332,16 +339,18 @@ export function createBillboardPass(device: GPUDevice, format: GPUTextureFormat,
       { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'uint', viewDimension: '2d-array' } },
       { binding: 4, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
       { binding: 5, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-      { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
-      { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-      { binding: 8, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
-      { binding: 9, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
-      { binding: 10, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
-      { binding: 11, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
-      { binding: 12, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
-      { binding: 13, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-      { binding: 14, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-      { binding: 15, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      ...(import.meta.LITE ? [] : [
+        { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+        { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 8, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+        { binding: 9, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+        { binding: 10, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+        { binding: 11, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+        { binding: 12, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+        { binding: 13, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 14, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 15, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      ] satisfies GPUBindGroupLayoutEntry[]),
     ],
   });
 
@@ -391,7 +400,7 @@ export function createBillboardPass(device: GPUDevice, format: GPUTextureFormat,
 
   let pbrPipelineCached: GPURenderPipeline | null = null;
   const getPbrPipeline = (): GPURenderPipeline => {
-    if (!pbrPipelineCached) {
+    if (!import.meta.LITE && !pbrPipelineCached) {
       const pbrModule = device.createShaderModule({ label: 'doom-sprites-pbr', code: opaquePbrShader(gb) });
       pbrPipelineCached = device.createRenderPipeline({
         label: 'doom-sprites-pbr',
@@ -402,7 +411,7 @@ export function createBillboardPass(device: GPUDevice, format: GPUTextureFormat,
         depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
       });
     }
-    return pbrPipelineCached;
+    return pbrPipelineCached ?? pipeline; // the lite build has no PBR packs
   };
 
   const camera = device.createBuffer({

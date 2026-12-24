@@ -238,7 +238,7 @@ function buildGeoCache(wad: Wad, map: DoomMap, wallTex: Map<string, Texture>, su
     skyScratch: new Float32Array(1 << 14),
     surfaces: surfaceMeta ? classifySurfaces(map) : null,
     switches: surfaceMeta ? switchTextures(wallTex.keys()) : new Set(),
-    staticLights: extractStaticSectorLights(map, cells),
+    staticLights: import.meta.LITE ? [] : extractStaticSectorLights(map, cells),
     christmas: null,
   };
   geoCache.set(map, cache);
@@ -553,7 +553,8 @@ export function buildLevelGeometry(
     skyCount: sn / 3,
     textures, skyLayer, anims, staticLights,
     get christmas(): ChristmasLevelData {
-      return (cache.christmas ??= extractChristmasLevelData(map, cells));
+      if (!import.meta.LITE) cache.christmas ??= extractChristmasLevelData(map, cells);
+      return cache.christmas!; // never read in the lite build
     },
   };
 }

@@ -72,6 +72,7 @@ pref("media.gmp-provider.enabled", false);
 pref("media.gmp-gmpopenh264.enabled", false);
 pref("media.gmp-widevinecdm.enabled", false);
 pref("media.eme.enabled", false);
+pref("media.ffvpx.enabled", false);
 pref("dom.push.enabled", false);
 pref("browser.safebrowsing.malware.enabled", false);
 pref("browser.safebrowsing.phishing.enabled", false);

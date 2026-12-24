@@ -310,26 +310,36 @@ def analyze_traces(app_bundle: Path, trace_logs: list[Path]):
     fs_opened_raw = set()
     fs_opened_resolved = set()
 
+    def norm_objdir(path_str: str) -> str:
+        return re.sub(r"/obj-[^/]+/", "/OBJ/", path_str)
+
     for lp in trace_logs:
         if not lp.exists():
             continue
         with open(lp, errors="replace") as f:
             for line in f:
+                if "[fs-trace]\t" in line:
+                    # Handle interleaved dyld[...] / stderr output preceding [fs-trace]
+                    sub = line[line.find("[fs-trace]\t"):].rstrip("\r\n")
+                    parts = sub.split("\t")
+                    if len(parts) >= 4:
+                        p = parts[3]
+                        fs_opened_raw.add(p)
+                        rp = os.path.realpath(p)
+                        fs_opened_resolved.add(rp)
+                        fs_opened_resolved.add(norm_objdir(rp))
+                        if len(parts) >= 6 and parts[4] == "->":
+                            fs_opened_resolved.add(parts[5])
+                            fs_opened_resolved.add(norm_objdir(parts[5]))
                 if line.startswith("dyld["):
+                    # Strip any interleaved [fs-trace] suffix from dyld lines
+                    clean = line.split("[fs-trace]\t", 1)[0].strip()
                     # macOS dyld format: `dyld[12345]: <UUID> /path/to/lib.dylib` or `loaded: ...`
-                    m = re.search(r"(?:loaded:\s+)?(?:<[^>]+>\s+)?(/\S.+)$", line.strip())
+                    m = re.search(r"(?:loaded:\s+)?(?:<[^>]+>\s+)?(/\S.+)$", clean)
                     if m:
                         p = m.group(1).strip()
                         loaded_dyld.add(p)
                         loaded_dyld.add(os.path.realpath(p))
-                elif line.startswith("[fs-trace]\t"):
-                    parts = line.rstrip("\r\n").split("\t")
-                    if len(parts) >= 4:
-                        p = parts[3]
-                        fs_opened_raw.add(p)
-                        fs_opened_resolved.add(os.path.realpath(p))
-                        if len(parts) >= 6 and parts[4] == "->":
-                            fs_opened_resolved.add(parts[5])
 
     # Normalize matching across obj-webgpu-doom vs obj-webgpu-doom-cov by relative path inside Nightly.app
     def to_bundle_rel(path_str: str):
@@ -403,6 +413,7 @@ def analyze_traces(app_bundle: Path, trace_logs: list[Path]):
                 rel_in_app in opened_rel
                 or str(fpath) in fs_opened_raw
                 or str(real) in fs_opened_resolved
+                or norm_objdir(str(real)) in fs_opened_resolved
                 or (rel_in_app in loaded_rel)
             )
             # Note: symlinks inside Resources/lib*.dylib that resolve to the SAME file as MacOS/lib*.dylib

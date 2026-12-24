@@ -21,7 +21,11 @@ import os from 'node:os';
 import path from 'node:path';
 
 const GECKO_DIR = process.env.GECKO_DIR ?? path.join(os.homedir(), 'src', 'mozilla-firefox+firefox');
-const APP = path.join(GECKO_DIR, 'obj-webgpu-doom', 'dist', 'Nightly.app', 'Contents', 'MacOS', 'firefox');
+const appArgIdx = process.argv.indexOf('--app');
+const APP =
+  (appArgIdx >= 0 && process.argv[appArgIdx + 1]) ||
+  process.env.WEBGPU_DOOM_BIN ||
+  path.join(GECKO_DIR, 'obj-webgpu-doom', 'dist', 'Nightly.app', 'Contents', 'MacOS', 'firefox');
 const OUT_DIR = process.env.OUT_DIR ?? '/tmp/feat-native-porffor-gecko';
 const BIDI_PORT = Number(process.env.BIDI_PORT ?? 19460);
 

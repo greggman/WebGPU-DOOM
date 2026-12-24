@@ -2,7 +2,7 @@
 
 This directory holds the build tooling, pure-C ABI bridge headers, Porffor runtime shims, reproducible upstream patches, and `mozconfig` template for compiling **unchanged WebGPU-DOOM TypeScript (`src/doom-webgpu.ts`, via `native/doom/entry.ts` with zero WebGL2 code bundled)** ahead-of-time via **Porffor** to native C/ARM64 and statically linking it directly into **Gecko**'s native C++ DOM, WebGPU (Metal/wgpu), Event, Storage, and Web Audio subsystems under `about:webgpu-doom` (staged directly from the unified `index.html`) with **zero JavaScript engine execution** (`js_eval_count=0`).
 
-See [docs/native-porffor-gecko.md](../docs/native-porffor-gecko.md) for the complete user/developer guide, verification proof, and honest SpiderMonkey pruning & feature boundaries, [docs/native-porffor-gecko-plan.md](../docs/native-porffor-gecko-plan.md) for the Stage 1 architecture audit & C ABI deep dive, and [docs/gecko-coverage-pruning.md](../docs/gecko-coverage-pruning.md) for the Stage 1 coverage-guided Gecko binary pruning measurements & LLVM 23 clipping blueprint.
+See [docs/native-porffor-gecko.md](../docs/native-porffor-gecko.md) for the complete user/developer guide, verification proof, and honest SpiderMonkey pruning & feature boundaries, [docs/native-porffor-gecko-plan.md](../docs/native-porffor-gecko-plan.md) for the Stage 1 architecture audit & C ABI deep dive, and [docs/gecko-coverage-pruning.md](../docs/gecko-coverage-pruning.md) for the complete Stage 1 + Stage 2 coverage-guided Gecko binary pruning pipeline (**424 MiB → 62 MiB**, `-85.4%`).
 
 ## Layout
 
@@ -28,12 +28,15 @@ See [docs/native-porffor-gecko.md](../docs/native-porffor-gecko.md) for the comp
 | `gecko-patches/0003-dom-webgpu-doom-bridge.patch` | `dom/webgpu_doom/` Gecko C++ bridge statically linking `libwebgpu_doom_porf.a` into `XUL` | Verified (Stage 3) |
 | `mozconfig.coverage.template` | Cross-language LLVM IR PGO + `-disable-preinline` Gecko instrumentation config (`obj-webgpu-doom-cov`) | Verified (Coverage Stage 1) |
 | `scripts/build-gecko-coverage.sh` | Builds instrumented Gecko into `obj-webgpu-doom-cov` without touching baseline `obj-webgpu-doom` (`npm run build:native:cov`) | Verified (Coverage Stage 1) |
-| `scripts/run-coverage-suite.mjs` | Comprehensive 9-phase + warm + standalone native `about:webgpu-doom` runtime coverage driver (`npm run test:native:coverage`) | Verified (Coverage Stage 1) |
-| `scripts/trace-file-opens.c` | macOS `__DATA,__interpose` syscall file-open tracer (`libtrace_opens.dylib`) for `Contents/Resources/` access profiling | Verified (Coverage Stage 1) |
-| `scripts/collect-gecko-coverage.sh` | Runs full instrumented coverage suite, merges `.profraw`s across all processes, and runs analysis (`npm run native:coverage`) | Verified (Coverage Stage 1) |
-| `scripts/analyze-gecko-coverage.py` | Joins `merged.profdata`, Mach-O `XUL`/dylib symbol byte sizes, subsystem dirs, `dyld` logs, and `[fs-trace]` | Verified (Coverage Stage 1) |
-| `llvm-clip-pass/ClipUnusedFunctions.cpp` & `build-and-test.sh` | LLVM 23 New Pass Manager zero-coverage function clipping pass (`diag`/`trap`/`dryrun`) + ThinLTO/`--icf=all` C++/Rust PoC | Verified (Coverage Stage 1) |
-| `coverage/{coverage_manifest.json,safety_allowlist.txt,*_dylibs.txt}` | Compact machine-readable Stage 1 coverage summary & clipping allowlist | Verified (Coverage Stage 1) |
+| `scripts/run-coverage-suite.mjs` | Comprehensive 4-session (9-phase E1M1–E1M9 + warm + standalone + plain non-remote launch) native `about:webgpu-doom` runtime coverage driver (`npm run test:native:coverage`) | Verified (Coverage Stage 1–2) |
+| `scripts/trace-file-opens.c` | macOS `__DATA,__interpose` syscall file-open tracer (`libtrace_opens.dylib`) for `Contents/Resources/` access profiling | Verified (Coverage Stage 1–2) |
+| `scripts/collect-gecko-coverage.sh` | Runs full instrumented coverage suite, merges `.profraw`s across all processes, and runs analysis (`npm run native:coverage`) | Verified (Coverage Stage 1–2) |
+| `scripts/analyze-gecko-coverage.py` | Joins `merged.profdata`, Mach-O `XUL`/dylib symbol byte sizes, subsystem dirs, `dyld` logs, and `[fs-trace]` | Verified (Coverage Stage 1–2) |
+| `llvm-clip-pass/ClipUnusedFunctions.cpp` & `build-and-test.sh` | LLVM 23 New Pass Manager ThinLTO zero-coverage function clipping pass (`trap`, `diag`, `audit`, `dryrun`) with crate-scoped Rust v0 demangling & C++ thunk protection | Verified (Coverage Stage 1–2) |
+| `mozconfig.pruned.template` | Layer 1 pruned Gecko config (`obj-webgpu-doom-pruned`): 22 disabled subsystems, `--enable-release`, `-Oz` (C/C++ & Rust), cross-ThinLTO, `--icf=all`, `-dead_strip`, `strip -x` | Verified (Coverage Stage 2) |
+| `scripts/build-gecko-pruned.sh` | Single-command reproducible Stage 2 pruned build & minimal packaging pipeline (`npm run build:native:pruned`, supports `--mode trap\|diag\|audit\|layer1`, `--relink-only`) | Verified (Coverage Stage 2) |
+| `scripts/package-minimal-app.py` | Layer 3 self-contained `WebGPU-DOOM.app` packager: drops 0-load dylibs & duplicates, packs DEFLATE-9 `omni.ja` + `browser/omni.ja`, zero symlinks, isolated `MOZ_APP_DATA`, ad-hoc codesign | Verified (Coverage Stage 2) |
+| `coverage/{coverage_manifest.json,safety_allowlist.txt,accessed_resources.txt,audit_executed_symbols.txt,*_dylibs.txt}` | Compact machine-readable coverage manifest, runtime resource allowlist, `-Oz`/plain-launch audit keep-list, and clipping safety allowlist | Verified (Coverage Stage 1–2) |
 
 ## Expected External Upstream Checkouts
 
@@ -71,4 +74,25 @@ Build and verify the minimal Stage 2 WebGPU triangle target:
 ```sh
 npm run build:native:triangle
 node native/scripts/verify-gecko-triangle.mjs
+```
+
+### Coverage-Guided Pruned Build (`424 MiB → 62 MiB`, `-85.4%`)
+
+Build and launch the self-contained, coverage-pruned **62 MiB (`61.61 MiB` real bytes, 65 files, 0 symlinks)** `WebGPU-DOOM.app` in its own objdir (`obj-webgpu-doom-pruned`, keeping the 424 MiB baseline `obj-webgpu-doom` untouched):
+
+```sh
+# 1. (First time) Build instrumented Gecko & collect cross-language LLVM IR PGO coverage + traces
+npm run build:native:cov
+npm run native:coverage
+
+# 2. Build the coverage-pruned self-contained WebGPU-DOOM.app (Layers 1 + 2 + 3)
+npm run build:native:pruned
+
+# 3. Launch directly at about:webgpu-doom (or double-click WebGPU-DOOM.app in Finder)
+npm run start:native:pruned
+open ~/src/mozilla-firefox+firefox/obj-webgpu-doom-pruned/dist/WebGPU-DOOM.app
+
+# 4. Run full verification against the pruned app
+node native/scripts/verify-gecko-doom.mjs --app ~/src/mozilla-firefox+firefox/obj-webgpu-doom-pruned/dist/WebGPU-DOOM.app/Contents/MacOS/firefox
+node native/scripts/run-coverage-suite.mjs --app ~/src/mozilla-firefox+firefox/obj-webgpu-doom-pruned/dist/WebGPU-DOOM.app/Contents/MacOS/firefox --include-standalone
 ```

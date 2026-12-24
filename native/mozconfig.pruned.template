@@ -1,0 +1,75 @@
+# Pruned & Coverage-Clipped mozconfig template for Native Porffor + Gecko (Stage 2)
+# Builds into a SEPARATE objdir (`obj-webgpu-doom-pruned`) so the untouched
+# working baseline (`obj-webgpu-doom`, 424 MiB) stays intact for A/B comparison.
+#
+# Combines:
+#   Layer 1: Compile-time subsystem pruning, --enable-release, -Oz (C/C++ + Rust),
+#            cross-language ThinLTO (--enable-lto=thin,cross), --enable-icf +
+#            -Wl,--icf=all -Wl,-dead_strip -Wl,-dead_strip_dylibs, and strip -x.
+#   Layer 2: Link-time LLVM 23 coverage-guided zero-coverage function clipping
+#            inside ld64.lld (-Wl,--load-pass-plugin=...libClipUnusedFunctions.dylib).
+#            When GECKO_CLIP_ZERO_LIST is unset, the plugin is a 0ms no-op (giving
+#            an exact Layer-1 baseline); setting GECKO_CLIP_ZERO_LIST +
+#            GECKO_CLIP_MODE=diag|trap clips both C/C++ and Rust bitcode in ~60s relinks!
+#
+# Usage:
+#   ./native/scripts/build-gecko-pruned.sh
+
+mk_add_options MOZ_OBJDIR=@TOPSRCDIR@/obj-webgpu-doom-pruned
+
+# Desktop Gecko shell (required for Cocoa NSWindow, WebRender, and GPU process / WebGPU IPC)
+ac_add_options --enable-application=browser
+
+# Release-mode codegen: disables diagnostic asserts, enables -ffunction-sections /
+# -fdata-sections / -Wl,-dead_strip / Rust LTO & codegen-units=1
+ac_add_options --enable-release
+ac_add_options --enable-optimize="-Oz"
+ac_add_options --disable-debug
+ac_add_options --disable-debug-symbols
+ac_add_options --disable-tests
+
+# SpiderMonkey JIT & CTypes compile-time pruning (JS_CODEGEN_NONE=1)
+ac_add_options --disable-jit
+ac_add_options --disable-ctypes
+
+# Layer 1 compile-time subsystem disables (all proven 0-usage by Stage 1 coverage)
+ac_add_options --disable-crashreporter
+ac_add_options --disable-updater
+ac_add_options --disable-update-agent
+ac_add_options --disable-webspeech
+ac_add_options --disable-jxl
+ac_add_options --disable-eme
+ac_add_options --disable-webrtc
+ac_add_options --disable-parental-controls
+ac_add_options --disable-accessibility
+ac_add_options --disable-necko-wifi
+ac_add_options --disable-negotiateauth
+ac_add_options --disable-pref-extensions
+ac_add_options --disable-system-policies
+ac_add_options --disable-system-preferences
+ac_add_options --disable-system-extension-dirs
+ac_add_options --disable-profile-pkcs11-modules
+ac_add_options --disable-zipwriter
+ac_add_options --disable-proxy-direct-failover
+ac_add_options --disable-real-time-tracing
+ac_add_options --without-onnx-runtime
+ac_add_options --without-wasm-sandboxed-libraries
+
+# Cross-language ThinLTO (C/C++ + Rust), Identical Code Folding, and Stripping
+ac_add_options --enable-linker=lld
+ac_add_options --enable-lto=thin,cross
+ac_add_options --enable-icf
+ac_add_options --enable-strip
+ac_add_options --enable-install-strip
+
+# Rust size optimization + Mach-O local-symbol stripping
+export RUSTC_OPT_LEVEL=z
+export STRIP_FLAGS="-x"
+
+# Linker dead-strip + aggressive ICF (folds all trapped functions to 1 4-byte addr!)
+# + optional LLVM 23 coverage clipping pass plugin (active only when GECKO_CLIP_ZERO_LIST is set)
+export LDFLAGS="-Wl,--icf=all -Wl,-dead_strip -Wl,-dead_strip_dylibs -Wl,--load-pass-plugin=${GECKO_CLIP_PLUGIN:-/tmp/gecko-cov/clip-pass/libClipUnusedFunctions.dylib}"
+
+# macOS SDK >= 27.2 + bootstrapped sccache
+ac_add_options --with-macos-sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX27.2.sdk
+ac_add_options --with-ccache=/Users/peaj/.mozbuild/sccache/sccache

@@ -250,11 +250,16 @@ npm run build:native
 # Launch native Gecko WebGPU-DOOM directly at about:webgpu-doom (or double-click Nightly.app)
 npm run start:native
 
+# Collect cross-language LLVM IR PGO runtime coverage & build the pruned 62 MiB WebGPU-DOOM.app (-85.4% from 424 MiB)
+npm run native:coverage
+npm run build:native:pruned
+npm run start:native:pruned
+
 # Or build the minimal WebGPU triangle PoC target
 npm run build:native:triangle
 ```
 
-See [docs/native-porffor-gecko.md](docs/native-porffor-gecko.md) and [native/README.md](native/README.md) for architecture details, reproducible Gecko & Porffor patches, verification harnesses (`verify-gecko-doom.mjs` / `verify-gecko-triangle.mjs`), and the SpiderMonkey pruning boundary.
+See [docs/native-porffor-gecko.md](docs/native-porffor-gecko.md), [docs/gecko-coverage-pruning.md](docs/gecko-coverage-pruning.md), and [native/README.md](native/README.md) for architecture details, reproducible Gecko & Porffor patches, coverage-guided LLVM ThinLTO pruning (**424 MiB → 62 MiB**), verification harnesses, and the SpiderMonkey pruning boundary.
 
 # [LICENSE](LICENSE.md)
 

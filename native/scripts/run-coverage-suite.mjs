@@ -939,6 +939,7 @@ async function main() {
   //            00-webgpu-doom.js homepage startup path with clean browser.close!
   // =========================================================================
   const extraLogPaths = [];
+  let plainStandaloneOk = true;
   if (opts.includeStandalone) {
     const appData = path.join(opts.outDir, 'standalone-app-data');
     const cacheData = path.join(opts.outDir, 'standalone-cache');
@@ -971,6 +972,74 @@ async function main() {
         }
       }
     }
+
+    // =========================================================================
+    // SESSION 4: Plain Non-Remote Standalone Launch (NO --remote-debugging-port!)
+    //            Exercises the exact macOS Finder double-click / `open` path where
+    //            RemoteAgent/WebDriver is inactive (standard interactive browser
+    //            startup, focus, and window chrome without automation hooks).
+    // =========================================================================
+    const plainAppData = path.join(opts.outDir, 'plain-app-data');
+    const plainCacheData = path.join(opts.outDir, 'plain-cache');
+    fs.rmSync(plainAppData, { recursive: true, force: true });
+    fs.rmSync(plainCacheData, { recursive: true, force: true });
+    fs.mkdirSync(plainAppData, { recursive: true });
+    fs.mkdirSync(plainCacheData, { recursive: true });
+    for (const kind of ['cold', 'warm']) {
+      const plog = path.join(opts.outDir, `plain-${kind}.log`);
+      extraLogPaths.push(plog);
+      phase(`Session 4 (${kind}): Plain non-remote launch (NO --remote-debugging-port, exact double-click path)`);
+      const outFd = fs.openSync(plog, 'w');
+      const child = spawn(opts.app, [], {
+        env: {
+          ...process.env,
+          ...envExtra,
+          MOZ_APP_DATA: plainAppData,
+          MOZ_LOCAL_APP_DATA: plainCacheData,
+          MOZ_NO_REMOTE: '1',
+        },
+        stdio: ['ignore', outFd, outFd],
+      });
+      let exited = false;
+      let exitInfo = null;
+      const exitP = new Promise((resolve) => {
+        child.once('exit', (code, signal) => {
+          exited = true;
+          exitInfo = { code, signal };
+          resolve(exitInfo);
+        });
+      });
+      // Poll log for 60+ submitted WebGPU frames (up to 25s)
+      const deadline = Date.now() + 25_000;
+      let rendered60 = false;
+      while (Date.now() < deadline && !exited) {
+        const txt = fs.readFileSync(plog, 'utf8');
+        if (txt.includes('Queue::Submit frame #60')) {
+          rendered60 = true;
+          break;
+        }
+        await sleep(250);
+      }
+      if (!exited && rendered60) {
+        // Stay alive a bit longer to exercise idle timers & attract melt wipe
+        await sleep(1500);
+      }
+      if (!exited) {
+        child.kill('SIGTERM');
+        await Promise.race([exitP, sleep(10_000)]);
+        if (!exited) {
+          child.kill('SIGKILL');
+          await Promise.race([exitP, sleep(2000)]);
+        }
+      }
+      fs.closeSync(outFd);
+      const txt = fs.readFileSync(plog, 'utf8');
+      const okThis = rendered60 && !txt.includes('[CLIP-TRAP]') && (exitInfo?.code === 0 || exitInfo?.signal === 'SIGTERM');
+      if (!okThis) {
+        plainStandaloneOk = false;
+        console.error(`[coverage-suite] Plain non-remote ${kind} FAILED: rendered60=${rendered60} exit=${JSON.stringify(exitInfo)}`);
+      }
+    }
   }
 
   // =========================================================================
@@ -997,6 +1066,7 @@ async function main() {
     ['ENDOOM 80x25 VGA DOM overlay rendered & dismissed', endoomLocated],
     ['Session 1 clean graceful shutdown (code=0, TeardownBridgeForDocument)', exit1?.code === 0 && log1.includes('TeardownBridgeForDocument')],
     ['Session 2 warm-profile restart rendered 60+ frames & shut down cleanly', exit2?.code === 0 && log2.includes('Queue::Submit frame #60') && log2.includes('TeardownBridgeForDocument')],
+    ...(opts.includeStandalone ? [['Session 4 plain non-remote standalone launch (cold & warm, no --remote-debugging-port) rendered 60+ frames cleanly', plainStandaloneOk]] : []),
   ];
 
   const failures = [];

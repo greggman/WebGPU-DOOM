@@ -1,23 +1,37 @@
-# Gecko Coverage-Guided Binary Pruning (Stage 1 Report & Stage 2 Blueprint)
+# Gecko Coverage-Guided Binary Pruning (Stage 1 + Stage 2 Report)
 
-This document records the complete **Stage 1** instrumentation, multi-process runtime coverage collection, byte-cost profiling, and verified LLVM 23 clipping proof for shrinking the native Porffor + Gecko `about:webgpu-doom` macOS ARM64 app (`Nightly.app`, **424 MiB** baseline) down toward the smallest self-contained runtime footprint.
+This document records the complete **Stage 1** instrumentation & runtime coverage profiling and **Stage 2** build-time subsystem pruning, LLVM 23 ThinLTO zero-coverage function clipping, and minimal self-contained packaging that shrank the native Porffor + Gecko `about:webgpu-doom` macOS ARM64 app from **424 MiB (`404.22 MiB` real bytes, 8,479 files)** down to **62 MiB (`61.61 MiB` real bytes, 65 files, 0 symlinks — an 85.4% / 6.8× reduction)** with **zero traps hit**, **zero crashes**, and **`js_eval_count = 0`** across every verification suite and LaunchServices double-click test.
 
 ---
 
 ## Executive Summary
 
-Running our expanded 9-phase + warm + standalone native `about:webgpu-doom` coverage suite against a cross-language instrumented Gecko build (`obj-webgpu-doom-cov`, Clang 23.1.8 + `rustc 1.100.1` LLVM IR PGO with `-disable-preinline`) captured **236 non-empty `.profraw` profiles across 36 distinct processes** (parent, content, GPU, utility, cold/warm, and standalone launch) with **0 `LLVM Profile Error` lines**, **0 JS evaluations**, and full runtime `DYLD_PRINT_LIBRARIES=1` + syscall file-open (`open`/`openat`/`fopen`/`dlopen`) tracing.
+1. **Stage 1 (Instrumentation & Coverage Collection)**: Running our expanded multi-session native `about:webgpu-doom` coverage suite against a cross-language instrumented Gecko build (`obj-webgpu-doom-cov`, Clang 23.1.8 + `rustc 1.100.1` LLVM IR PGO with `-disable-preinline`) captured **236 non-empty `.profraw` profiles across 36 distinct processes** (parent, content, GPU, utility, cold/warm, and standalone launches) with **0 `LLVM Profile Error` lines**, **0 JS evaluations**, and full runtime `DYLD_PRINT_LIBRARIES=1` + syscall file-open (`open`/`openat`/`fopen`/`dlopen`) tracing.
+2. **Stage 2 (3-Layer Pruning & Packaging into `WebGPU-DOOM.app`)**: Combining build-time subsystem pruning (`mozconfig.pruned.template`), link-time LLVM 23 ThinLTO coverage-guided function clipping (`ClipUnusedFunctions.cpp` inside `ld64.lld --icf=all -dead_strip`), and runtime-traced resource/dylib packaging (`package-minimal-app.py`) reduced the standalone app bundle to **62 MiB (`du -shL`) / 61.61 MiB (`64,598,983 B`)** — including the embedded **4.00 MiB `doom1.wad`** and **~3.3 MiB native Porffor DOOM**!
 
-| Dimension | Baseline (`obj-webgpu-doom`) | Executed / Used at Runtime | Confirmed 0-Coverage / Unused | Share Removable |
+| Stage / Variant | `du -shL` (Disk) | Exact Real Bytes | Files (Symlinks) | `XUL` Size | `XUL` `__text` | `Contents/Resources` | Delta vs Baseline |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Baseline** (`obj-webgpu-doom/dist/Nightly.app`, untouched) | **424 MiB** | **404.22 MiB** (`423,852,989 B`) | 8,479 (8,125) | 215.62 MiB | 114.41 MiB | 149.60 MiB (169M disk) | — |
+| **Layer 3 + `strip -x` alone** (baseline code, minimal pack) | 182 MiB | 181.39 MiB (`190,197,271 B`) | 65 (0) | 159.05 MiB | 114.41 MiB | 10.02 MiB | **-57.1%** disk (`-55.1%` bytes) |
+| **Layer 1 + Layer 3** (`mozconfig.pruned` `-Oz` + cross-ThinLTO, unclipped) | 117 MiB | 116.61 MiB (`122,270,111 B`) | 65 (0) | 98.95 MiB | 55.28 MiB | 10.02 MiB | **-72.4%** disk (`-71.2%` bytes) |
+| **Final `WebGPU-DOOM.app` (Layers 1 + 2 + 3)** | **62 MiB** | **61.61 MiB** (`64,598,983 B`) | **65 (0)** | **48.84 MiB** | **22.25 MiB** | **10.02 MiB** | **-85.4%** disk (**-84.8%** bytes, **6.8× smaller**) |
+| *Reference: Headless Chocolate Doom (`doom-native-capture`)* | *678 KiB* | *678 KiB (+ 4.00 MiB `doom1.wad` = 4.66 MiB)* | *1 (+1 WAD)* | *—* | *—* | *—* | *Pure C/no HTML/CSS/WebGPU* |
+
+### Stage 1 Empirical Profiling vs. Stage 2 Realized Savings
+
+| Dimension | Baseline (`obj-webgpu-doom`) | Stage 1 Executed / Used | Stage 1 Confirmed 0-Cov / Unused | Stage 2 Final Measured |
 | --- | ---: | ---: | ---: | ---: |
-| **Total `Nightly.app` bundle (`du -shL`)** | **424 MiB** | — | — | **~82–87% projected** (→ ~55–75 MiB) |
-| **Profiled LLVM functions (C/C++ + Rust)** | 1,976,645 | 483,327 (24.5%) | **1,493,318** (1,493,137 clippable) | **75.5%** |
-| **`XUL` Mach-O `__TEXT,__text`** | 114.41 MiB (381,745 syms) | 28.27 MiB (87,563 syms) | **82.22 MiB** (286,266 syms) | **71.9%** (+3.92 MiB unprofiled asm/Porffor) |
-| **`XUL` Mach-O `__LINKEDIT` (unstripped)** | 57.80 MiB | — | **~52 MiB** via `strip -x` | **~90%** |
-| **`Contents/MacOS` non-`XUL` binaries/dylibs** | 39.21 MiB (22 entries) | 5.75 MiB active | **22.70 MiB** 0-load + **10.76 MiB** 99.8%-dead codecs | **85.3%** |
-| **`Contents/Resources` real files** | 149.60 MiB (8,438 files) | 29.57 MiB (1,315 files, incl. 4 MiB `doom1.wad`) | **120.02 MiB** (7,123 files, incl. **37.13 MiB** dup dylibs) | **80.2%** (→ ~10–12 MiB packed in `omni.ja`) |
+| **Total app bundle (`du -shL`)** | **424 MiB** (`404.22 MiB` real) | — | — | **62 MiB** (`61.61 MiB` real, **-85.4%**) |
+| **ThinLTO functions clipped (Layer 2)** | 432,410 (2,721 bitcode modules) | 72,252 exec + 145,717 allow + 10,584 unprof | **203,857 directly clipped (47.1%)** | Folded onto **1× 4-byte `brk #0x1`** (`--icf=all`) |
+| **`XUL` Mach-O `__TEXT,__text`** | 114.41 MiB | 28.27 MiB (+3.92 MiB asm/Porffor) | 82.22 MiB (71.9%) | **22.25 MiB (-80.6%)** (incl. ~3.3 MiB Porffor DOOM) |
+| **`XUL` Mach-O `__TEXT,__const` + `__cstring`** | 34.49 MiB | — | Cascade-dead rodata/strings | **21.36 MiB (-38.1%)** (`-13.13 MiB` dead-stripped) |
+| **`XUL` Mach-O `__DATA_CONST` + `__DATA`** | 8.34 MiB | — | Dead vtables/tables | **4.53 MiB (-45.7%)** |
+| **`XUL` Mach-O `__LINKEDIT`** | 57.80 MiB (unstripped) | — | ~52+ MiB local symtabs | **0.50 MiB (-99.1%)** |
+| **`libgkcodecs.dylib`** | 7.79 MiB | 1 exec / 6,148 0-cov (99.98% dead) | 7.72+ MiB | **0.07 MiB (-99.1%, 75,376 B)** |
+| **`Contents/MacOS` non-`XUL` binaries/dylibs** | 39.21 MiB (22 entries) | 5.75 MiB active | 22.70 MiB 0-load + 10.76 MiB codecs | **2.67 MiB (-93.2%, 9 entries)** |
+| **`Contents/Resources` real files** | 149.60 MiB (8,438 files) | 32.12 MiB (1,325 files, incl. 4 MiB WAD) | 117.48 MiB unused/dup dylibs | **10.02 MiB (-93.3%)** (`omni.ja` `5.91 MiB` + `browser/omni.ja` `2.66 MiB`) |
 
-In addition, we implemented and verified an **LLVM 23 New Pass Manager clipping plugin** ([native/llvm-clip-pass/ClipUnusedFunctions.cpp](../native/llvm-clip-pass/ClipUnusedFunctions.cpp)) that loads directly into `ld64.lld` during ThinLTO (`-Wl,--load-pass-plugin=...`). On a mixed C++ (virtual methods + globals + 166 KiB rodata/strings) + Rust PoC target, clipping zero-coverage bodies to 4-byte traps combined with `--icf=all -dead_strip` + `strip -x` folded **62 dead functions down to 1 single 4-byte address**, eliminated **100% of dead `__const` and 99.97% of dead `__cstring`**, and shrank the stripped ARM64 binary by **81.7%** (`202,720 B → 37,088 B`).
+> **Why baseline `du -shL` is 424 MiB while real file bytes are 404.22 MiB:** Baseline `obj-webgpu-doom/dist/Nightly.app` consists of 8,479 loose unpacked files & symlinks, incurring ~20 MiB of APFS 4 KiB allocation-block slack. Packing the surviving resources into 65 self-contained files (`omni.ja` + `browser/omni.ja`, zero symlinks) eliminates the filesystem block overhead too (`61.61 MiB` real bytes = `62 MiB` on disk).
 
 ---
 
@@ -251,135 +265,130 @@ Tested on a mixed **C++20** (virtual class hierarchy with live & dead methods + 
 
 ---
 
-## 8. Actionable Stage 2 Pruning Blueprint (Card #67)
+## 8. Stage 2 Implementation & Verified Results (`424 MiB → 62 MiB`)
 
-Stage 2 builds a dedicated pruned objdir (`~/src/mozilla-firefox+firefox/obj-webgpu-doom-pruned`, keeping `obj-webgpu-doom` untouched for A/B comparison) and packages a clean, self-contained macOS `.app` bundle via three composable layers:
+Stage 2 built a dedicated pruned objdir (`~/src/mozilla-firefox+firefox/obj-webgpu-doom-pruned`, keeping `obj-webgpu-doom` untouched at 424 MiB for exact A/B comparison) and packaged a clean, double-clickable, self-contained **`WebGPU-DOOM.app`** across three composable layers.
 
-### Layer 1: `mozconfig.pruned` Compile-Time Subsystem Pruning & Size Optimization
+### 8.1 Layer 1: Build-Time Subsystem Pruning (`native/mozconfig.pruned.template`)
 
-Combine all existing Stage 3 disables with verified additional Gecko configure flags:
+- **22 disabled Gecko subsystems**: `--disable-jit`, `--disable-webrtc`, `--disable-jxl`, `--disable-webspeech`, `--disable-accessibility`, `--disable-parental-controls`, `--disable-necko-wifi`, `--disable-crashreporter`, `--disable-updater`, `--disable-eme`, `--disable-ctypes`, `--disable-negotiateauth`, `--disable-pref-extensions`, `--disable-printing`, `--disable-av1`, `--disable-geckodriver`, `--disable-default-browser-agent`, `--disable-webspeechtestbackend`, `--disable-tests`, `--disable-debug`, `--disable-debug-symbols`, `--without-onnx-runtime`, `--without-wasm-sandboxed-libraries`. *(Note: `--disable-backgroundtasks` was omitted because upstream Firefox `dom/quota/ActorsParent.cpp:142` lacks an `#ifdef` guard for `nsIBackgroundTasksRunner.h`.)*
+- **`--enable-release` + `-Oz` + Cross-Language ThinLTO**: Enabling `--enable-release` was essential (without it, Gecko sets `developer_options=True`, forcing `-Clto=off` on Rust and disabling `-Wl,-dead_strip`). Combined with `--enable-optimize="-Oz"`, `RUSTC_OPT_LEVEL=z`, `--enable-lto=thin,cross`, `--enable-icf`, `STRIP_FLAGS="-x"`, and `LDFLAGS="-Wl,--icf=all -Wl,-dead_strip -Wl,-dead_strip_dylibs -Wl,--load-pass-plugin=..."`, Layer 1 alone cut `XUL` from **215.62 MiB → 98.95 MiB** (`__text` **114.41 → 55.28 MiB**) and the packaged app from **182 MiB → 117 MiB** (`116.61 MiB` real bytes). Full clean build took `9m 44s`; subsequent Layer 2 ThinLTO relinks via `--relink-only` take only **`~65 seconds`**.
 
-```sh
-mk_add_options MOZ_OBJDIR=@TOPSRCDIR@/obj-webgpu-doom-pruned
+### 8.2 Layer 2: Coverage-Guided LLVM 23 ThinLTO Function Clipping (`ClipUnusedFunctions.cpp`)
 
-# Existing verified disables from native/mozconfig.template:
-ac_add_options --disable-jit
-ac_add_options --disable-webrtc
-ac_add_options --disable-jxl
-ac_add_options --disable-webspeech
-ac_add_options --disable-accessibility
-ac_add_options --disable-parental-controls
-ac_add_options --disable-necko-wifi
-ac_add_options --disable-crashreporter
-ac_add_options --disable-updater
-ac_add_options --disable-tests
-ac_add_options --disable-debug
-ac_add_options --disable-debug-symbols
+Upgrades added to [native/llvm-clip-pass/ClipUnusedFunctions.cpp](../native/llvm-clip-pass/ClipUnusedFunctions.cpp) for full-scale Gecko ThinLTO clipping:
+1. **Linkage, visibility & COMDAT preservation**: `llvm::Function::deleteBody()` resets `internal`/`linkonce_odr` functions to `ExternalLinkage`; saving and restoring linkage, visibility, and COMDAT fixed duplicate-symbol errors in secondary dylibs (`libgkcodecs.dylib`).
+2. **Crate-scoped Rust v0 demangling**: Cargo crate disambiguators (`Cs<hash>_`) shift between Stage 1's `-O2` coverage build and Stage 2's `-Oz` release build. Indexing zero/executed Rust symbols by `<instantiating_crate>|<llvm::rustDemangle()>` clips Rust functions accurately across hash shifts while never mis-clipping cross-crate MIR-inlined stdlib (`core`/`alloc`/`std`) helpers.
+3. **ThinLTO `.llvm.<digits>` suffix stripping + C++ thunk protection**: Automatically normalizes ThinLTO promoted-local names and preserves `_ZTh[n]<N>_` non-virtual multiple-inheritance thunks whenever their underlying target method executed.
+4. **Two-phase optimizer pipeline**: Runs at `OptimizerEarly` (pre-inlining, so clipped functions are never inlined into live callers) and follows with `GlobalDCEPass` at `OptimizerLast`, letting `ld64.lld --icf=all -dead_strip` fold every clipped function onto **one single 4-byte ARM64 `brk #0x1`** while cascade-deleting dead stdlib/container instantiations, string literals, lookup tables, and vtables.
+5. **Iterative zero-trap hardening (`audit` → `diag` → `trap`)**:
+   - **Non-fatal `GECKO_CLIP_MODE=audit`**: Emits a once-per-process `[CLIP-AUDIT] <sym>` notice without crashing, harvesting **1,195** runtime edge symbols (`native/coverage/audit_executed_symbols.txt`) introduced by `-Oz` outlining, compressed `omni.ja` (`nsZipArchive`/`zlib`/`expat`), real macOS LaunchServices / plain non-remote launches (e.g., `WindowActivatedEv`, `nsRemoteService`, `CFMessagePort`, `SIGTERM` teardown), and real-world edge cases discovered during verification:
+     - **Physical OS mouse/keyboard IPC forwarding** (`BrowserParent::SendRealMouseEvent`, `IPC::ParamTraits<WidgetMouseEvent>`, `BrowserChild::RecvRealMouseEnterExitWidgetEvent`, `CoalescedMouseData`, `APZCCallbackHelper`) — bypassed by WebDriver BiDi synthetic events, caught immediately on real `open -n` testing!
+     - **UTC midnight timezone date rollover** (`chrono::naive::date::NaiveDate::{pred_opt,succ_opt}`) — only executes when local calendar date differs from UTC calendar date (e.g., after 4:00 PM PST), allowlisted via `6chrono` / `PR_ExplodeTime` so the binary runs cleanly on every date/timezone!
+     - **Graceful ESM rejection & deferred shutdown timers** (`ModuleLoaderBase::OnFetchFailed`, `DelayedRunnable` + `RegisterShutdownTask`, `IdleTimeGCTaskRunnable`, nested `_ZZNSt3__1` lambdas).
+   - **Fatal `GECKO_CLIP_MODE=diag`**: Verified **0 `[CLIP-TRAP]` firings** across `verify-gecko-doom.mjs` and the full multi-session `run-coverage-suite.mjs`.
+   - **Expanded Session 4 test coverage**: Added **Session 4 (Plain Non-Remote Cold & Warm Launch — no `--remote-debugging-port`)** to [native/scripts/run-coverage-suite.mjs](../native/scripts/run-coverage-suite.mjs), plus hardened [native/coverage/safety_allowlist.txt](../native/coverage/safety_allowlist.txt) (137 entries).
 
-# Additional Stage 2 compile-time subsystem disables (all verified in toolkit/moz.configure):
-ac_add_options --without-onnx-runtime
-ac_add_options --disable-eme
-ac_add_options --disable-ctypes
-ac_add_options --without-wasm-sandboxed-libraries
-ac_add_options --disable-negotiateauth
-ac_add_options --disable-pref-extensions
-ac_add_options --disable-update-agent
-# Also evaluate --disable-printing / --disable-av1 / --disable-webspeech-test-backend if supported in this rev.
+#### Layer 2 Final Measured Impact (2,721 ThinLTO Bitcode Modules)
 
-# Size-focused optimization + Cross-language ThinLTO + Stripping:
-ac_add_options --enable-optimize="-Oz"
-ac_add_options --enable-lto=thin,cross
-ac_add_options --enable-strip
-ac_add_options --enable-install-strip
+- **Functions directly clipped**: **203,857 / 432,410 (47.1%)** (`183,335 / 362,131` [**50.6%**] C/C++ across 2,343 modules + `20,522 / 70,279` [**29.2%**] Rust across 378 modules); preserved `72,252` executed, `145,717` allowlisted (dead ones still cascade-deleted by `GlobalDCE`/`-dead_strip`), and `10,584` unprofiled.
+- **Layer 2 byte reduction (beyond Layer 1 + Layer 3)**: Shrank `WebGPU-DOOM.app` from **117 MiB → 62 MiB** (`116.61 MiB → 61.61 MiB`, **`-55.00 MiB` / `-47.2%`** on top of Layer 1+3 alone!):
+  - `XUL` file size: **98.95 MiB → 48.84 MiB** (**`-50.11 MiB` / `-50.6%`** from Layer 2; **`-77.3%`** vs 215.62 MiB baseline!)
+  - `libgkcodecs.dylib`: **4.39 MiB → 0.07 MiB** (`75,376 B`, **`-99.1%`** vs 7.79 MiB baseline!)
+  - `libnss3.dylib`: **3.02 MiB → 1.39 MiB** (`-54.0%`), `libmozglue.dylib`: **0.71 → 0.22 MiB** (`-69.0%`), `liblgpllibs.dylib`: **0.21 → 0.07 MiB** (`-66.7%`).
 
-# Linker GC & Identical Code Folding:
-export LDFLAGS="-Wl,-dead_strip -Wl,-dead_strip_dylibs -Wl,--icf=all"
-```
+#### Exact `XUL` Mach-O Section Breakdown Across All Layers
 
-*Note on `RUSTFLAGS`*: For Rust crates under `--enable-lto=thin,cross`, pass `-C opt-level=z` (and test `-C panic=abort` compatibility with Gecko's Rust config). Keep `libwebgpu_doom_porf.a` compiled at `-O2` (or `-Os`) so DOOM frame times stay locked at 60+ fps.
+| Variant | `XUL` File | `__TEXT,__text` | `__TEXT,__const` | `__TEXT,__cstring` | `__DATA_CONST` | `__DATA` | `__LINKEDIT` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Baseline (`Nightly.app`)** | 215.62 MiB | 114.41 MiB | 30.36 MiB | 4.13 MiB | 5.84 MiB | 2.50 MiB | 57.80 MiB |
+| **Layer 3 + `strip -x` alone** | 159.05 MiB | 114.41 MiB | 30.36 MiB | 4.13 MiB | 5.84 MiB | 2.50 MiB | 1.25 MiB |
+| **Layer 1 + Layer 3 (unclipped)** | 98.95 MiB | 55.28 MiB | 29.88 MiB | 4.12 MiB | 5.55 MiB | 2.47 MiB | 1.11 MiB |
+| **Final `WebGPU-DOOM.app` (L1+2+3)** | **48.84 MiB** (`-77.3%`) | **22.25 MiB** (`-80.6%`) | **19.52 MiB** (`-35.7%`) | **1.84 MiB** (`-55.4%`) | **2.55 MiB** (`-56.3%`) | **1.98 MiB** (`-20.8%`) | **0.50 MiB** (`-99.1%`) |
 
-### Layer 2: Iterative LLVM Coverage-Guided Function Clipping
+*(The remaining `19.52 MiB` `__TEXT,__const` floor is primarily monolithic ICU Unicode tables (`icudt78l_dat`) + WebRender/wgpu shader tables; the `22.25 MiB` `__TEXT,__text` includes `~3.3 MiB` of native Porffor AOT DOOM.)*
 
-All required inputs are already built and persisted on disk:
-- Pass plugin: `/tmp/gecko-cov/clip-pass/libClipUnusedFunctions.dylib` (rebuildable anytime via `native/llvm-clip-pass/build-and-test.sh`)
-- Zero-coverage list (1,493,137 symbols): `/private/tmp/gecko-cov/analysis/zero_coverage_functions.txt`
-- Executed whitelist (483,327 symbols): `/private/tmp/gecko-cov/analysis/executed_functions.txt`
-- Safety allowlist: `/private/tmp/gecko-cov/analysis/safety_allowlist.txt` (also committed at [native/coverage/safety_allowlist.txt](../native/coverage/safety_allowlist.txt))
-- Merged profile (457 MiB): `/private/tmp/gecko-cov/analysis/merged.profdata`
+### 8.3 Layer 3: Self-Contained `WebGPU-DOOM.app` Packaging (`native/scripts/package-minimal-app.py`)
 
-**Step 2A — Diagnostic Validation Build (`GECKO_CLIP_MODE=diag`)**:
-1. Add `-Wl,--load-pass-plugin=/tmp/gecko-cov/clip-pass/libClipUnusedFunctions.dylib` to `LDFLAGS` (for ThinLTO `ld64.lld` clipping of both C++ and Rust modules) — and optionally `-fpass-plugin=...` on non-LTO TUs if any secondary dylibs skip ThinLTO.
-2. Export:
-   ```sh
-   export GECKO_CLIP_MODE=diag
-   export GECKO_CLIP_ZERO_LIST=/private/tmp/gecko-cov/analysis/zero_coverage_functions.txt
-   export GECKO_CLIP_EXECUTED_LIST=/private/tmp/gecko-cov/analysis/executed_functions.txt
-   export GECKO_CLIP_ALLOWLIST=/private/tmp/gecko-cov/analysis/safety_allowlist.txt
-   ```
-3. Build `XUL` (and optionally `libnss3`, `libmozglue`, `liblgpllibs`, `libgkcodecs`).
-4. Run `node native/scripts/run-coverage-suite.mjs --app <pruned-app> --include-standalone` AND `node native/scripts/verify-gecko-doom.mjs`.
-5. **If any `[CLIP-TRAP] <sym>` fires**: either add a test exercising that user path & re-run coverage, or add the symbol/prefix to `safety_allowlist.txt` (e.g., error-handling or rare OS notification callbacks). Verify **0 traps** across cold/warm/standalone/gameplay/resize/save-load/controls/automap/audio/quit!
-6. *Note on Rust symbol hashes*: Rust's crate-disambiguator hashes in `libgkrust.a` depend on `RUSTFLAGS` & enabled Cargo features. When `mozconfig.pruned` disables features relative to `obj-webgpu-doom-cov`, either (a) run one fast 5-minute coverage pass on the feature-pruned `mozconfig.pruned` build before clipping, or (b) add Rust symbol-hash stripping (`::<16-hex-hash>` normalization) to `ClipUnusedFunctions.cpp` (only when a crate+path has zero executed overloads). Re-collecting coverage once on the Layer-1-pruned config is the cleanest, 100%-exact way to align every Rust hash and C++ template!
+- **0 symlinks, 0 duplicate dylibs**: Materializes every kept file cleanly inside the bundle (65 total files, 0 external symlinks), removing all 37.13 MiB of duplicate `Contents/Resources/*.dylib` symlinks and all 12 dropped MacOS binaries (`libonnxruntime.dylib`, `libGLESv2.dylib`, `libmozinference.dylib`, `libmozavcodec.dylib`, `libmozavutil.dylib`, `libEGL.dylib`, `nmhproxy`, `certutil`, `pingsender`, `pk12util`, `security-module-helper.app`, `media-plugin-helper.app`, `xpcshell`).
+- **DEFLATE level-9 `omni.ja` packing**: Filters `Contents/Resources/` against the verified runtime access manifest ([native/coverage/accessed_resources.txt](../native/coverage/accessed_resources.txt), 1,325 files) + mandatory macOS/Gecko bootstrap files and packs:
+  - `Contents/Resources/omni.ja`: 881 files, `19.95 MiB → 5.91 MiB` (70.4% compressed, embedding `4.00 MiB` `doom1.wad`!)
+  - `Contents/Resources/browser/omni.ja`: 437 files, `11.96 MiB → 2.66 MiB` (77.8% compressed)
+  - Outer macOS icons/metadata: `1.45 MiB` → total `Contents/Resources/` = **`10.02 MiB`** (down **-94.1%** from 169 MiB!).
+- **Clean double-click macOS bundle**: Sets `CFBundleName`/`CFBundleDisplayName="WebGPU-DOOM"`, `CFBundleIdentifier="org.webgpu-doom.native"`, `ApplePersistenceIgnoreState=True`, `NSQuitAlwaysKeepsWindows=False` (eliminating macOS "Reopen" crash modals), isolated `LSEnvironment` (`MOZ_APP_DATA=~/Library/Application Support/WebGPU-DOOM`), offline `00-webgpu-doom.js` prefs (`about:webgpu-doom` homepage, `media.ffvpx.enabled=false`, ML/telemetry/Nimbus disabled), `llvm-strip -x`, and ad-hoc `codesign --force --deep --sign -`.
 
-**Step 2B — Final Release Clipping Build (`GECKO_CLIP_MODE=trap`)**:
-1. Switch `export GECKO_CLIP_MODE=trap` and relink `XUL` with `-Wl,--load-pass-plugin=... -Wl,--icf=all -Wl,-dead_strip -Wl,-dead_strip_dylibs`.
-2. Strip with `strip -x` (verified safe on Mach-O dylibs; removes ~52 MiB of `__LINKEDIT` local symbol tables while keeping exported symbols intact for `firefox` / `plugin-container.app` / `gpu-helper.app`).
-3. Re-run both `verify-gecko-doom.mjs` and `run-coverage-suite.mjs --include-standalone` on the final stripped binary.
+### 8.4 Final `WebGPU-DOOM.app` Anatomy (`62 MiB` / `61.61 MiB` Real Bytes)
 
-### Layer 3: Minimal Self-Contained `WebGPU-DOOM.app` Packaging
+| Component | Exact Size | Share | Notes |
+| --- | ---: | ---: | --- |
+| `Contents/MacOS/XUL` | **48.84 MiB** | 79.3% | Pruned & clipped Gecko + Metal WebGPU + Stylo CSS + HTML5 + Web Audio + ~3.3 MiB Porffor DOOM |
+| `Contents/Resources/omni.ja` | **5.91 MiB** | 9.6% | 881 GRE chrome/ESM files including **4.00 MiB `doom1.wad`** |
+| `Contents/Resources/browser/omni.ja` | **2.66 MiB** | 4.3% | 437 minimal browser startup chrome files + `00-webgpu-doom.js` |
+| `Contents/MacOS/libnss3.dylib` | **1.39 MiB** | 2.3% | Clipped + stripped NSS/NSPR runtime |
+| `Contents/Resources/{Assets.car,firefox.icns,…}` | **1.45 MiB** | 2.4% | macOS bundle icons, `MainMenu.nib`, cursors, manifests |
+| `Contents/MacOS/{libfreebl3,libsoftokn3,libmozglue,liblgpllibs,libgkcodecs}.dylib` | **1.11 MiB** | 1.8% | Stripped active helper dylibs (`libgkcodecs` = 0.07 MiB) |
+| `Contents/MacOS/{firefox,gpu-helper.app,plugin-container.app}` + plist/sig | **0.25 MiB** | 0.4% | Launcher, WebGPU GPU helper, Content helper, `Info.plist`, codesign |
+| **Total Self-Contained `WebGPU-DOOM.app`** | **61.61 MiB** (`62M` `du -shL`) | **100%** | **65 files, 0 symlinks** (vs **424M** / `404.22 MiB` baseline!) |
 
-1. **Resolve symlinks & eliminate all duplicate libraries**: Build a standalone `.app` (no symlinks pointing back into `obj-webgpu-doom-pruned/`); omit the 37.13 MiB of duplicate `*.dylib` entries in `Contents/Resources/`.
-2. **Drop all 11 confirmed 0-load MacOS binaries (22.70 MiB)**: `libonnxruntime.dylib`, `libGLESv2.dylib`, `libmozinference.dylib`, `nmhproxy`, `certutil`, `libEGL.dylib`, `pingsender`, `pk12util`, `security-module-helper.app`, `media-plugin-helper.app`, `xpcshell`.
-3. **Drop dead codec dylibs (~10.76 MiB)**:
-   - Add `pref("media.ffvpx.enabled", false);` to `00-webgpu-doom.js` and remove `libmozavcodec.dylib` (`2.45 MiB`) + `libmozavutil.dylib` (`0.52 MiB`).
-   - Verify whether `-Wl,-dead_strip_dylibs` after clipping `dom/media` drops `XUL`'s `LC_LOAD_DYLIB` on `libgkcodecs.dylib` (`7.79 MiB`) and remove it from `dependentlibs.list`; otherwise clip `libgkcodecs.dylib` itself (its 6,148 0-cov functions shrink to <50 KiB!).
-4. **Prune & pack `Contents/Resources/`**:
-   - Filter `Contents/Resources/` against `/private/tmp/gecko-cov/analysis/accessed_resources.txt` (1,315 files / 29.57 MiB) + mandatory macOS/Gecko bootstrap files (`Info.plist`, `application.ini`, `platform.ini`, `dependentlibs.list`, `chrome.manifest`, `greprefs.js`, `defaults/`, `firefox.icns`, `Assets.car`, `en.lproj`).
-   - Pack the surviving chrome/modules into Gecko's standard compressed `omni.ja` (or `browser/omni.ja` + `omni.ja` via `./mach package` / `zip -9` with `doom1.wad` stored or deflated) → shrinks **112.5 MiB unpacked → ~10–12 MiB**!
-   - Apply `configure-nightly-app.sh` (`LSEnvironment` isolated `MOZ_APP_DATA`, `00-webgpu-doom.js`, ad-hoc `codesign --force --deep --sign -`).
+### 8.5 Complete Verification Matrix (100% Pass, 0 Crashes)
 
-### Projected Final Size Budget
-
-| Stage / Optimization | Running `.app` Size | Delta |
-| --- | ---: | ---: |
-| Untouched Stage 3 Baseline (`obj-webgpu-doom/dist/Nightly.app`) | **424.0 MiB** | — |
-| Strip `__LINKEDIT` symbols (`strip -x` / `--enable-strip`) | ~372.0 MiB | `-52.0 MiB` |
-| Remove 37.1 MiB duplicate dylibs in `Resources/` + 22.7 MiB 0-load MacOS binaries + 10.8 MiB 99.8%-dead codecs | ~301.4 MiB | `-70.6 MiB` |
-| Prune 7,123 unused `Resources/` files (82.9 MiB) & pack surviving 29.6 MiB into compressed `omni.ja` (~11 MiB) | ~200.0 MiB | `-101.4 MiB` |
-| Layer 1 (`mozconfig` disables + `-Oz` + ThinLTO) + Layer 2 (LLVM clipping 82.2 MiB dead `__text` + ~25–35 MiB cascade-dead `__const`/`__cstring`/`__DATA_CONST` + `--icf=all -dead_strip`) | **~55–75 MiB** | **`-125 to -145 MiB`** |
-
-*(An estimated **82–87% reduction** from 424 MiB — nearly 6–8× smaller while retaining full Gecko HTML5, CSS, Metal WebGPU, Web Audio, and zero-JS native Porffor DOOM fidelity!)*
+- **Real macOS LaunchServices double-click (`open -n WebGPU-DOOM.app`)**: Cold & warm launches both opened directly into `about:webgpu-doom`, created isolated `~/Library/Application Support/WebGPU-DOOM`, rendered 60+ Metal WebGPU frames, stayed alive cleanly, and exited with **0 crash reports**.
+- **`verify-gecko-doom.mjs` (`--app .../WebGPU-DOOM.app/Contents/MacOS/firefox`)**: **22/22 PASS** (5 visually distinct screenshots: Title → E1M1 → Gameplay → Automap → Controls+Crosshair, `js_eval_count=0`, Metal WebGPU, Web Audio, `localStorage`).
+- **`run-coverage-suite.mjs --include-standalone` (Sessions 1–4)**: **100% PASS in 105.0s** (faster than 120.8s baseline!), covering all 9 Episode 1 maps (`E1M1`–`E1M9`), warm restart, cold/warm standalone BiDi, and cold/warm plain non-remote launches, 8/8 visually distinct checkpoints, `js_eval_count=0`, **0 traps**, **0 new `.ips` crash reports**.
+- **Web & Visual Regression Parity**: `npm run typecheck`, `npm run build`, full `npm test`, `npm run demotrace -- DEMO1/DEMO2/DEMO3`, and `npm run test:visual` (**8/8 scenarios, 32/32 frames PASS**) all untouched and 100% green.
 
 ---
 
-## 9. Reproducible Commands & Stage 1 Artifact Index
+## 9. Reproducible Commands & Artifact Index
+
+### Single-Command Reproducible Pipeline
+
+```sh
+# Stage 1: Build instrumented Gecko & collect cross-language LLVM IR PGO + runtime traces
+npm run build:native:cov
+npm run native:coverage
+
+# Stage 2: Build & package the pruned 62 MiB self-contained WebGPU-DOOM.app
+npm run build:native:pruned
+
+# Optional: Build fatal diagnostic-trap verification bundle (for hardening new features)
+npm run build:native:pruned:diag
+
+# Fast ~65s ThinLTO relink after updating safety_allowlist.txt or audit_executed_symbols.txt
+./native/scripts/build-gecko-pruned.sh --mode trap --relink-only
+
+# Launch WebGPU-DOOM.app directly at about:webgpu-doom
+npm run start:native:pruned
+open ~/src/mozilla-firefox+firefox/obj-webgpu-doom-pruned/dist/WebGPU-DOOM.app
+```
 
 ### Committed Repository Files (`feat/gecko-coverage-pruning`)
 
 | Path | Purpose |
 | --- | --- |
-| [native/scripts/run-coverage-suite.mjs](../native/scripts/run-coverage-suite.mjs) | 9-phase + warm + standalone comprehensive native `about:webgpu-doom` runtime coverage driver |
-| [native/mozconfig.coverage.template](../native/mozconfig.coverage.template) | Cross-language LLVM IR PGO + `-disable-preinline` Gecko mozconfig template (`obj-webgpu-doom-cov`) |
+| [native/scripts/run-coverage-suite.mjs](../native/scripts/run-coverage-suite.mjs) | 4-session (9-phase E1M1–E1M9 + warm + standalone + plain non-remote launch) native `about:webgpu-doom` coverage driver |
+| [native/mozconfig.coverage.template](../native/mozconfig.coverage.template) | Cross-language LLVM IR PGO + `-disable-preinline` Gecko mozconfig (`obj-webgpu-doom-cov`) |
 | [native/scripts/build-gecko-coverage.sh](../native/scripts/build-gecko-coverage.sh) | Reproducible instrumented Gecko build script (`npm run build:native:cov`) |
 | [native/scripts/trace-file-opens.c](../native/scripts/trace-file-opens.c) | macOS `__DATA,__interpose` syscall file-open tracer (`libtrace_opens.dylib`) |
 | [native/scripts/collect-gecko-coverage.sh](../native/scripts/collect-gecko-coverage.sh) | End-to-end coverage run, `llvm-profdata merge`, and analysis orchestrator (`npm run native:coverage`) |
 | [native/scripts/analyze-gecko-coverage.py](../native/scripts/analyze-gecko-coverage.py) | Joins `.profdata`, Mach-O `XUL` + secondary dylib symbols, subsystem dirs, `dyld` logs, and `[fs-trace]` |
-| [native/llvm-clip-pass/ClipUnusedFunctions.cpp](../native/llvm-clip-pass/ClipUnusedFunctions.cpp) | LLVM 23 New Pass Manager zero-coverage function clipping pass (`diag`, `trap`, `dryrun`) |
+| [native/llvm-clip-pass/ClipUnusedFunctions.cpp](../native/llvm-clip-pass/ClipUnusedFunctions.cpp) | LLVM 23 New Pass Manager ThinLTO zero-coverage function clipping pass (`trap`, `diag`, `audit`, `dryrun`) |
 | [native/llvm-clip-pass/build-and-test.sh](../native/llvm-clip-pass/build-and-test.sh) | Builds `libClipUnusedFunctions.dylib` & runs end-to-end C++ + Rust ThinLTO/`--icf=all` proof |
+| [native/mozconfig.pruned.template](../native/mozconfig.pruned.template) | Stage 2 Layer 1 pruned Gecko mozconfig (`obj-webgpu-doom-pruned`, 22 disabled subsystems, `-Oz`, cross-ThinLTO) |
+| [native/scripts/build-gecko-pruned.sh](../native/scripts/build-gecko-pruned.sh) | Reproducible Stage 2 build, ThinLTO clipping & minimal packaging pipeline (`npm run build:native:pruned`) |
+| [native/scripts/package-minimal-app.py](../native/scripts/package-minimal-app.py) | Stage 2 Layer 3 self-contained `WebGPU-DOOM.app` packager (DEFLATE-9 `omni.ja`, zero symlinks, isolated `MOZ_APP_DATA`, codesign) |
 | [native/coverage/coverage_manifest.json](../native/coverage/coverage_manifest.json) | Compact machine-readable Stage 1 empirical coverage summary (47 KiB) |
-| [native/coverage/safety_allowlist.txt](../native/coverage/safety_allowlist.txt) | Baseline safety-allowlist substrings for `ClipUnusedFunctionsPass` |
+| [native/coverage/accessed_resources.txt](../native/coverage/accessed_resources.txt) | Runtime-traced `Contents/Resources/` keep manifest (1,325 files) |
+| [native/coverage/audit_executed_symbols.txt](../native/coverage/audit_executed_symbols.txt) | `-Oz`/`omni.ja`/plain-launch/LaunchServices audit keep-list (1,195 symbols) |
+| [native/coverage/safety_allowlist.txt](../native/coverage/safety_allowlist.txt) | Safety allowlist substrings for `ClipUnusedFunctionsPass` (137 entries) |
 | [native/coverage/loaded_dylibs.txt](../native/coverage/loaded_dylibs.txt), [unused_dylibs.txt](../native/coverage/unused_dylibs.txt) | Runtime loaded vs. 0-load `Contents/MacOS` binary manifests |
 
-### Local Persisted Artifacts for Stage 2 (Outside Git)
+### Local Build Outputs (Outside Git)
 
 | Local Path | Size | Description |
 | --- | ---: | --- |
-| `/private/tmp/gecko-cov/analysis/merged.profdata` | 457 MiB | Merged LLVM IR PGO profile (236 `.profraw`s across 36 processes, 0 errors) |
-| `/private/tmp/gecko-cov/analysis/zero_coverage_functions.txt` | 213 MiB | Exact clippable 0-coverage IRPGO symbol list (1,493,137 symbols) |
-| `/private/tmp/gecko-cov/analysis/executed_functions.txt` | 58 MiB | Exact executed IRPGO symbol whitelist (483,327 symbols) |
-| `/private/tmp/gecko-cov/analysis/accessed_resources.txt` | 80 KiB | Exact 1,315 accessed `Contents/Resources/` paths |
-| `/private/tmp/gecko-cov/analysis/unused_resources.txt` | 596 KiB | Exact 7,123 never-accessed / duplicate `Contents/Resources/` paths |
-| `/private/tmp/gecko-cov/analysis/report_summary.md` | 9.1 KiB | Generated markdown summary |
-| `/tmp/gecko-cov/clip-pass/libClipUnusedFunctions.dylib` | 88 KiB | Prebuilt LLVM 23 clipping pass plugin |
-| `~/src/mozilla-firefox+firefox/obj-webgpu-doom` | 3.9 GiB | Untouched baseline Stage 3 Gecko build (`Nightly.app` = 424 MiB) |
-| `~/src/mozilla-firefox+firefox/obj-webgpu-doom-cov` | 11 GiB | Instrumented cross-language PGO Gecko build |
+| `~/src/mozilla-firefox+firefox/obj-webgpu-doom-pruned/dist/WebGPU-DOOM.app` | **62 MiB** (`61.61 MiB` real) | **Final self-contained pruned native app** (65 files, 0 symlinks, ad-hoc signed) |
+| `~/src/mozilla-firefox+firefox/obj-webgpu-doom/dist/Nightly.app` | **424 MiB** (`404.22 MiB` real) | Untouched Stage 3 baseline Gecko build (kept intact for A/B comparison) |
+| `~/src/mozilla-firefox+firefox/obj-webgpu-doom-pruned/dist/WebGPU-DOOM-layer1.app` | **117 MiB** (`116.61 MiB` real) | Layer 1 + Layer 3 unclipped comparison bundle |
+| `/private/tmp/gecko-cov/analysis/{merged.profdata,zero_coverage_functions.txt,executed_functions.txt}` | 728 MiB | Merged LLVM IR PGO profile & exact symbol lists |
+| `/tmp/gecko-cov/clip-pass/libClipUnusedFunctions.dylib` | 112 KiB | Compiled LLVM 23 ThinLTO clipping pass plugin |

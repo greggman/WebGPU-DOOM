@@ -33,6 +33,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSet.h"
+#include "llvm/Demangle/Demangle.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
@@ -46,6 +47,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/IPO/GlobalDCE.h"
 
+#include <cctype>
 #include <cstdlib>
 #include <fstream>
 #include <mutex>
@@ -56,7 +58,7 @@ using namespace llvm;
 
 namespace {
 
-enum class ClipMode { Trap, Diag, DryRun };
+enum class ClipMode { Trap, Diag, Audit, DryRun };
 
 struct ClipConfig {
   bool loaded = false;
@@ -64,10 +66,14 @@ struct ClipConfig {
   ClipMode mode = ClipMode::Trap;
   bool verbose = false;
   std::string statsFile;
-  StringSet<> zeroNames;       // Exact IRPGO names (e.g. "_ZN...", "file.cpp;_ZL...")
-  StringSet<> zeroRawNames;    // Raw symbol names for non-local fallback lookup
-  StringSet<> executedNames;   // Exact IRPGO names confirmed executed (NEVER clip!)
+  StringSet<> zeroNames;            // Exact IRPGO names (e.g. "_ZN...", "file.cpp;_ZL...")
+  StringSet<> zeroRawNames;         // Raw symbol names for non-local fallback lookup
+  StringSet<> zeroRustDemangled;    // Hash-free canonical Rust v0 demangled names
+  StringSet<> executedNames;        // Exact IRPGO names confirmed executed (NEVER clip!)
   StringSet<> executedRawNames;
+  StringSet<> executedRustDemangled;
+  StringSet<> extraExecRaw;         // Exact/base raw names from GECKO_CLIP_EXTRA_EXECUTED (audit pass)
+  StringSet<> extraExecRustDem;     // Unscoped Rust demangled names from GECKO_CLIP_EXTRA_EXECUTED
   std::vector<std::string> allowSubstrings;
 };
 
@@ -81,6 +87,149 @@ static void trimLine(std::string &s) {
   size_t i = 0;
   while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
   if (i > 0) s.erase(0, i);
+}
+
+static StringRef stripLLVMPromotionSuffix(StringRef Name) {
+  // ThinLTO promotes local functions by appending `.llvm.<decimal_hash>`
+  size_t pos = Name.rfind(".llvm.");
+  if (pos != StringRef::npos && pos + 6 < Name.size()) {
+    bool allDigits = true;
+    for (size_t i = pos + 6; i < Name.size(); ++i) {
+      if (!std::isdigit(static_cast<unsigned char>(Name[i]))) {
+        allDigits = false;
+        break;
+      }
+    }
+    if (allDigits) return Name.slice(0, pos);
+  }
+  return Name;
+}
+
+static bool hasLLVMPromotionSuffix(StringRef Name) {
+  return stripLLVMPromotionSuffix(Name).size() != Name.size();
+}
+
+static StringRef extractRawSymFromIRPGO(StringRef Line) {
+  size_t semi = Line.rfind(';');
+  if (semi != StringRef::npos) return Line.substr(semi + 1);
+  // Rust or C local prefix with ':' only when not starting with '_'
+  if (!Line.starts_with("_")) {
+    size_t colon = Line.rfind(':');
+    if (colon != StringRef::npos) return Line.substr(colon + 1);
+  }
+  return Line;
+}
+
+static std::string extractRustCrateFromSymbol(StringRef Sym) {
+  Sym = stripLLVMPromotionSuffix(Sym);
+  if (Sym.starts_with("__R")) Sym = Sym.drop_front(1);
+  if (!Sym.starts_with("_R")) return {};
+
+  std::string firstCrate;
+  size_t i = 2;
+  while (i + 3 < Sym.size()) {
+    if (Sym[i] == 'C' && Sym[i + 1] == 's') {
+      size_t j = i + 2;
+      while (j < Sym.size() && std::isalnum(static_cast<unsigned char>(Sym[j]))) ++j;
+      if (j > i + 2 && j < Sym.size() && Sym[j] == '_') {
+        size_t dStart = j + 1;
+        size_t dEnd = dStart;
+        while (dEnd < Sym.size() && std::isdigit(static_cast<unsigned char>(Sym[dEnd]))) ++dEnd;
+        if (dEnd > dStart && dEnd - dStart <= 4) {
+          size_t len = 0;
+          for (size_t k = dStart; k < dEnd; ++k) len = len * 10 + (Sym[k] - '0');
+          if (len > 0 && dEnd + len <= Sym.size()) {
+            StringRef cand = Sym.substr(dEnd, len);
+            if (firstCrate.empty()) firstCrate = cand.str();
+            // Trailing `Cs<hash>_<len><crate>` at the exact end of the v0 symbol is
+            // the instantiating crate (e.g. `encoding_rs` vs `miniz_oxide`).
+            if (dEnd + len == Sym.size()) return cand.str();
+          }
+        }
+      }
+    }
+    ++i;
+  }
+  return firstCrate;
+}
+
+static std::string extractRustCrateFromPrefix(StringRef Line) {
+  // Local IRPGO prefix: `<crate>.<hex>-cgu.<N>;_R...`
+  size_t semi = Line.rfind(';');
+  if (semi == StringRef::npos) return {};
+  StringRef pref = Line.slice(0, semi);
+  if (pref.contains("-cgu.")) {
+    size_t dot = pref.find('.');
+    if (dot != StringRef::npos && dot > 0) return pref.slice(0, dot).str();
+  }
+  return {};
+}
+
+static std::string extractRustCrateFromModuleName(StringRef ModName) {
+  // Cargo: `.../libgkrust.a(<crate>-<16hex>.<crate>.<16hex>-cgu.<N>.rcgu.o)...`
+  // rustc: `.../librust_lto.a(librust_lto.<crate>.<16hex>-cgu.<N>.rcgu.o)...`
+  size_t cguPos = ModName.find("-cgu.");
+  if (cguPos == StringRef::npos) return {};
+  StringRef beforeCgu = ModName.slice(0, cguPos);
+  size_t hashDot = beforeCgu.rfind('.');
+  if (hashDot == StringRef::npos || hashDot == 0) return {};
+  StringRef beforeHash = beforeCgu.slice(0, hashDot);
+  size_t sep = beforeHash.find_last_of(".(/");
+  StringRef crate = (sep == StringRef::npos) ? beforeHash : beforeHash.substr(sep + 1);
+  return crate.str();
+}
+
+static std::string makeRustScopedKey(StringRef Crate, StringRef Demangled) {
+  if (Demangled.empty()) return {};
+  if (Crate.empty()) return Demangled.str();
+  return Crate.str() + "|" + Demangled.str();
+}
+
+static bool isRustStdlibHelper(StringRef RustDem) {
+  // Rust MIR inlining runs before LLVM IR instrumentation (ignoring
+  // `-disable-preinline`), so `#[inline]` helpers in core/alloc/std can be
+  // MIR-inlined at -O2 (missing from coverage) and outlined at -Oz. Never clip
+  // them directly: clipping their dead crate callers lets GlobalDCE + ld64.lld
+  // -dead_strip reclaim dead stdlib monomorphizations safely!
+  if (RustDem.empty()) return false;
+  static const char *const kPrefixes[] = {
+      "core::", "<core::", "alloc::", "<alloc::", "std::", "<std::",
+      "<&", "<[", "<(", "<usize", "<isize", "<u8", "<u16", "<u32", "<u64",
+      "<u128", "<i8", "<i16", "<i32", "<i64", "<i128", "<bool", "<char",
+      "<str", "<f32", "<f64", "<*const", "<*mut", "hashbrown::", "<hashbrown::",
+      "smallvec::", "<smallvec::",
+  };
+  for (const char *p : kPrefixes) {
+    if (RustDem.starts_with(p)) return true;
+  }
+  return false;
+}
+
+static std::string unwrapCppThunkTarget(StringRef Sym) {
+  // Itanium ABI non-virtual thunk: `_ZThn<digits>_<target>` or `_ZTh<digits>_<target>`
+  // -> target symbol is `_Z<target>`. If the target method executed, never clip its
+  // 8-byte pointer-adjusting thunk!
+  if (!Sym.starts_with("_ZTh")) return {};
+  size_t i = 4;
+  if (i < Sym.size() && Sym[i] == 'n') ++i;
+  size_t dStart = i;
+  while (i < Sym.size() && std::isdigit(static_cast<unsigned char>(Sym[i]))) ++i;
+  if (i > dStart && i < Sym.size() && Sym[i] == '_') {
+    return std::string("_Z") + Sym.substr(i + 1).str();
+  }
+  return {};
+}
+
+static std::string demangleRustV0IfApplicable(StringRef Sym) {
+  Sym = stripLLVMPromotionSuffix(Sym);
+  // Mach-O leading underscore or LLVM IR `_R...`
+  if (Sym.starts_with("__R")) Sym = Sym.drop_front(1);
+  if (!Sym.starts_with("_R")) return {};
+  char *Dem = llvm::rustDemangle(std::string_view(Sym.data(), Sym.size()));
+  if (!Dem) return {};
+  std::string Out(Dem);
+  std::free(Dem);
+  return Out;
 }
 
 static std::string normalizeObjdirPath(const std::string &name) {
@@ -100,7 +249,13 @@ static std::string normalizeObjdirPath(const std::string &name) {
   return name;
 }
 
-static void loadNameFile(const char *path, StringSet<> &exactSet, StringSet<> &rawSet) {
+static StringRef pathBasename(StringRef Path) {
+  size_t slash = Path.rfind('/');
+  return (slash == StringRef::npos) ? Path : Path.substr(slash + 1);
+}
+
+static void loadNameFile(const char *path, StringSet<> &exactSet, StringSet<> &rawSet,
+                         StringSet<> &rustDemangledSet) {
   if (!path || !path[0]) return;
   std::ifstream in(path);
   if (!in) {
@@ -114,10 +269,27 @@ static void loadNameFile(const char *path, StringSet<> &exactSet, StringSet<> &r
     exactSet.insert(line);
     std::string norm = normalizeObjdirPath(line);
     if (norm != line) exactSet.insert(norm);
+
     // For IR PGO names, internal symbols have "<file>;<raw>" or "<file>:<raw>".
     // External symbols have no ';' or ':' prefix and match F.getName() directly.
     if (line.find(';') == std::string::npos && line.find(':') == std::string::npos) {
       rawSet.insert(line);
+    }
+
+    // Rust v0 mangled symbols embed Cargo crate disambiguator hashes (`Cs<hash>_`)
+    // that shift when RUSTFLAGS / opt-level / features change. Indexing by
+    // `<instantiating_crate>|<llvm::rustDemangle()>` preserves crate-local
+    // instantiation identity (preventing a dead `miniz_oxide` core::slice::index
+    // copy from clipping a newly `-Oz`-outlined `encoding_rs` copy!) while still
+    // matching cleanly across Cargo metadata hash shifts.
+    StringRef rawSym = extractRawSymFromIRPGO(line);
+    if (rawSym.starts_with("_R") || rawSym.starts_with("__R")) {
+      std::string dem = demangleRustV0IfApplicable(rawSym);
+      if (!dem.empty()) {
+        std::string crate = extractRustCrateFromPrefix(line);
+        if (crate.empty()) crate = extractRustCrateFromSymbol(rawSym);
+        rustDemangledSet.insert(makeRustScopedKey(crate, dem));
+      }
     }
   }
 }
@@ -137,6 +309,27 @@ static void loadAllowlistFile(const char *path, std::vector<std::string> &out) {
   }
 }
 
+static void loadExtraExecutedFile(const char *path, StringSet<> &rawSet, StringSet<> &rustDemSet) {
+  if (!path || !path[0]) return;
+  std::ifstream in(path);
+  if (!in) {
+    errs() << "[clip-unused] WARNING: could not open extra executed list " << path << "\n";
+    return;
+  }
+  std::string line;
+  while (std::getline(in, line)) {
+    trimLine(line);
+    if (line.empty() || line[0] == '#') continue;
+    rawSet.insert(line);
+    StringRef base = stripLLVMPromotionSuffix(line);
+    if (base != line) rawSet.insert(base);
+    if (base.starts_with("_R") || base.starts_with("__R")) {
+      std::string dem = demangleRustV0IfApplicable(base);
+      if (!dem.empty()) rustDemSet.insert(dem);
+    }
+  }
+}
+
 static const ClipConfig &getClipConfig() {
   std::lock_guard<std::mutex> lock(gConfigMutex);
   if (gConfig.loaded) return gConfig;
@@ -148,13 +341,17 @@ static const ClipConfig &getClipConfig() {
     return gConfig;
   }
 
-  loadNameFile(zeroPath, gConfig.zeroNames, gConfig.zeroRawNames);
-  loadNameFile(std::getenv("GECKO_CLIP_EXECUTED_LIST"), gConfig.executedNames, gConfig.executedRawNames);
+  loadNameFile(zeroPath, gConfig.zeroNames, gConfig.zeroRawNames, gConfig.zeroRustDemangled);
+  loadNameFile(std::getenv("GECKO_CLIP_EXECUTED_LIST"), gConfig.executedNames,
+               gConfig.executedRawNames, gConfig.executedRustDemangled);
+  loadExtraExecutedFile(std::getenv("GECKO_CLIP_EXTRA_EXECUTED"),
+                        gConfig.extraExecRaw, gConfig.extraExecRustDem);
   loadAllowlistFile(std::getenv("GECKO_CLIP_ALLOWLIST"), gConfig.allowSubstrings);
 
   if (const char *m = std::getenv("GECKO_CLIP_MODE")) {
     StringRef ms(m);
     if (ms == "diag") gConfig.mode = ClipMode::Diag;
+    else if (ms == "audit") gConfig.mode = ClipMode::Audit;
     else if (ms == "dryrun") gConfig.mode = ClipMode::DryRun;
     else gConfig.mode = ClipMode::Trap;
   }
@@ -190,11 +387,40 @@ static void collectGlobalCtorDtorFuncs(Module &M, SmallPtrSetImpl<const Function
   }
 }
 
+static bool isTrivialInlineHelper(const Function &F) {
+  // Tiny <= 20-instruction leaf/abort-guard getters & accessors (e.g. Maybe<T>::ptr(),
+  // RefPtr::get(), Deref::deref()) are often inlined at -O3/-O2 (cov) and outlined at
+  // -Oz (pruned). They cost only ~8-32 bytes (mostly ICF-folded anyway) and cannot keep
+  // dead subsystems alive when they make no non-abort function calls.
+  unsigned insts = 0;
+  for (const BasicBlock &BB : F) {
+    for (const Instruction &I : BB) {
+      if (I.isDebugOrPseudoInst()) continue;
+      if (++insts > 20) return false;
+      if (const auto *CB = dyn_cast<CallBase>(&I)) {
+        const Function *Callee = CB->getCalledFunction();
+        if (!Callee) return false;
+        if (!Callee->isIntrinsic()) {
+          StringRef CN = Callee->getName();
+          if (!CN.contains("Crash") && !CN.contains("Assert") &&
+              !CN.contains("panic") && !CN.contains("abort")) {
+            return false;
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
 static bool isAlwaysSafeToKeep(const Function &F, const ClipConfig &Cfg,
-                               const SmallPtrSetImpl<const Function *> &SpecialKeep) {
+                               const SmallPtrSetImpl<const Function *> &SpecialKeep,
+                               StringRef RustDemangled) {
   if (F.isDeclaration() || F.isIntrinsic()) return true;
   if (F.hasAvailableExternallyLinkage()) return true;
+  if (F.hasSection()) return true;
   if (SpecialKeep.contains(&F)) return true;
+  if (isTrivialInlineHelper(F)) return true;
 
   StringRef Name = F.getName();
   // Never clip entrypoints, ObjC metadata/methods, static init/fini, or our DOOM bridge/Porffor code
@@ -208,15 +434,66 @@ static bool isAlwaysSafeToKeep(const Function &F, const ClipConfig &Cfg,
 
   for (const std::string &sub : Cfg.allowSubstrings) {
     if (Name.contains(sub)) return true;
+    if (!RustDemangled.empty() && RustDemangled.contains(sub)) return true;
   }
   return false;
 }
 
+static void auditFunctionEntry(Function &F, Module &M) {
+  if (F.empty()) return;
+  LLVMContext &Ctx = M.getContext();
+  // Create a new entry block that checks a per-function 1-byte flag so each
+  // audited symbol is logged to stderr AT MOST ONCE per process (zero spam/overhead!).
+  BasicBlock *OrigEntry = &F.getEntryBlock();
+  BasicBlock *GuardBB = BasicBlock::Create(Ctx, "clip.audit.guard", &F, OrigEntry);
+  BasicBlock *LogBB = BasicBlock::Create(Ctx, "clip.audit.log", &F, OrigEntry);
+
+  Type *I8Ty = Type::getInt8Ty(Ctx);
+  auto *SeenGV = new GlobalVariable(
+      M, I8Ty, /*isConstant=*/false, GlobalValue::PrivateLinkage,
+      ConstantInt::get(I8Ty, 0), ".clip.seen");
+
+  IRBuilder<> GuardB(GuardBB);
+  Value *Seen = GuardB.CreateLoad(I8Ty, SeenGV, "seen");
+  Value *IsZero = GuardB.CreateICmpEQ(Seen, ConstantInt::get(I8Ty, 0));
+  GuardB.CreateCondBr(IsZero, LogBB, OrigEntry);
+
+  IRBuilder<> LogB(LogBB);
+  LogB.CreateStore(ConstantInt::get(I8Ty, 1), SeenGV);
+
+  std::string Msg = "[CLIP-AUDIT] " + F.getName().str() + "\n";
+  Constant *StrConst = ConstantDataArray::getString(Ctx, Msg, /*AddNull=*/false);
+  auto *MsgGV = new GlobalVariable(
+      M, StrConst->getType(), /*isConstant=*/true,
+      GlobalValue::PrivateLinkage, StrConst, ".clip.audit");
+  MsgGV->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+  Type *I32Ty = Type::getInt32Ty(Ctx);
+  Type *I64Ty = Type::getInt64Ty(Ctx);
+  Type *PtrTy = PointerType::getUnqual(Ctx);
+  FunctionType *WriteFT = FunctionType::get(I64Ty, {I32Ty, PtrTy, I64Ty}, false);
+  FunctionCallee WriteFn = M.getOrInsertFunction("write", WriteFT);
+  LogB.CreateCall(WriteFn, {
+      ConstantInt::get(I32Ty, 2),
+      MsgGV,
+      ConstantInt::get(I64Ty, Msg.size()),
+  });
+  LogB.CreateBr(OrigEntry);
+}
+
 static void clipFunctionBody(Function &F, ClipMode Mode, Module &M) {
+  // Preserve linkage, visibility, and comdat! Function::deleteBody() resets
+  // internal/linkonce_odr/weak_odr linkage to ExternalLinkage because IR
+  // declarations cannot have local/linkonce linkage.
+  auto OrigLinkage = F.getLinkage();
+  auto OrigVis = F.getVisibility();
+  auto *OrigComdat = F.getComdat();
+
   // Remove existing basic blocks cleanly (drops all references to dead callees & constants!)
   F.deleteBody();
-  // Strip EH personality, prof metadata, and debug subprogram so no dead EH/LSDAs survive
+  // Strip EH personality, prefix/prologue data, prof metadata, and debug subprogram
   F.setPersonalityFn(nullptr);
+  F.setPrefixData(nullptr);
+  F.setPrologueData(nullptr);
   F.setSubprogram(nullptr);
   F.eraseMetadata(LLVMContext::MD_prof);
   F.removeFnAttr(Attribute::AlwaysInline);
@@ -229,6 +506,10 @@ static void clipFunctionBody(Function &F, ClipMode Mode, Module &M) {
 
   LLVMContext &Ctx = M.getContext();
   BasicBlock *Entry = BasicBlock::Create(Ctx, "clip.trap", &F);
+  // Restore original linkage/visibility/comdat now that F is a definition again
+  F.setLinkage(OrigLinkage);
+  F.setVisibility(OrigVis);
+  if (OrigComdat) F.setComdat(OrigComdat);
   IRBuilder<> Builder(Entry);
 
   if (Mode == ClipMode::Diag) {
@@ -273,6 +554,11 @@ struct ClipUnusedFunctionsPass : public PassInfoMixin<ClipUnusedFunctionsPass> {
     SmallPtrSet<const Function *, 32> SpecialKeep;
     collectGlobalCtorDtorFuncs(M, SpecialKeep);
 
+    StringRef SrcFile = M.getSourceFileName();
+    StringRef SrcBase = pathBasename(SrcFile);
+    bool isUnifiedBase = SrcBase.starts_with("Unified_");
+    std::string ModRustCrate = extractRustCrateFromModuleName(M.getName());
+
     size_t TotalDefs = 0;
     size_t Clipped = 0;
     size_t KeptExecuted = 0;
@@ -283,33 +569,66 @@ struct ClipUnusedFunctionsPass : public PassInfoMixin<ClipUnusedFunctionsPass> {
       if (F.isDeclaration() || F.isIntrinsic()) continue;
       ++TotalDefs;
 
-      if (isAlwaysSafeToKeep(F, Cfg, SpecialKeep)) {
+      StringRef RawName = F.getName();
+      StringRef BaseRaw = stripLLVMPromotionSuffix(RawName);
+      bool wasLocalOrPromoted = F.hasLocalLinkage() || hasLLVMPromotionSuffix(RawName);
+      std::string RustDem = demangleRustV0IfApplicable(BaseRaw);
+      std::string RustScopedKey;
+      if (!RustDem.empty()) {
+        std::string Crate = !ModRustCrate.empty() ? ModRustCrate : extractRustCrateFromSymbol(BaseRaw);
+        RustScopedKey = makeRustScopedKey(Crate, RustDem);
+      }
+
+      if (isAlwaysSafeToKeep(F, Cfg, SpecialKeep, RustDem) || isRustStdlibHelper(RustDem)) {
         ++KeptAllowlist;
         continue;
       }
 
+      // Build exact IRPGO lookup keys (handling objdir variants & ThinLTO promotion)
       std::string PgoName = getIRPGOFuncName(F, InLTO);
       std::string NormPgoName = normalizeObjdirPath(PgoName);
-      StringRef RawName = F.getName();
+      std::string SrcKey, NormSrcKey, UnifiedKey;
+      if (wasLocalOrPromoted && !SrcFile.empty()) {
+        SrcKey = SrcFile.str() + ";" + BaseRaw.str();
+        NormSrcKey = normalizeObjdirPath(SrcKey);
+        if (isUnifiedBase && SrcBase != SrcFile) {
+          UnifiedKey = SrcBase.str() + ";" + BaseRaw.str();
+        }
+      }
 
-      // Explicit executed keep-list always wins
-      if (Cfg.executedNames.contains(PgoName) ||
-          Cfg.executedNames.contains(NormPgoName) ||
-          (!F.hasLocalLinkage() && Cfg.executedRawNames.contains(RawName))) {
+      auto matchesSet = [&](const StringSet<> &Exact, const StringSet<> &Raw,
+                            const StringSet<> &RustSet) -> bool {
+        if (Exact.contains(PgoName) || Exact.contains(NormPgoName)) return true;
+        if (!SrcKey.empty() &&
+            (Exact.contains(SrcKey) || Exact.contains(NormSrcKey))) {
+          return true;
+        }
+        if (!UnifiedKey.empty() && Exact.contains(UnifiedKey)) return true;
+        if (!wasLocalOrPromoted && Raw.contains(BaseRaw)) return true;
+        if (!RustScopedKey.empty() && RustSet.contains(RustScopedKey)) return true;
+        return false;
+      };
+
+      // Explicit executed keep-list (profile + -Oz/omni.ja audit hits + C++ thunk targets) ALWAYS wins!
+      std::string ThunkTarget = unwrapCppThunkTarget(BaseRaw);
+      if (Cfg.extraExecRaw.contains(RawName) || Cfg.extraExecRaw.contains(BaseRaw) ||
+          (!ThunkTarget.empty() &&
+           (Cfg.executedRawNames.contains(ThunkTarget) || Cfg.extraExecRaw.contains(ThunkTarget))) ||
+          (!RustDem.empty() && Cfg.extraExecRustDem.contains(RustDem)) ||
+          matchesSet(Cfg.executedNames, Cfg.executedRawNames, Cfg.executedRustDemangled)) {
         ++KeptExecuted;
         continue;
       }
 
       // Only clip functions CONFIRMED to be 0-coverage in the profile!
-      bool isConfirmedZero = Cfg.zeroNames.contains(PgoName) ||
-                             Cfg.zeroNames.contains(NormPgoName) ||
-                             (!F.hasLocalLinkage() && Cfg.zeroRawNames.contains(RawName));
-      if (!isConfirmedZero) {
+      if (!matchesSet(Cfg.zeroNames, Cfg.zeroRawNames, Cfg.zeroRustDemangled)) {
         ++KeptUnknown;
         continue;
       }
 
-      if (Cfg.mode != ClipMode::DryRun) {
+      if (Cfg.mode == ClipMode::Audit) {
+        auditFunctionEntry(F, M);
+      } else if (Cfg.mode != ClipMode::DryRun) {
         clipFunctionBody(F, Cfg.mode, M);
       }
       ++Clipped;
@@ -333,6 +652,9 @@ struct ClipUnusedFunctionsPass : public PassInfoMixin<ClipUnusedFunctionsPass> {
     if (Clipped == 0 || Cfg.mode == ClipMode::DryRun) {
       return PreservedAnalyses::all();
     }
+    if (Cfg.mode == ClipMode::Audit) {
+      return PreservedAnalyses::none();
+    }
 
     // Immediately garbage-collect module-internal dead functions & private rodata
     // that were only referenced by the clipped function bodies!
@@ -348,7 +670,7 @@ llvmGetPassPluginInfo() {
   return {
       LLVM_PLUGIN_API_VERSION,
       "ClipUnusedFunctions",
-      "v1.0",
+      "v1.1",
       [](PassBuilder &PB) {
         PB.registerPipelineParsingCallback(
             [](StringRef Name, ModulePassManager &MPM,
@@ -359,15 +681,26 @@ llvmGetPassPluginInfo() {
               }
               return false;
             });
-        PB.registerOptimizerLastEPCallback(
+        // Run EARLY in ThinLTOPostLink (before inlining & dead-code optimization!)
+        // so 0-coverage callees become NoInline traps before being inlined into hot
+        // callers and dead globals vanish before LLVM optimizes them.
+        PB.registerOptimizerEarlyEPCallback(
             [](ModulePassManager &MPM, OptimizationLevel, ThinOrFullLTOPhase Phase) {
-              // In LTO pre-link, wait until post-link so cross-module inlining finishes first!
               if (Phase == ThinOrFullLTOPhase::ThinLTOPreLink ||
                   Phase == ThinOrFullLTOPhase::FullLTOPreLink) {
                 return;
               }
               bool inLto = (Phase != ThinOrFullLTOPhase::None);
               MPM.addPass(ClipUnusedFunctionsPass(inLto));
+            });
+        // Final GlobalDCE sweep at OptimizerLast to reclaim any newly dead internal globals
+        PB.registerOptimizerLastEPCallback(
+            [](ModulePassManager &MPM, OptimizationLevel, ThinOrFullLTOPhase Phase) {
+              if (Phase == ThinOrFullLTOPhase::ThinLTOPreLink ||
+                  Phase == ThinOrFullLTOPhase::FullLTOPreLink) {
+                return;
+              }
+              MPM.addPass(GlobalDCEPass());
             });
         PB.registerFullLinkTimeOptimizationLastEPCallback(
             [](ModulePassManager &MPM, OptimizationLevel) {

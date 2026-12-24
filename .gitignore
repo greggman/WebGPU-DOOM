@@ -25,5 +25,6 @@ native/.cache/
 *.dylib
 *.profraw
 *.profdata
+*.app/
 __pycache__/
 obj-*/

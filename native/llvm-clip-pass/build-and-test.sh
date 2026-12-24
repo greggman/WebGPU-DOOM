@@ -124,13 +124,13 @@ with open(os.path.join(work, 'rust_mod.rs'), 'w') as f:
     f.write('        _ => 0,\n    }\n}\n')
 PY
 
-echo "[clip-pass] Step 1: Build baseline (unclipped -Oz) & instrumented binaries"
-rustc --crate-type=staticlib -C opt-level=z "$WORK/rust_mod.rs" -o "$WORK/librust_base.a"
+echo "[clip-pass] Step 1: Build baseline (unclipped -Oz) & instrumented binaries (Rust v0 mangling with distinct crate metadata hashes)"
+rustc --crate-type=staticlib -C symbol-mangling-version=v0 -C metadata=base_hash -C opt-level=z "$WORK/rust_mod.rs" -o "$WORK/librust_base.a"
 $CLANGXX -isysroot "$SDK" -fuse-ld=lld -Oz -Wl,-dead_strip -Wl,--icf=all \
   "$WORK/demo.cpp" "$WORK/librust_base.a" -o "$WORK/demo_baseline"
 $LLVM_STRIP -x "$WORK/demo_baseline"
 
-rustc --crate-type=staticlib -C opt-level=2 -C profile-generate="$WORK/rprof" -C llvm-args=-disable-preinline \
+rustc --crate-type=staticlib -C symbol-mangling-version=v0 -C metadata=cov_hash_alpha -C opt-level=2 -C profile-generate="$WORK/rprof" -C llvm-args=-disable-preinline \
   "$WORK/rust_mod.rs" -o "$WORK/librust_cov.a"
 $CLANGXX -isysroot "$SDK" -fuse-ld=lld -O2 -fprofile-generate -mllvm -disable-preinline \
   "$WORK/demo.cpp" "$WORK/librust_cov.a" -o "$WORK/demo_cov"
@@ -166,8 +166,8 @@ open(zero_p, 'w').write('\n'.join(zr) + '\n')
 print(f"[clip-pass] Profile parsed: {len(ex)} executed functions, {len(zr)} zero-coverage functions")
 PY
 
-echo "[clip-pass] Step 3: Build & test diagnostic-trap mode (C++ per-TU + Rust LTO plugin)"
-rustc --crate-type=staticlib -C opt-level=z -C linker-plugin-lto "$WORK/rust_mod.rs" -o "$WORK/librust_lto.a"
+echo "[clip-pass] Step 3: Build & test diagnostic-trap mode (C++ + Rust v0 with DIFFERENT metadata hash in ThinLTO)"
+rustc --crate-type=staticlib -C symbol-mangling-version=v0 -C metadata=pruned_hash_beta -C opt-level=z -C linker-plugin-lto "$WORK/rust_mod.rs" -o "$WORK/librust_lto.a"
 GECKO_CLIP_ZERO_LIST="$WORK/zero_cov.txt" \
 GECKO_CLIP_EXECUTED_LIST="$WORK/executed.txt" \
 GECKO_CLIP_MODE=diag \

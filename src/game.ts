@@ -5,7 +5,17 @@
 // accumulator: never tie the sim to the display rate, or the game speed changes
 // with the monitor.
 
-import { Wad } from './wad.js';
+import { Wad, detectGameMode, inspectWad, type WadInfo } from './wad.js';
+import {
+  clearStoredPwads,
+  createIndexedDbWadStore,
+  resetToSharewareWad,
+  storeUserWadBuffer,
+  urlWithoutSharewareBypass,
+  type WadApplyResult,
+  type WadStore,
+} from './wad-store.js';
+import { wireWadUI } from './wad-ui.js';
 import { loadTextures } from './textures.js';
 import { buildLevelGeometry, mapYToWorldZ, syncMapSectors } from './level.js';
 import { initSpriteDefs, buildSpriteList, isRenderableMobj } from './sprites.js';
@@ -54,7 +64,7 @@ import { P_InitSwitchList, P_ConsumeGeoDirty, P_RestoreButtons, type SavedButton
 import { P_ConsumeScrollDirty } from './p_spec.js';
 import {
   defaultSaveStorage, listSaveSlots, loadFromSlot, saveToSlot,
-  P_DeserializeGame, P_SerializeGame,
+  P_DeserializeGame, P_SerializeGame, type SaveStorage,
 } from './p_saveg.js';
 import { M_CheatKey, M_ResetCheatBuffer, type CheatEnv } from './m_cheat.js';
 import { AM_Reveal } from './automap.js';
@@ -87,8 +97,6 @@ const stats = new Stats();
 stats.showPanel( 1 ); // 0: fps, 1: ms, 2: mb, 3+: custom
 document.body.appendChild( stats.dom );
 
-const MAP = 'E1M1';
-
 const cross = (a: number[], b: number[]): number[] =>
   [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
 const norm = (v: number[]): number[] => {
@@ -96,12 +104,43 @@ const norm = (v: number[]): number[] => {
   return [v[0]/l, v[1]/l, v[2]/l];
 };
 
+export interface RunGameOptions {
+  wadInfo?: WadInfo;
+  wadStore?: WadStore;
+  reloadPage?: () => void;
+}
+
+function scopeSaveStorage(base: SaveStorage, scopeKey: string): SaveStorage {
+  if (!scopeKey) return base;
+  const prefix = `${scopeKey}:`;
+  return {
+    getItem: (k) => base.getItem(prefix + k),
+    setItem: (k, v) => base.setItem(prefix + k, v),
+    removeItem: (k) => base.removeItem(prefix + k),
+  };
+}
+
 /**
  * The backend-agnostic game: sim, input, menus, the whole loop. It renders
  * exclusively through the Renderer, so the WebGPU and WebGL2 entry points differ
  * only in which backend they hand it.
  */
-export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Renderer): Promise<void> {
+export async function runGame(
+  canvas: HTMLCanvasElement,
+  wad: Wad,
+  renderer: Renderer,
+  opts: RunGameOptions = {},
+): Promise<void> {
+  const wadInfo = opts.wadInfo ?? inspectWad(wad);
+  const wadStore = opts.wadStore ?? createIndexedDbWadStore();
+  // Every caller reloads because the stored WAD just changed, so drop the
+  // `?wad=shareware` recovery bypass; otherwise startup would ignore the change.
+  const reloadPage = opts.reloadPage ?? (() => {
+    const next = urlWithoutSharewareBypass(location.href);
+    if (next) location.replace(next);
+    else location.reload();
+  });
+  const startMap = `E${wadInfo.episodes[0] ?? 1}M1`;
   const freeCam = createFreeCamera();
   const renderPacks = createRenderPackController(renderer, renderPackRegistry);
   const parsedGreeting = parseHolidayGreetingFromSearch(location.search);
@@ -134,8 +173,10 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   const finale = createFinale();
   const statusBar = createStatusBar();
   const hasHelp2 = wad.checkNumForName('HELP2') >= 0;
-  const isDoom2 = wad.checkNumForName('MAP01') >= 0;
-  const isShareware = wad.checkNumForName('E2M1') < 0 && !isDoom2;
+  const hasDemo4 = wad.checkNumForName('DEMO4') >= 0;
+  const wadGameMode = detectGameMode(wad);
+  const isDoom2 = wadGameMode === 'commercial';
+  const isShareware = wadGameMode === 'shareware';
 
   // Web Audio backend for sound effects and music (registers itself as the
   // s_sound.ts backend; the sim just calls S_StartSound).
@@ -183,7 +224,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   let autoAimEnabled = true;
   let crosshairEnabled = false;
   const mouse = new MouseControls();
-  let cur = loadLevel(MAP, skill); // a level must exist before the first frame;
+  let cur = loadLevel(startMap, skill); // a level must exist before the first frame;
   // the title screen freezes it and the attract loop swaps it for the demo maps.
   statusBar.reset(cur.level.player);
 
@@ -204,8 +245,8 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     next.level.player.autoAim = autoAimEnabled;
     next.level.player.pitch = 0;
     mouse.clearAccumulators();
-    // Every level (in play OR a demo) plays its own track, e.g. E1M5 -> D_E1M5.
-    S_ChangeMusic(levelMusicFor(next.level.map.name), true);
+    // Every level (in play OR a demo) plays its own track (with E4M1..E4M9 spmus fallback).
+    S_ChangeMusic(levelMusicFor(next.level.map.name, hasLump), true);
   }
 
   // Game mode. 'play' runs the sim; 'intermission' shows the between-level
@@ -250,30 +291,52 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       S_ChangeMusic(titleMusicFor(hasLump), false);
     }
   }
-  function playDemo(n: number): void {
-    demo = readDemo(wad, `DEMO${n}`);
-    demoTic = 0;
-    swap(loadLevel(`E${demo.episode}M${demo.map}`, demo.skill, undefined, {
-      fastMonsters: demo.fastParm,
-      respawnMonsters: demo.respawnParm,
-      noMonsters: demo.noMonsters,
-    }));
-    // Attract demos are recorded against vanilla DOOM: always keep auto-aim ON and level pitch.
-    cur.level.player.autoAim = true;
-    cur.level.player.pitch = 0;
-    mode = 'attract';
+  function playDemo(n: number): boolean {
+    const demoName = `DEMO${n}`;
+    if (wad.checkNumForName(demoName) < 0) return false;
+    try {
+      const parsed = readDemo(wad, demoName);
+      const mapName = `E${parsed.episode}M${parsed.map}`;
+      if (wad.checkNumForName(mapName) < 0) return false;
+      demo = parsed;
+      demoTic = 0;
+      swap(loadLevel(mapName, demo.skill, undefined, {
+        fastMonsters: demo.fastParm,
+        respawnMonsters: demo.respawnParm,
+        noMonsters: demo.noMonsters,
+      }));
+      // Attract demos are recorded against vanilla DOOM: always keep auto-aim ON and level pitch.
+      cur.level.player.autoAim = true;
+      cur.level.player.pitch = 0;
+      mode = 'attract';
+      return true;
+    } catch (err) {
+      console.warn(`Skipping ${demoName}:`, err);
+      demo = null;
+      return false;
+    }
   }
   function advanceDemo(): void {
-    demoSeq = (demoSeq + 1) % 6;
-    const step = attractStep(demoSeq, hasHelp2);
-    if (step.kind === 'page') showPage(step.name, step.tics);
-    else playDemo(step.num);
+    const period = hasDemo4 ? 7 : 6;
+    for (let attempt = 0; attempt < period; attempt++) {
+      demoSeq = (demoSeq + 1) % period;
+      const step = attractStep(demoSeq, hasHelp2, hasDemo4);
+      if (step.kind === 'page') {
+        const lump = hasLump(step.name) ? step.name : (hasLump('TITLEPIC') ? 'TITLEPIC' : 'CREDIT');
+        showPage(lump, step.tics);
+        return;
+      }
+      if (playDemo(step.num)) return;
+    }
+    showPage(hasLump('TITLEPIC') ? 'TITLEPIC' : 'CREDIT', 170);
   }
   let pendingMap = '';                 // where the intermission leads
   let pendingFinale = false;           // after the E1M8 tally, roll the finale
   let interAdvance = false;
   let deadAdvance = false;
 
+  /** Parse "E1M3" -> 1-based episode index 1. */
+  const episodeIndex = (name: string): number => parseInt(name.slice(1, 2), 10) || 1;
   /** Parse "E1M3" -> 0-based level index 2. */
   const levelIndex = (name: string): number => (parseInt(name.slice(3), 10) || 1) - 1;
 
@@ -284,6 +347,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     if (/^E\dM9$/i.test(finished)) didSecret = true;
     pendingMap = nextMapName(finished, secret);
     intermission.start({
+      episode: episodeIndex(finished),
       last: levelIndex(finished),
       next: levelIndex(pendingMap),
       kills: intermissionPercent(p.killCount, cur.level.totalKills),
@@ -441,8 +505,9 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   let dismissEndoom: (() => void) | null = null;
 
   // Options state the in-game menu and top web UI drive (persisted in localStorage),
-  // plus persistent browser save slots.
-  const saveStorage = defaultSaveStorage();
+  // plus persistent browser save slots (scoped per custom WAD so Shareware and
+  // Ultimate DOOM saves never overwrite each other).
+  const saveStorage = scopeSaveStorage(defaultSaveStorage(), wadInfo.saveScopeKey);
   let loadSerial = 0;
   let messagesEnabled = true;
   let screenSize = 7;
@@ -702,8 +767,9 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       return true;
     },
     music: (name) => {
-      if (wad.checkNumForName(name) < 0) return false;
-      S_ChangeMusic(name, true);
+      const resolved = name.startsWith('D_') ? levelMusicFor(name.slice(2), hasLump) : name;
+      if (wad.checkNumForName(resolved) < 0) return false;
+      S_ChangeMusic(resolved, true);
       return true;
     },
     revealMap: () => renderer.automap.cheatCycle(),
@@ -1076,6 +1142,10 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
           finale.tick();
         }
         if (finale.consumeWipe()) renderer.requestWipe();
+        const nextFinaleMusic = finale.consumeMusicChange();
+        if (nextFinaleMusic && hasLump(nextFinaleMusic)) {
+          S_ChangeMusic(nextFinaleMusic, true);
+        }
         if (finale.done) {
           finaleTicAcc = 0;
           demoSeq = -1;
@@ -1444,18 +1514,46 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   advanceDemo(); // start on the title screen, then cycle demos (DOOM's attract loop)
   requestAnimationFrame(frame);
 
-  // Pause & Render Pack controls. Always exposed (not ?dev-gated), since
-  // pausing or switching visual Render Packs is a normal user action.
+  // Pause, WAD loader & Render Pack controls. Always exposed (not ?dev-gated),
+  // since pausing, loading Ultimate DOOM (DOOM.WAD), or switching Render Packs
+  // is a normal user action.
   renderPacks.onChange(() => syncHolidayVisuals());
   wireRenderPackSelector(canvas, renderPacks, (msg) => {
     if (messagesEnabled && mode === 'play') { hudMsg = msg; hudMsgTimer = HUD_MSG_MS; }
   }, { onUserSelect: () => persistRenderPackSelection() });
   syncHolidayVisuals();
 
+  const applyWadBuffer = async (buffer: ArrayBuffer, fileName: string, autoReload = true): Promise<WadApplyResult> => {
+    const res = await storeUserWadBuffer(buffer, fileName, { store: wadStore });
+    if (res.ok && autoReload) reloadPage();
+    return res;
+  };
+  wireWadUI(canvas, {
+    getInfo: () => wadInfo,
+    loadFile: async (file: File) => applyWadBuffer(await file.arrayBuffer(), file.name, true),
+    clearPwads: async () => {
+      await clearStoredPwads(wadStore);
+      reloadPage();
+    },
+    resetToShareware: async () => {
+      await resetToSharewareWad(wadStore);
+      reloadPage();
+    },
+  });
+
   (globalThis as Record<string, unknown>).__game = {
     togglePause(): boolean { return pause.toggleToolbarPause(performance.now()); },
     setPaused(v: boolean): void { pause.setToolbarPause(v, performance.now()); },
     isPaused(): boolean { return pause.isPaused(mode, menu.active); },
+    getWadInfo(): WadInfo { return wadInfo; },
+    loadWadBuffer(buffer: ArrayBuffer, fileName: string, autoReload = true): Promise<WadApplyResult> {
+      return applyWadBuffer(buffer, fileName, autoReload);
+    },
+    async resetWad(autoReload = true): Promise<boolean> {
+      const ok = await resetToSharewareWad(wadStore);
+      if (ok && autoReload) reloadPage();
+      return ok;
+    },
     getRenderPack(): string { return renderPacks.activeId; },
     setRenderPack(id: string): Promise<boolean> { return renderPacks.select(id); },
     listRenderPacks(): Array<{ id: string; label: string; description: string }> {
@@ -1737,6 +1835,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
           automap: { active: renderer.automap.active, followMode: renderer.automap.followMode, grid: renderer.automap.grid },
           renderPack: renderPacks.activeId,
           renderPackStatus: renderPacks.status,
+          wad: wadInfo,
           crosshairDrawn: shouldDrawCrosshair({
             enabled: crosshairEnabled,
             mode,

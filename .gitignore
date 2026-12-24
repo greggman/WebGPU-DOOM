@@ -5,6 +5,11 @@ texture/**/bundles/
 .DS_Store
 ._*
 .timedemo.mjs
+.demotrace.mjs
+.visual-regression/
+.visual-regression-run.mjs
+.visual-regression.test.mjs
+test-results/
 *.wav
 *.obj
 *.exe

@@ -51,6 +51,7 @@ struct HudGlobals {
 @group(0) @binding(9) var pbrOrmAtlas    : texture_2d_array<f32>;
 @group(0) @binding(10) var pbrEmiAtlas   : texture_2d_array<f32>;
 @group(0) @binding(11) var<storage, read> pbrInfo : array<HdEntry>;
+@group(0) @binding(12) var pbrSampler : sampler; // always linear+mips: albedo may be nearest (Christmas Retro)
 
 struct Inst {
   @location(0) rect : vec4f,  // clipped x, y, w, h in 320x200 virtual space
@@ -129,11 +130,11 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
     let pUv = pe.rect.xy + clamp(in.uv, halfTexel, vec2f(1.0) - halfTexel) * pe.rect.zw;
     let pDx = duvdx * pe.rect.zw;
     let pDy = duvdy * pe.rect.zw;
-    let nSample = textureSampleGrad(pbrNormalAtlas, hdSampler, pUv, page, pDx, pDy).rgb;
-    let ormSample = textureSampleGrad(pbrOrmAtlas, hdSampler, pUv, page, pDx, pDy).rgb;
+    let nSample = textureSampleGrad(pbrNormalAtlas, pbrSampler, pUv, page, pDx, pDy).rgb;
+    let ormSample = textureSampleGrad(pbrOrmAtlas, pbrSampler, pUv, page, pDx, pDy).rgb;
     var emiSample = vec3f(0.0);
     if ((u32(pe.info.y) & PBR_FLAG_EMISSIVE) != 0u) {
-      emiSample = textureSampleGrad(pbrEmiAtlas, hdSampler, pUv, page, pDx, pDy).rgb;
+      emiSample = textureSampleGrad(pbrEmiAtlas, pbrSampler, pUv, page, pDx, pDy).rgb;
     }
     // Weapon psprites carry their exact vanilla COLORMAP row (fullbright flash
     // frames = row 0); map it onto the PBR key light instead of the sector uniform.
@@ -352,6 +353,7 @@ export function createHud2D(
       { binding: 9, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
       { binding: 10, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
       { binding: 11, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+      { binding: 12, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
     ],
   });
 
@@ -476,6 +478,7 @@ export function createHud2D(
       { binding: 9, resource: pbrOrmTex.createView({ dimension: '2d-array' }) },
       { binding: 10, resource: pbrEmiTex.createView({ dimension: '2d-array' }) },
       { binding: 11, resource: { buffer: pbrInfoBuf } },
+      { binding: 12, resource: hdSampler },
     ],
   });
   let bindGroup = makeBindGroup();

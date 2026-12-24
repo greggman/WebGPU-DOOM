@@ -78,8 +78,12 @@ export interface LevelGeometry {
   anims: LayerAnim[];
   /** Static ceiling light fixtures & nukage pool centers for realtime PBR. */
   staticLights: StaticSectorLight[];
-  /** Christmas Render Pack 3D wall light strands & outdoor F_SKY1 snow emitters. */
-  christmas: ChristmasLevelData;
+  /**
+   * Christmas Render Pack 3D wall light strands & outdoor F_SKY1 snow emitters.
+   * Generated on first access (i.e. when a Christmas pack is first used on this map)
+   * and cached per map, so other packs never pay for it.
+   */
+  readonly christmas: ChristmasLevelData;
 }
 
 /** g_game.c: sky is SKY1..SKY4 by episode (Doom 1) or SKY1/2/3 by map (Doom II). */
@@ -143,7 +147,8 @@ interface GeoCache {
   /** Wall texture names that are one half of an SW1/SW2 switch pair. */
   switches: Set<string>;
   staticLights: StaticSectorLight[];
-  christmas: ChristmasLevelData;
+  /** Lazily built by christmasFor(); null until a Christmas pack needs it. */
+  christmas: ChristmasLevelData | null;
 }
 
 // Per-map cache of everything that does NOT change when a sector's height moves:
@@ -234,7 +239,7 @@ function buildGeoCache(wad: Wad, map: DoomMap, wallTex: Map<string, Texture>, su
     surfaces: surfaceMeta ? classifySurfaces(map) : null,
     switches: surfaceMeta ? switchTextures(wallTex.keys()) : new Set(),
     staticLights: extractStaticSectorLights(map, cells),
-    christmas: extractChristmasLevelData(map, cells),
+    christmas: null,
   };
   geoCache.set(map, cache);
   return cache;
@@ -252,7 +257,7 @@ export function buildLevelGeometry(
   surfaceMeta = false,
 ): LevelGeometry {
   const cache = geoCache.get(map) ?? buildGeoCache(wad, map, wallTex, surfaceMeta);
-  const { textures, flatLayerOf, wallLayerOf, cells, skyLayer, anims, surfaces, switches, staticLights, christmas } = cache;
+  const { textures, flatLayerOf, wallLayerOf, cells, skyLayer, anims, surfaces, switches, staticLights } = cache;
 
   // 8 floats, or 9 with the packed surface meta the G-buffer builds consume.
   const F = vertexStride(surfaceMeta) / 4;
@@ -546,7 +551,10 @@ export function buildLevelGeometry(
     liquidBounds,
     skyVertices: skyScratch.subarray(0, sn) as Float32Array<ArrayBuffer>,
     skyCount: sn / 3,
-    textures, skyLayer, anims, staticLights, christmas,
+    textures, skyLayer, anims, staticLights,
+    get christmas(): ChristmasLevelData {
+      return (cache.christmas ??= extractChristmasLevelData(map, cells));
+    },
   };
 }
 

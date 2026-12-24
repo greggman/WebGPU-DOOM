@@ -56,13 +56,13 @@ export const showUVs: PostEffect = {
   wgsl: `fn mainImage(fragCoord: vec2f) -> vec4f {
     let uv = fragCoord / U.iResolution.xy;
     let suv = iUV0(uv);
-    let g = smoothstep(0.02, 0.0, min(fract(suv.x), fract(suv.y)));  // grid lines
+    let g = 1.0 - smoothstep(0.0, 0.02, min(fract(suv.x), fract(suv.y)));  // grid lines
     return vec4f(max(vec3f(suv, 0.0), vec3f(g)), 1.0);
   }`,
   glsl: `void mainImage(out vec4 c, in vec2 fc) {
     vec2 uv = fc / iResolution.xy;
     vec2 suv = iUV0(uv);
-    float g = smoothstep(0.02, 0.0, min(fract(suv.x), fract(suv.y)));
+    float g = 1.0 - smoothstep(0.0, 0.02, min(fract(suv.x), fract(suv.y)));
     c = vec4(max(vec3(suv, 0.0), vec3(g)), 1.0);
   }`,
 };

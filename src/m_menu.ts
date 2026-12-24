@@ -268,13 +268,17 @@ export class Menu {
 
     const hasLump = (name: string): boolean => hooks.hasLump ? hooks.hasLump(name) : true;
     const readLump1 = hasLump('HELP1') ? 'HELP1' : hasLump('HELP') ? 'HELP' : 'CREDIT';
-    const hasRead2 = readLump1 === 'HELP1' && hasLump('HELP2');
+    const readLump2 = readLump1 === 'HELP1' && hasLump('HELP2')
+      ? 'HELP2'
+      : readLump1 === 'HELP' && hasLump('CREDIT')
+        ? 'CREDIT'
+        : null;
 
     this.readDef2 = {
       id: 'read2',
       x: 280, y: 185,
       lastOn: 0,
-      readLump: 'HELP2',
+      readLump: readLump2 ?? 'HELP2',
       items: [{ lump: '', action: () => this.finishReadThis() }],
     };
 
@@ -286,7 +290,7 @@ export class Menu {
       items: [{
         lump: '',
         action: () => {
-          if (hasRead2) this.push(this.readDef2);
+          if (readLump2) this.push(this.readDef2);
           else this.finishReadThis();
         },
       }],
@@ -314,8 +318,12 @@ export class Menu {
       { lump: 'M_EPI2', alphaKey: 't', action: () => this.chooseEpisode(2) },
       { lump: 'M_EPI3', alphaKey: 'i', action: () => this.chooseEpisode(3) },
     ];
-    if (hooks.hasLump?.('M_EPI4') && hooks.hasEpisode?.(4)) {
-      epItems.push({ lump: 'M_EPI4', alphaKey: 't', action: () => this.chooseEpisode(4) });
+    if (hooks.hasEpisode?.(4)) {
+      epItems.push(
+        hasLump('M_EPI4')
+          ? { lump: 'M_EPI4', alphaKey: 't', action: () => this.chooseEpisode(4) }
+          : { label: 'THY FLESH CONSUMED', alphaKey: 't', action: () => this.chooseEpisode(4) },
+      );
     }
     this.episodeDef = {
       id: 'episode',

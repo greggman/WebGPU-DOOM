@@ -155,6 +155,7 @@ export interface PbrPackedAssets {
   normalBitmaps: Map<number, ImageBitmap>;
   ormBitmaps: Map<number, ImageBitmap>;
   emissiveBitmaps: Map<number, ImageBitmap>;
+  matchedCount: number;
   loadedCount: number;
   emissiveCount: number;
 }
@@ -277,6 +278,7 @@ export class PbrPackLoader {
     const hasEmissiveLayers = new Set<number>();
     const hasHudShadeLayers = new Set<number>();
     const hasLiquidLayers = new Set<number>();
+    let matchedCount = 0;
     let cursor = 0;
 
     const worker = async (): Promise<void> => {
@@ -285,6 +287,7 @@ export class PbrPackLoader {
         const upper = req.name.toUpperCase();
         const entry = manifest.categories[req.category]?.[upper];
         if (!entry) continue;
+        matchedCount++;
 
         const bundle = bundles.get(req.category) ?? null;
         const [nrmBmp, ormBmp, emiBmp] = await Promise.all([
@@ -344,6 +347,7 @@ export class PbrPackLoader {
       normalBitmaps,
       ormBitmaps,
       emissiveBitmaps,
+      matchedCount,
       loadedCount: items.length,
       emissiveCount: hasEmissiveLayers.size,
     };
@@ -398,6 +402,7 @@ export async function loadAndPackPbrLayered(
   const hasEmissiveLayers = new Set<number>();
   const hasHudShadeLayers = new Set<number>();
   const hasLiquidLayers = new Set<number>();
+  let matchedCount = 0;
   let cursor = 0;
 
   const worker = async (): Promise<void> => {
@@ -409,6 +414,7 @@ export async function loadAndPackPbrLayered(
       const useOverlay = Boolean(overlayEntry);
       const entry = overlayEntry ?? baseEntry;
       if (!entry) continue;
+      matchedCount++;
 
       const activeLoader = useOverlay ? overlayLoader : baseLoader;
       const bundle = (useOverlay ? overlayBundles : baseBundles).get(req.category) ?? null;
@@ -464,6 +470,7 @@ export async function loadAndPackPbrLayered(
     normalBitmaps,
     ormBitmaps,
     emissiveBitmaps,
+    matchedCount,
     loadedCount: items.length,
     emissiveCount: hasEmissiveLayers.size,
   };

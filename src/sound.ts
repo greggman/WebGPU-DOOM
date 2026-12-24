@@ -119,8 +119,37 @@ export function finaleMusicFor(hasLump: (name: string) => boolean): string {
   return 'D_VICTOR';
 }
 
-export function levelMusicFor(mapName: string): string {
-  return 'D_' + mapName;
+/**
+ * Vanilla s_sound.c spmus[] Episode 4 ("Thy Flesh Consumed") track table.
+ * Retail Ultimate DOOM (DOOM.WAD) ships no D_E4M1..D_E4M9 lumps and reuses
+ * tracks from Episodes 1-3; WADs that include explicit D_E4M* lumps (such as
+ * Freedoom: Phase 1 or custom PWADs) take precedence.
+ */
+export const E4_FALLBACK_MUSIC: readonly string[] = [
+  'D_E3M4', // E4M1: Hell Beneath
+  'D_E3M2', // E4M2: Perfect Hatred
+  'D_E3M3', // E4M3: Sever the Wicked
+  'D_E1M5', // E4M4: Unruly Evil
+  'D_E2M7', // E4M5: They Will Repent
+  'D_E2M4', // E4M6: Against Thee Wickedly
+  'D_E2M6', // E4M7: And Hell Followed
+  'D_E2M5', // E4M8: Unto the Cruel
+  'D_E1M9', // E4M9: Fear
+];
+
+export function levelMusicFor(
+  mapName: string,
+  hasLump?: (name: string) => boolean,
+): string {
+  const upper = mapName.toUpperCase();
+  const direct = 'D_' + upper;
+  if (!hasLump || hasLump(direct)) return direct;
+  const e4 = /^E4M([1-9])$/.exec(upper);
+  if (e4) {
+    const fallback = E4_FALLBACK_MUSIC[parseInt(e4[1], 10) - 1];
+    if (fallback && hasLump(fallback)) return fallback;
+  }
+  return direct;
 }
 
 export interface DecodedDmx {

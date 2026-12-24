@@ -1,12 +1,14 @@
 // The intermission ("finished" / "entering" screens). Ported from
-// linuxdoom-1.10/wi_stuff.c, episode-1 (shareware) data only.
+// linuxdoom-1.10/wi_stuff.c with full Episodes 1-4 (Shareware, Registered, and
+// Ultimate DOOM retail) support.
 //
-// Two screens over the animated episode map (WIMAP0 + the WIA* light anims):
+// Two screens over the episode backdrop (WIMAP0/1/2 + WIA* map anims for Ep 1-3,
+// or INTERPIC without map anims/splats/pointer for Episode 4 "Thy Flesh Consumed"):
 //   StatCount  — the finished level's name, then kills/items/secret counting
 //                up on the right while their labels sit on the left, then the
 //                completion time and the par time along the bottom.
 //   ShowNextLoc— splats on every level visited so far and a flashing "you are
-//                here" pointer on the next one.
+//                here" pointer on the next one (Ep 1-3), plus "Entering" title.
 // A "use"/fire press accelerates each stage (snap the count, then advance).
 //
 // This is browser-only display code: it never runs in the headless timedemo or
@@ -20,6 +22,7 @@ import { S_StartSound } from './s_sound.js';
 
 const TICRATE = 35;
 const NUMMAPS = 9;
+const NUMEPISODES = 4;
 
 // Vanilla g_game.c par time tables in seconds.
 export const PAR_E1: readonly number[] = [30, 75, 120, 90, 165, 180, 180, 30, 165];
@@ -92,26 +95,79 @@ const SP_TIMEX = 16;
 const SP_TIMEY = 200 - 32;
 const SHOWNEXTLOCDELAY = 4;
 
-// Where each level sits on the episode-1 world map (wi_stuff.c lnodes[0]).
-const LNODES: [number, number][] = [
-  [185, 164], [148, 143], [69, 122], [209, 102], [116, 89],
-  [166, 55], [71, 56], [135, 29], [71, 24],
+// Where each level sits on the Episode 1-3 world maps (wi_stuff.c lnodes[0..2]).
+export const LNODES: readonly (readonly [number, number][])[] = [
+  // Episode 1 (Knee-Deep in the Dead)
+  [
+    [185, 164], [148, 143], [69, 122], [209, 102], [116, 89],
+    [166, 55], [71, 56], [135, 29], [71, 24],
+  ],
+  // Episode 2 (The Shores of Hell)
+  [
+    [254, 25], [97, 50], [188, 64], [128, 78], [214, 92],
+    [133, 130], [208, 136], [148, 140], [235, 158],
+  ],
+  // Episode 3 (Inferno)
+  [
+    [156, 168], [48, 154], [174, 95], [265, 75], [130, 48],
+    [279, 23], [198, 48], [140, 25], [281, 136],
+  ],
 ];
 
-// The blinking lights on the episode-1 map (wi_stuff.c epsd0animinfo). Every
-// entry is ANIM_ALWAYS with three frames cycling every TICRATE/3 tics; only the
-// location differs. Frame lumps are WIA0<anim><frame>, e.g. WIA00000.
-const ANIM_LOCS: [number, number][] = [
-  [224, 104], [184, 160], [112, 136], [72, 112], [88, 96],
-  [64, 48], [192, 40], [136, 16], [80, 16], [64, 24],
-];
+interface AnimDef {
+  type: 'always' | 'level';
+  period: number;
+  nanims: number;
+  loc: readonly [number, number];
+  /** For ANIM_LEVEL (Episode 2): next-level index that reveals this stage. */
+  data1?: number;
+  /** Lump index in WIA<epsd><idx><frame> (E2 reuses WIA10400 for stage 8). */
+  lumpIndex: number;
+}
+
 const ANIM_PERIOD = (TICRATE / 3) | 0;
-const ANIM_FRAMES = 3;
+const ANIM_PERIOD_E3_LAST = (TICRATE / 4) | 0;
+
+// Vanilla wi_stuff.c epsd0animinfo / epsd1animinfo / epsd2animinfo.
+const EP_ANIMS: readonly (readonly AnimDef[])[] = [
+  // Episode 1: 10 always-blinking lights (WIA00000..WIA00902)
+  [
+    [224, 104], [184, 160], [112, 136], [72, 112], [88, 96],
+    [64, 48], [192, 40], [136, 16], [80, 16], [64, 24],
+  ].map((loc, i): AnimDef => ({
+    type: 'always', period: ANIM_PERIOD, nanims: 3, loc: loc as [number, number], lumpIndex: i,
+  })),
+  // Episode 2: Tower of Babel construction stages (WIA10000..WIA10702)
+  [
+    { type: 'level', period: ANIM_PERIOD, nanims: 1, loc: [128, 136], data1: 1, lumpIndex: 0 },
+    { type: 'level', period: ANIM_PERIOD, nanims: 1, loc: [128, 136], data1: 2, lumpIndex: 1 },
+    { type: 'level', period: ANIM_PERIOD, nanims: 1, loc: [128, 136], data1: 3, lumpIndex: 2 },
+    { type: 'level', period: ANIM_PERIOD, nanims: 1, loc: [128, 136], data1: 4, lumpIndex: 3 },
+    { type: 'level', period: ANIM_PERIOD, nanims: 1, loc: [128, 136], data1: 5, lumpIndex: 4 },
+    { type: 'level', period: ANIM_PERIOD, nanims: 1, loc: [128, 136], data1: 6, lumpIndex: 5 },
+    { type: 'level', period: ANIM_PERIOD, nanims: 1, loc: [128, 136], data1: 7, lumpIndex: 6 },
+    { type: 'level', period: ANIM_PERIOD, nanims: 3, loc: [192, 144], data1: 8, lumpIndex: 7 },
+    { type: 'level', period: ANIM_PERIOD, nanims: 1, loc: [128, 136], data1: 8, lumpIndex: 4 },
+  ],
+  // Episode 3: 6 always-animated flames/geysers (WIA20000..WIA20502)
+  [
+    { type: 'always', period: ANIM_PERIOD, nanims: 3, loc: [104, 168], lumpIndex: 0 },
+    { type: 'always', period: ANIM_PERIOD, nanims: 3, loc: [40, 136], lumpIndex: 1 },
+    { type: 'always', period: ANIM_PERIOD, nanims: 3, loc: [160, 96], lumpIndex: 2 },
+    { type: 'always', period: ANIM_PERIOD, nanims: 3, loc: [104, 80], lumpIndex: 3 },
+    { type: 'always', period: ANIM_PERIOD, nanims: 3, loc: [120, 32], lumpIndex: 4 },
+    { type: 'always', period: ANIM_PERIOD_E3_LAST, nanims: 3, loc: [40, 0], lumpIndex: 5 },
+  ],
+  // Episode 4 (Ultimate DOOM): static INTERPIC, zero map animations.
+  [],
+];
 
 const pad2 = (n: number): string => (n < 10 ? '0' + n : '' + n);
 
 export interface WIStart {
-  /** 0-based index of the finished level (E1M1 = 0). */
+  /** 1-based episode number (1..4). Defaults to 1. */
+  episode?: number;
+  /** 0-based index of the finished level (E*M1 = 0). */
   last: number;
   /** 0-based index of the level being entered. */
   next: number;
@@ -141,28 +197,42 @@ export interface Intermission {
   draw(patchOf: Map<string, IndexedImage>): Quad[];
 }
 
-/** Every WAD lump the intermission needs, for the HUD atlas. */
+/** Every WAD lump the intermission needs across Episodes 1-4, for the HUD atlas. */
 export function wiLumps(): string[] {
   const names = [
-    'WIMAP0', 'WIF', 'WIENTER', 'WIOSTK', 'WIOSTI', 'WISCRT2',
+    'WIMAP0', 'WIMAP1', 'WIMAP2', 'INTERPIC',
+    'WIF', 'WIENTER', 'WIOSTK', 'WIOSTI', 'WISCRT2',
     'WITIME', 'WIPAR', 'WIPCNT', 'WICOLON', 'WIMINUS', 'WISUCKS',
     'WISPLAT', 'WIURH0', 'WIURH1',
   ];
   for (let i = 0; i <= 9; i++) names.push('WINUM' + i);
-  for (let i = 0; i < NUMMAPS; i++) names.push('WILV0' + i);
-  for (let a = 0; a < ANIM_LOCS.length; a++)
-    for (let f = 0; f < ANIM_FRAMES; f++) names.push('WIA0' + pad2(a) + pad2(f));
+  for (let ep = 0; ep < NUMEPISODES; ep++) {
+    for (let i = 0; i < NUMMAPS; i++) names.push(`WILV${ep}${i}`);
+  }
+  const seenAnim = new Set<string>();
+  for (let ep = 0; ep < EP_ANIMS.length; ep++) {
+    for (const a of EP_ANIMS[ep]) {
+      for (let f = 0; f < a.nanims; f++) {
+        const lump = `WIA${ep}${pad2(a.lumpIndex)}${pad2(f)}`;
+        if (!seenAnim.has(lump)) {
+          seenAnim.add(lump);
+          names.push(lump);
+        }
+      }
+    }
+  }
   return names;
 }
 
 export function createIntermission(): Intermission {
-  // Per-animation runtime: ctr is the current frame (-1 = not yet shown).
-  const anims = ANIM_LOCS.map(() => ({ ctr: -1, nexttic: 0 }));
+  // Per-animation runtime for the active episode: ctr is the current frame (-1 = hidden).
+  let anims: { def: AnimDef; ctr: number; nexttic: number }[] = [];
 
   let bcnt = 0;                 // background tic counter (drives anims + sound cadence)
   let state: 'stat' | 'next' | 'done' = 'stat';
   let accelerate = false;
 
+  let epsd = 0;                 // 0-based episode (0..3)
   let last = 0, next = 0;
   let episodeEnd = false; // last level of the episode: skip the "entering" screen
   let didsecret = false;  // secret level visited: splat node 8 on the world map
@@ -177,19 +247,32 @@ export function createIntermission(): Intermission {
   const wi: Intermission = { done: false, start, tick, advance, draw };
 
   function initAnimatedBack(): void {
-    for (let i = 0; i < anims.length; i++) {
-      anims[i].ctr = -1;
-      // Stagger the initial phase so the lights don't blink in unison. Vanilla
-      // uses M_Random here; a fixed offset is fine (display-only, demo-safe).
-      anims[i].nexttic = bcnt + 1 + ((i * 7) % ANIM_PERIOD);
-    }
+    const defs = EP_ANIMS[epsd] ?? [];
+    anims = defs.map((def, i) => ({
+      def,
+      ctr: -1,
+      // Stagger initial phase for ANIM_ALWAYS; ANIM_LEVEL wakes immediately when reached.
+      nexttic: def.type === 'always'
+        ? bcnt + 1 + ((i * 7) % def.period)
+        : bcnt + 1,
+    }));
   }
 
   function updateAnimatedBack(): void {
-    for (const a of anims) {
-      if (bcnt >= a.nexttic) {
-        if (++a.ctr >= ANIM_FRAMES) a.ctr = 0;
-        a.nexttic = bcnt + ANIM_PERIOD;
+    for (let i = 0; i < anims.length; i++) {
+      const a = anims[i];
+      if (bcnt < a.nexttic) continue;
+      if (a.def.type === 'always') {
+        if (++a.ctr >= a.def.nanims) a.ctr = 0;
+        a.nexttic = bcnt + a.def.period;
+      } else if (a.def.type === 'level') {
+        // Vanilla wi_stuff.c: E2 Tower of Babel stages appear once reaching that level
+        // (and animation 7 — the E2M9 fire — only appears on ShowNextLoc).
+        if (!(state === 'stat' && i === 7) && next === a.def.data1) {
+          a.ctr++;
+          if (a.ctr >= a.def.nanims) a.ctr = a.def.nanims - 1;
+          a.nexttic = bcnt + a.def.period;
+        }
       }
     }
   }
@@ -211,7 +294,9 @@ export function createIntermission(): Intermission {
   }
 
   function start(a: WIStart): void {
-    last = a.last; next = a.next;
+    epsd = Math.max(0, Math.min(NUMEPISODES - 1, (a.episode ?? 1) - 1));
+    last = Math.max(0, Math.min(NUMMAPS - 1, a.last));
+    next = Math.max(0, Math.min(NUMMAPS - 1, a.next));
     episodeEnd = a.episodeEnd ?? false;
     didsecret = a.didsecret ?? false;
     tKills = a.kills; tItems = a.items; tSecret = a.secret;
@@ -294,11 +379,31 @@ export function createIntermission(): Intermission {
   // All coordinates are wi_stuff.c's V_DrawPatch origins; the HUD applies the
   // patch's own left/top offset, exactly as V_DrawPatch does.
 
+  function backgroundLump(patchOf: Map<string, IndexedImage>): string {
+    if (epsd === 3) {
+      if (patchOf.has('INTERPIC')) return 'INTERPIC';
+      return patchOf.has('WIMAP0') ? 'WIMAP0' : 'INTERPIC';
+    }
+    const mapName = `WIMAP${epsd}`;
+    if (patchOf.has(mapName)) return mapName;
+    if (patchOf.has('INTERPIC')) return 'INTERPIC';
+    return 'WIMAP0';
+  }
+
+  function levelPatchName(patchOf: Map<string, IndexedImage>, idx: number): string {
+    const exact = `WILV${epsd}${idx}`;
+    if (patchOf.has(exact)) return exact;
+    return `WILV0${idx}`;
+  }
+
   function draw(patchOf: Map<string, IndexedImage>): Quad[] {
-    const q: Quad[] = [{ name: 'WIMAP0', x: 0, y: 0 }];
-    for (let i = 0; i < anims.length; i++) {
-      if (anims[i].ctr >= 0) {
-        q.push({ name: 'WIA0' + pad2(i) + pad2(anims[i].ctr), x: ANIM_LOCS[i][0], y: ANIM_LOCS[i][1] });
+    const q: Quad[] = [{ name: backgroundLump(patchOf), x: 0, y: 0 }];
+    for (const a of anims) {
+      if (a.ctr >= 0) {
+        const lump = `WIA${epsd}${pad2(a.def.lumpIndex)}${pad2(a.ctr)}`;
+        if (patchOf.has(lump)) {
+          q.push({ name: lump, x: a.def.loc[0], y: a.def.loc[1] });
+        }
       }
     }
     if (state === 'next') drawShowNextLoc(q, patchOf);
@@ -366,7 +471,7 @@ export function createIntermission(): Intermission {
 
     // "Level name" then "finished", centered near the top.
     let y = WI_TITLEY;
-    const nameH = centered(q, patchOf, 'WILV0' + last, y);
+    const nameH = centered(q, patchOf, levelPatchName(patchOf, last), y);
     y += ((5 * nameH) / 4) | 0;
     centered(q, patchOf, 'WIF', y);
 
@@ -379,15 +484,19 @@ export function createIntermission(): Intermission {
     q.push({ name: 'WISCRT2', x: SP_STATSX, y: SP_STATSY + 2 * lh });
     drawPercent(q, patchOf, right, SP_STATSY + 2 * lh, cntSecret);
 
-    // Time and par along the bottom.
+    // Time and par along the bottom. Episode 4 has no official par times in Ultimate DOOM.
     q.push({ name: 'WITIME', x: SP_TIMEX, y: SP_TIMEY });
     drawTime(q, patchOf, 160 - SP_TIMEX, SP_TIMEY, cntTime);
-    q.push({ name: 'WIPAR', x: 160 + SP_TIMEX, y: SP_TIMEY });
-    drawTime(q, patchOf, 320 - SP_TIMEX, SP_TIMEY, cntPar);
+    if (epsd < 3 || tPar > 0) {
+      q.push({ name: 'WIPAR', x: 160 + SP_TIMEX, y: SP_TIMEY });
+      drawTime(q, patchOf, 320 - SP_TIMEX, SP_TIMEY, cntPar);
+    }
   }
 
   function drawOnLnode(q: Quad[], patchOf: Map<string, IndexedImage>, n: number, names: string[]): void {
-    const [lx, ly] = LNODES[n];
+    const nodes = LNODES[epsd];
+    if (!nodes || !nodes[n]) return;
+    const [lx, ly] = nodes[n];
     for (const name of names) {
       const img = patchOf.get(name);
       if (!img) continue;
@@ -400,19 +509,22 @@ export function createIntermission(): Intermission {
   }
 
   function drawShowNextLoc(q: Quad[], patchOf: Map<string, IndexedImage>): void {
-    // A splat on every level already finished (E1M9 is the secret exception).
-    const splatLast = last === 8 ? next - 1 : last;
-    for (let i = 0; i <= splatLast; i++) drawOnLnode(q, patchOf, i, ['WISPLAT']);
-    // Splat the secret level once completed (wi_stuff.c: if (wbs->didsecret)).
-    if (didsecret) drawOnLnode(q, patchOf, 8, ['WISPLAT']);
-    // Flashing "you are here" on the level being entered.
-    if (pointerOn) drawOnLnode(q, patchOf, next, ['WIURH0', 'WIURH1']);
+    // Episodes 1-3 show world-map splats and the flashing "You Are Here" pointer.
+    // Episode 4 uses static INTERPIC with no map nodes (wi_stuff.c: if (wbs->epsd != 3)).
+    if (epsd < 3) {
+      const splatLast = last === 8 ? next - 1 : last;
+      for (let i = 0; i <= splatLast; i++) drawOnLnode(q, patchOf, i, ['WISPLAT']);
+      // Splat the secret level once completed (wi_stuff.c: if (wbs->didsecret)).
+      if (didsecret) drawOnLnode(q, patchOf, 8, ['WISPLAT']);
+      // Flashing "you are here" on the level being entered.
+      if (pointerOn) drawOnLnode(q, patchOf, next, ['WIURH0', 'WIURH1']);
+    }
 
     // "Entering" then the next level's name, centered near the top.
     let y = WI_TITLEY;
     const enterH = centered(q, patchOf, 'WIENTER', y);
     y += ((5 * enterH) / 4) | 0;
-    centered(q, patchOf, 'WILV0' + next, y);
+    centered(q, patchOf, levelPatchName(patchOf, next), y);
   }
 
   return wi;

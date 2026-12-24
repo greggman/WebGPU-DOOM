@@ -1030,7 +1030,10 @@ export function createWebGL2Backend(
           loadAndPackUpscaledLayered(hudReqs.length, hudReqs, baseLoader, overlayLoader),
         ]);
         if (!sprPacked || !hudPacked) return false;
-        if (sprPacked.loadedCount === 0 && hudPacked.loadedCount === 0) return false;
+        if (sprPacked.loadedCount === 0 && hudPacked.loadedCount === 0 &&
+            (sprPacked.matchedCount > 0 || hudPacked.matchedCount > 0)) {
+          return false;
+        }
 
         const hasWorldAssets = Boolean(
           (baseManifest && (Object.keys(baseManifest.categories.walls).length > 0 || Object.keys(baseManifest.categories.flats).length > 0)) ||
@@ -1118,14 +1121,21 @@ export function createWebGL2Backend(
   ): Promise<PbrGlSet | null> => {
     let p = hudPbrSets.get(key);
     if (!p) {
-      p = loadAndPackPbrLayered(hudReqs.length, reqs, baseLoader, overlayLoader).then((packed) => packed && {
-        key,
-        normalTex: uploadPackedAtlasTexture(packed.layout, packed.normalBitmaps, '#8080ff', false),
-        ormTex: uploadPackedAtlasTexture(packed.layout, packed.ormBitmaps, '#ffc000', false),
-        emiTex: packed.emissiveCount > 0
-          ? uploadPackedAtlasTexture(packed.layout, packed.emissiveBitmaps, '#000000', false)
-          : makeSolidArrayTex(0, 0, 0, 255),
-        infoData: packed.layout.infoData,
+      p = loadAndPackPbrLayered(hudReqs.length, reqs, baseLoader, overlayLoader).then((packed) => {
+        if (!packed || (packed.matchedCount > 0 && packed.loadedCount === 0)) return null;
+        return {
+          key,
+          normalTex: packed.loadedCount > 0
+            ? uploadPackedAtlasTexture(packed.layout, packed.normalBitmaps, '#8080ff', false)
+            : makeSolidArrayTex(128, 128, 255, 255),
+          ormTex: packed.loadedCount > 0
+            ? uploadPackedAtlasTexture(packed.layout, packed.ormBitmaps, '#ffc000', false)
+            : makeSolidArrayTex(255, 192, 0, 255),
+          emiTex: packed.emissiveCount > 0
+            ? uploadPackedAtlasTexture(packed.layout, packed.emissiveBitmaps, '#000000', false)
+            : makeSolidArrayTex(0, 0, 0, 255),
+          infoData: packed.layout.infoData,
+        };
       });
       hudPbrSets.set(key, p);
       void p.then((set) => { if (!set) hudPbrSets.delete(key); });
@@ -1164,12 +1174,16 @@ export function createWebGL2Backend(
           loadAndPackPbrLayered(sprTex.length, sprReqs, baseLoader, overlayLoader),
           getHudPbrSet(hudKey, hudPbrReqs, baseLoader, overlayHasHud ? overlayLoader : null),
         ]);
-        if (!sprPacked || sprPacked.loadedCount === 0 || !hudSet) return false;
+        if (!sprPacked || (sprPacked.matchedCount > 0 && sprPacked.loadedCount === 0) || !hudSet) return false;
 
         cache.spriteSet = {
           key: cache.key,
-          normalTex: uploadPackedAtlasTexture(sprPacked.layout, sprPacked.normalBitmaps, '#8080ff', true),
-          ormTex: uploadPackedAtlasTexture(sprPacked.layout, sprPacked.ormBitmaps, '#ffc000', false),
+          normalTex: sprPacked.loadedCount > 0
+            ? uploadPackedAtlasTexture(sprPacked.layout, sprPacked.normalBitmaps, '#8080ff', true)
+            : makeSolidArrayTex(128, 128, 255, 255),
+          ormTex: sprPacked.loadedCount > 0
+            ? uploadPackedAtlasTexture(sprPacked.layout, sprPacked.ormBitmaps, '#ffc000', false)
+            : makeSolidArrayTex(255, 192, 0, 255),
           emiTex: sprPacked.emissiveCount > 0
             ? uploadPackedAtlasTexture(sprPacked.layout, sprPacked.emissiveBitmaps, '#000000', false)
             : makeSolidArrayTex(0, 0, 0, 255),
@@ -1220,10 +1234,14 @@ export function createWebGL2Backend(
     }));
     const packed = await loadAndPackPbrLayered(currentWorldTextures.length, reqs, baseLoader, overlayLoader);
     if (!pbrRequestCurrent(cache, gen)) return 'stale';
-    if (!packed || packed.loadedCount === 0) return 'failed';
+    if (!packed || (packed.matchedCount > 0 && packed.loadedCount === 0)) return 'failed';
 
-    const normalTex = uploadPackedAtlasTexture(packed.layout, packed.normalBitmaps, '#8080ff', true);
-    const ormTex = uploadPackedAtlasTexture(packed.layout, packed.ormBitmaps, '#ffc000', false);
+    const normalTex = packed.loadedCount > 0
+      ? uploadPackedAtlasTexture(packed.layout, packed.normalBitmaps, '#8080ff', true)
+      : makeSolidArrayTex(128, 128, 255, 255);
+    const ormTex = packed.loadedCount > 0
+      ? uploadPackedAtlasTexture(packed.layout, packed.ormBitmaps, '#ffc000', false)
+      : makeSolidArrayTex(255, 192, 0, 255);
     const emiTex = packed.emissiveCount > 0
       ? uploadPackedAtlasTexture(packed.layout, packed.emissiveBitmaps, '#000000', false)
       : makeSolidArrayTex(0, 0, 0, 255);
@@ -1482,6 +1500,10 @@ export function createWebGL2Backend(
   }
 
   function makeAtlas(textures: Texture[]): void {
+    const maxLayers = Number(gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS) || 256);
+    if (textures.length > maxLayers) {
+      throw new Error(`Level requires ${textures.length} texture array layers, exceeding WebGL2 MAX_ARRAY_TEXTURE_LAYERS (${maxLayers}).`);
+    }
     let maxW = 1, maxH = 1;
     for (const t of textures) { maxW = Math.max(maxW, t.width); maxH = Math.max(maxH, t.height); }
     if (atlas) gl.deleteTexture(atlas);

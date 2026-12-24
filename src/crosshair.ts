@@ -7,7 +7,8 @@
 // center — at any viewport aspect ratio.
 
 import type { IndexedImage } from './patch.js';
-import { VIRT_W, VIRT_H, type Quad } from './hud2d.js';
+import type { Quad } from './hud2d.js';
+import { VIRT_W, VIRT_H } from './view.js';
 import { SID_HUD } from './spriteid.js';
 
 export const CROSSHAIR_PATCH_NAME = '__CROSSHAIR';

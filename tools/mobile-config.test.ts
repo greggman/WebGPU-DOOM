@@ -515,7 +515,7 @@ describe('Mobile web config sheet docking, tabs, pause hooks, and desktop round-
     h.controlsUi.destroy();
   });
 
-  it('uses a single unified Settings view (no tabs) on plain pages (index.html / index-webgl2.html)', () => {
+  it('uses a single unified Settings view (no tabs) on minimal pages without #filter-panel', () => {
     const h = buildTestPage({ postProcess: false, touchActive: true, compactViewport: true });
     assert.equal(h.ui.isMobileMode(), true);
     assert.equal(h.doc.querySelector('#mcfg-tab-controls'), null, 'no redundant tab bar on plain pages');

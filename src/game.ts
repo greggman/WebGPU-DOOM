@@ -1709,6 +1709,7 @@ export async function runGame(
         noMonsters?: boolean;
         screenSize?: number;
         showMessages?: boolean;
+        autoAim?: boolean;
       }): { map: string; skill: number } {
         menu.close();
         pause.setUserPaused(false, performance.now());
@@ -1727,7 +1728,7 @@ export async function runGame(
           respawnMonsters: opts.respawnMonsters,
           noMonsters: opts.noMonsters,
         }));
-        cur.level.player.autoAim = true;
+        cur.level.player.autoAim = opts.autoAim ?? true;
         cur.level.player.pitch = 0;
         mode = 'play';
         devFrozen = true;

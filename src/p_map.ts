@@ -76,6 +76,8 @@ export function P_SetMapLevel(l: PlaysimMap, e: MapEnv): void {
   level = l;
   map = l.source;
   mapEnv = e;
+  lineTarget = null;
+  lastShootTarget = null;
   P_SetTraceLevel(l);
 }
 

@@ -326,6 +326,8 @@ export interface ScriptedScenario extends BaseScenario {
   fastMonsters?: boolean;
   respawnMonsters?: boolean;
   noMonsters?: boolean;
+  /** WebGPU-DOOM vertical auto-aim toggle (default true = vanilla DOOM). */
+  autoAim?: boolean;
   timeline: CompiledTimeline;
   frameLabels?: Record<number, string>;
 }

@@ -79,6 +79,62 @@ function buildScriptedWeaponsAndAutomapScenario(): VisualScenario {
   };
 }
 
+function buildChainsawTimeline() {
+  const tb = new TimelineBuilder();
+  // E1M5 Phobos Lab (flat z=0 floor around the Shotgun Guy):
+  // Give chainsaw via idchoppers, raise it, cross the bridge, wake the Shotgun Guy
+  // so his hitscan A_SPosAttack runs (populating global lineTarget), then rush in
+  // for two continuous chainsaw hits (exercising ANG90/20 & ANG90/21 turn math +
+  // MF_JUSTATTACKED pull), stop firing, turn 110° away toward thin air, and fire
+  // the chainsaw into empty space — the camera must NOT snap back!
+  tb.idle(1)
+    .cheat('idchoppers')
+    .selectWeapon(0, 35)
+    .turnDegrees(-10, 2)
+    .moveForward(50, 34)
+    .turnDegrees(10, 2)
+    .moveForward(50, 14)
+    .turnDegrees(-42, 3)
+    .fire(4)
+    .idle(63)
+    .turnDegrees(86, 4)
+    .moveForward(50, 6)
+    .fire(4).capture()   // Frame 1: 1st chainsaw bite on Shotgun Guy (exercises ANG90/21)
+    .fire(4).capture()   // Frame 2: 2nd continuous chainsaw bite + MF_JUSTATTACKED pull
+    .idle(4)             // Release fire -> cleanly returns to S_SAW ready state
+    .turnDegrees(110, 5) // Turn 110° away toward empty corridor / thin air
+    .capture()           // Frame 3: facing thin air BEFORE attacking again
+    .fire(12).capture(); // Frame 4: attacking thin air — angle must match Original DOOM!
+  return tb.build();
+}
+
+function buildChainsawScenario(autoAim: boolean): VisualScenario {
+  const timeline = buildChainsawTimeline();
+  const [tHit1, tHit2, tTurnAway, tThinAir] = timeline.captureTics;
+  return {
+    id: autoAim ? 'scripted-e1m5-chainsaw' : 'scripted-e1m5-chainsaw-no-autoaim',
+    name: autoAim
+      ? 'Chainsaw Combat & Thin-Air Turn-Away (Vanilla Auto-Aim)'
+      : 'Chainsaw Combat & Thin-Air Turn-Away (Auto-Aim OFF)',
+    description: autoAim
+      ? 'E1M5 chainsaw combat verifying exact ANG90/20 & ANG90/21 integer turn parity, MF_JUSTATTACKED forward pull, and thin-air swing control vs Original DOOM.'
+      : 'E1M5 chainsaw combat with Auto-Aim OFF verifying thin-air swings never fall back to a stale global lineTarget and snap/lock the player angle.',
+    kind: 'scripted',
+    episode: 1,
+    map: 5,
+    skill: 2,
+    showMessages: false,
+    autoAim,
+    timeline,
+    frameLabels: {
+      [tHit1]: 'Chainsaw bite #1 on Shotgun Guy',
+      [tHit2]: 'Chainsaw bite #2 (continuous pull)',
+      [tTurnAway]: 'Turned 110 deg away (before thin-air fire)',
+      [tThinAir]: 'Sawing thin air (no angle snap/lock)',
+    },
+  };
+}
+
 export const SCENARIOS: readonly VisualScenario[] = [
   {
     id: 'title-screen',
@@ -144,4 +200,6 @@ export const SCENARIOS: readonly VisualScenario[] = [
   },
   buildCustomE1M1LmpScenario(),
   buildScriptedWeaponsAndAutomapScenario(),
+  buildChainsawScenario(true),
+  buildChainsawScenario(false),
 ];

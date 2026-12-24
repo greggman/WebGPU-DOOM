@@ -1,17 +1,25 @@
 // Episode finale sequence. Ported from linuxdoom-1.10/f_finale.c.
 //
-// Stage 0 (F_TextWrite): tiles the episode's flat (FLOOR4_8 for Episode 1) across
-// 320x200 and reveals the victory text one character every TEXTSPEED (3) tics at
-// 35Hz. Fire/use/click skips straight to the full text, and a second press (or
-// waiting TEXTWAIT tics after completion) wipes to Stage 1.
-// Stage 1 (F_Drawer): displays the episode victory splash (HELP2 in shareware,
-// CREDIT in registered/retail Doom 1). Pressing fire/use/click finishes.
+// Stage 0 (F_TextWrite): tiles the episode's flat (FLOOR4_8 / SFLR6_1 /
+// MFLR8_4 / MFLR8_3) across 320x200 and reveals the victory text one character
+// every TEXTSPEED (3) tics at 35Hz. Fire/use/click skips straight to the full
+// text, and a second press (or waiting TEXTWAIT tics after completion) wipes to
+// Stage 1.
+// Stage 1 (F_Drawer): displays the episode victory screen:
+//   - Episode 1: HELP2 (shareware) or CREDIT (registered/retail)
+//   - Episode 2: VICTORY2
+//   - Episode 3: PFUB1 (meadow) -> wipe to PFUB2 (Daisy) + END0..END6 ("THE END")
+//   - Episode 4: ENDPIC (Ultimate DOOM)
 
 import type { Quad } from './hud2d.js';
 import type { IndexedImage } from './patch.js';
+import { S_StartSound } from './s_sound.js';
 
 export const TEXTSPEED = 3;
 export const TEXTWAIT = 250;
+const BUNNY_HOLD_TICS = 230;
+const BUNNY_END_START = 360;
+const BUNNY_END_STEP = 5;
 
 // d_englsh.h episode victory texts.
 export const E1TEXT =
@@ -95,9 +103,13 @@ export function finaleFlats(): string[] {
   return [...EP_FLATS];
 }
 
-/** Splash patch lumps used in stage 1 of finales. */
+/** Splash patch lumps used in stage 1 of finales across Episodes 1-4. */
 export function finaleLumps(): string[] {
-  return ['HELP2', 'CREDIT', 'VICTORY2', 'ENDPIC'];
+  return [
+    'HELP2', 'CREDIT', 'VICTORY2', 'ENDPIC',
+    'PFUB1', 'PFUB2',
+    'END0', 'END1', 'END2', 'END3', 'END4', 'END5', 'END6',
+  ];
 }
 
 export interface FinaleStart {
@@ -108,6 +120,7 @@ export interface FinaleStart {
 }
 
 export interface Finale {
+  readonly episode: number;
   readonly stage: 0 | 1;
   readonly count: number;
   readonly done: boolean;
@@ -119,10 +132,13 @@ export interface Finale {
   tick(): void;
   advance(): void;
   consumeWipe(): boolean;
+  /** Returns a new music lump name once when a stage transition changes music (e.g. D_BUNNY). */
+  consumeMusicChange(): string | null;
   draw(patchOf: Map<string, IndexedImage>): Quad[];
 }
 
 export function createFinale(): Finale {
+  let episode = 1;
   let stage: 0 | 1 = 0;
   let count = 0;
   let done = false;
@@ -130,6 +146,9 @@ export function createFinale(): Finale {
   let splash = 'HELP2';
   let text = E1TEXT;
   let wipePending = false;
+  let musicPending: string | null = null;
+  let bunnyRevealed = false;
+  let bunnyEndStage = -1;
 
   function visibleCharCount(): number {
     const c = Math.floor((count - 10) / TEXTSPEED);
@@ -140,10 +159,16 @@ export function createFinale(): Finale {
   function enterStage1(): void {
     stage = 1;
     count = 0;
+    bunnyRevealed = false;
+    bunnyEndStage = -1;
     wipePending = true;
+    if (episode === 3) {
+      musicPending = 'D_BUNNY';
+    }
   }
 
   return {
+    get episode() { return episode; },
     get stage() { return stage; },
     get count() { return count; },
     get done() { return done; },
@@ -153,17 +178,21 @@ export function createFinale(): Finale {
     get visibleChars() { return visibleCharCount(); },
 
     start(opts: FinaleStart = {}): void {
-      const ep = Math.max(1, Math.min(4, opts.episode ?? 1));
+      episode = Math.max(1, Math.min(4, opts.episode ?? 1));
       const shareware = opts.shareware ?? true;
       stage = 0;
       count = 0;
       done = false;
       wipePending = false;
-      text = EP_TEXTS[ep - 1] ?? E1TEXT;
-      flat = EP_FLATS[ep - 1] ?? 'FLOOR4_8';
-      if (ep === 1) splash = shareware ? 'HELP2' : 'CREDIT';
-      else if (ep === 2) splash = 'VICTORY2';
-      else if (ep === 4) splash = 'ENDPIC';
+      musicPending = null;
+      bunnyRevealed = false;
+      bunnyEndStage = -1;
+      text = EP_TEXTS[episode - 1] ?? E1TEXT;
+      flat = EP_FLATS[episode - 1] ?? 'FLOOR4_8';
+      if (episode === 1) splash = shareware ? 'HELP2' : 'CREDIT';
+      else if (episode === 2) splash = 'VICTORY2';
+      else if (episode === 3) splash = 'PFUB1';
+      else if (episode === 4) splash = 'ENDPIC';
       else splash = 'CREDIT';
     },
 
@@ -172,6 +201,18 @@ export function createFinale(): Finale {
       count++;
       if (stage === 0 && count > text.length * TEXTSPEED + TEXTWAIT) {
         enterStage1();
+      } else if (stage === 1 && episode === 3) {
+        if (!bunnyRevealed && count >= BUNNY_HOLD_TICS) {
+          bunnyRevealed = true;
+          wipePending = true;
+        }
+        if (bunnyRevealed && count >= BUNNY_END_START) {
+          const nextEnd = Math.min(6, Math.floor((count - BUNNY_END_START) / BUNNY_END_STEP));
+          if (nextEnd > bunnyEndStage) {
+            bunnyEndStage = nextEnd;
+            if (bunnyEndStage > 0) S_StartSound(null, 'sfx_pistol');
+          }
+        }
       }
     },
 
@@ -185,6 +226,11 @@ export function createFinale(): Finale {
           // Pressing once the text is complete transitions immediately to stage 1.
           enterStage1();
         }
+      } else if (episode === 3 && !bunnyRevealed) {
+        bunnyRevealed = true;
+        count = BUNNY_END_START;
+        bunnyEndStage = 6;
+        wipePending = true;
       } else {
         done = true;
       }
@@ -196,8 +242,25 @@ export function createFinale(): Finale {
       return true;
     },
 
+    consumeMusicChange(): string | null {
+      const m = musicPending;
+      musicPending = null;
+      return m;
+    },
+
     draw(patchOf: Map<string, IndexedImage>): Quad[] {
       if (stage === 1) {
+        if (episode === 3 && patchOf.has('PFUB1') && patchOf.has('PFUB2')) {
+          const bg = bunnyRevealed ? 'PFUB2' : 'PFUB1';
+          const quads: Quad[] = [{ name: bg, x: 0, y: 0 }];
+          if (bunnyRevealed && bunnyEndStage >= 0) {
+            const endName = `END${Math.min(6, bunnyEndStage)}`;
+            if (patchOf.has(endName)) {
+              quads.push({ name: endName, x: (320 - 13 * 8) >> 1, y: (200 - 8 * 8) >> 1 });
+            }
+          }
+          return quads;
+        }
         const name = patchOf.has(splash) ? splash : (patchOf.has('CREDIT') ? 'CREDIT' : 'HELP2');
         return [{ name, x: 0, y: 0 }];
       }

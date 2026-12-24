@@ -7,7 +7,7 @@
 // sheets + HTML/JSON reports, and exits 0 on pass / 1 on failure.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import {
   buildDiffHeatmap,
@@ -20,10 +20,11 @@ import {
   type ComparisonThresholds,
   type FrameTelemetry,
 } from './compare.js';
+import { cleanHarnessOutput, validateOutputDir, validateSnapshotFrames } from './guards.js';
 import { runNativeScenario, type NativeCapturedFrame } from './native-runner.js';
 import { readPngFile, writePngFile } from './png.js';
 import { writeReports, type FrameReportEntry, type ScenarioReportEntry, type VisualRegressionReport } from './report.js';
-import { getScenarioFrameLabel, type VisualScenario } from './scenario-dsl.js';
+import { getScenarioCaptureTics, getScenarioFrameLabel, type VisualScenario } from './scenario-dsl.js';
 import { SCENARIOS } from './scenarios.js';
 import { ensureNativeDoomBinary } from './setup-native.js';
 import { WebGpuDoomSession, type WebBackend } from './webgpu-runner.js';
@@ -160,11 +161,23 @@ function loadSavedNativeSnapshots(snapshotsDir: string, scenario: VisualScenario
   }
   const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as {
     engine: string;
-    frames: Array<{ tic: number; file: string; telemetry: FrameTelemetry }>;
+    scenarioId?: string;
+    pageName?: string;
+    frames?: Array<{ tic: number; file: string; telemetry: FrameTelemetry }>;
   };
+  if (meta.scenarioId !== scenario.id) {
+    throw new Error(`Saved snapshot manifest ${metaPath} is for "${meta.scenarioId}", not "${scenario.id}".`);
+  }
+  if (scenario.kind === 'title' && meta.pageName !== (scenario.pageName ?? 'TITLEPIC')) {
+    throw new Error(
+      `Saved snapshots for "${scenario.id}" show page ${meta.pageName ?? '(unknown)'}, but the scenario now shows ${scenario.pageName ?? 'TITLEPIC'}. Re-run with \`npm run test:visual -- --update-snapshots\`.`,
+    );
+  }
+  const savedFrames = Array.isArray(meta.frames) ? meta.frames : [];
+  validateSnapshotFrames(scenario.id, getScenarioCaptureTics(scenario), savedFrames.map((f) => f.tic));
   return {
     engine: `${meta.engine} (snapshot)`,
-    frames: meta.frames.map((f) => {
+    frames: savedFrames.map((f) => {
       const pngPath = join(dir, f.file);
       return {
         tic: f.tic,
@@ -189,6 +202,7 @@ async function main(): Promise<void> {
 
   const tStart = performance.now();
   const scenarios = selectScenarios(opts.scenarioFilters);
+  validateOutputDir(opts.outDir, { repoRoot, snapshotsDir: opts.snapshotsDir });
   const wadPath = join(repoRoot, 'doom1.wad');
   if (!existsSync(wadPath)) {
     throw new Error(`Missing doom1.wad at ${wadPath}`);
@@ -212,8 +226,8 @@ async function main(): Promise<void> {
     });
   }
 
-  // 3. Prepare clean artifact directories.
-  rmSync(opts.outDir, { recursive: true, force: true });
+  // 3. Prepare clean artifact directories (removing only what earlier runs wrote).
+  cleanHarnessOutput(opts.outDir);
   const nativeOutRoot = join(opts.outDir, 'native');
   const webOutRoot = join(opts.outDir, 'webgpu');
   const diffOutRoot = join(opts.outDir, 'diff');
@@ -264,12 +278,22 @@ async function main(): Promise<void> {
         injectAngleOffsetDeg: opts.injectAngleOffsetDeg,
       });
 
+      // Every frame the scenario captures must be compared: same count and tics on both sides.
+      const expectedTics = getScenarioCaptureTics(scenario);
+      validateSnapshotFrames(scenario.id, expectedTics, nativeFrames.map((f) => f.tic));
+      if (webRes.frames.length !== expectedTics.length) {
+        throw new Error(
+          `WebGPU-DOOM captured ${webRes.frames.length}/${expectedTics.length} expected frames for ${scenario.id}`,
+        );
+      }
+
       if (opts.updateSnapshots) {
         const snapDir = join(opts.snapshotsDir, scenario.id);
         mkdirSync(snapDir, { recursive: true });
         const snapManifest = {
           engine: nativeEngineName,
           scenarioId: scenario.id,
+          ...(scenario.kind === 'title' ? { pageName: scenario.pageName ?? 'TITLEPIC' } : {}),
           frames: nativeFrames.map((f) => {
             const fname = f.telemetry.kind === 'title'
               ? 'title.png'

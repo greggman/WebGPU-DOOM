@@ -66,7 +66,11 @@ export function runNativeScenario(params: {
   const captureTics = getScenarioCaptureTics(scenario);
 
   if (scenario.kind === 'title') {
-    args.push('-capture-title');
+    const pageName = scenario.pageName ?? 'TITLEPIC';
+    if (pageName !== 'TITLEPIC' && pageName !== 'CREDIT') {
+      throw new Error(`Unsupported title page "${String(pageName)}" for ${scenario.id}`);
+    }
+    args.push('-capture-title', '-capture-page', pageName);
   } else if (scenario.kind === 'builtin-demo') {
     args.push('-playdemo', scenario.demo, '-capture-tics', captureTics.join(','));
   } else if (scenario.kind === 'custom-lmp') {

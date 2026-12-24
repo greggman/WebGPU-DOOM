@@ -222,6 +222,8 @@ static int vr_capture_tics[VR_MAX_CAPTURES];
 static int vr_num_capture_tics = 0;
 static int vr_max_capture_tic = -1;
 static boolean vr_capture_title = false;
+/* Title-screen page to capture (vanilla D_PageDrawer lump name), e.g. TITLEPIC or CREDIT. */
+static char vr_capture_page[9] = "TITLEPIC";
 static int vr_screenblocks = 10;
 static int vr_show_messages = 1;
 
@@ -534,6 +536,12 @@ static void vr_maybe_capture_and_exit(void)
     {
         if (gamestate == GS_DEMOSCREEN && gametic >= 1)
         {
+            /*
+             * The demo loop always opens on TITLEPIC. For other pages draw the
+             * requested lump exactly as vanilla D_PageDrawer would.
+             */
+            if (strcmp(vr_capture_page, "TITLEPIC") != 0)
+                V_DrawPatch(0, 0, W_CacheLumpName(vr_capture_page, PU_CACHE));
             vr_capture_current_framebuffer("title", "title.png");
             vr_write_manifest();
             exit(0);
@@ -1092,6 +1100,16 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "-capture-title") == 0)
         {
             vr_capture_title = true;
+        }
+        else if (strcmp(argv[i], "-capture-page") == 0 && i + 1 < argc)
+        {
+            const char *page = argv[++i];
+            if (strcmp(page, "TITLEPIC") != 0 && strcmp(page, "CREDIT") != 0)
+            {
+                fprintf(stderr, "Unsupported -capture-page: %s (expected TITLEPIC or CREDIT)\n", page);
+                return 1;
+            }
+            snprintf(vr_capture_page, sizeof(vr_capture_page), "%s", page);
         }
         else if (strcmp(argv[i], "-capture-script") == 0 && i + 1 < argc)
         {

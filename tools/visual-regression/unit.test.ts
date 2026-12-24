@@ -3,6 +3,9 @@
 // native script serializer).
 
 import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { parseDemoBytes } from '../../src/demo.js';
 import {
@@ -17,6 +20,11 @@ import {
   NORM_WIDTH,
   type FrameTelemetry,
 } from './compare.js';
+import {
+  cleanHarnessOutput,
+  validateOutputDir,
+  validateSnapshotFrames,
+} from './guards.js';
 import {
   createSolidImage,
   decodePng,
@@ -162,4 +170,39 @@ test('compareTelemetry detects angle-lock divergence exactly', () => {
   const diffs = compareTelemetry(base, snapped);
   assert.equal(diffs.length, 1);
   assert.equal(diffs[0].field, 'angle');
+});
+
+test('validateOutputDir rejects the checkout, its ancestors, and snapshot overlap', () => {
+  const repoRoot = join(tmpdir(), 'vr-repo');
+  const snapshotsDir = join(repoRoot, 'test-results', 'visual-regression-snapshots');
+  const ok = (out: string) => validateOutputDir(out, { repoRoot, snapshotsDir });
+  ok(join(repoRoot, 'test-results', 'visual-regression'));
+  assert.throws(() => ok(repoRoot), /repository checkout/);
+  assert.throws(() => ok(tmpdir()), /repository checkout/);
+  assert.throws(() => ok('/'), /filesystem root/);
+  assert.throws(() => ok(join(repoRoot, 'test-results')), /snapshot directory/);
+  assert.throws(() => ok(join(snapshotsDir, 'out')), /snapshot directory/);
+});
+
+test('cleanHarnessOutput removes only harness artifacts', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vr-out-'));
+  try {
+    mkdirSync(join(dir, 'native', 'x'), { recursive: true });
+    writeFileSync(join(dir, 'report.json'), '{}');
+    writeFileSync(join(dir, 'keep.txt'), 'mine');
+    cleanHarnessOutput(dir);
+    assert.equal(existsSync(join(dir, 'native')), false);
+    assert.equal(existsSync(join(dir, 'report.json')), false);
+    assert.equal(existsSync(join(dir, 'keep.txt')), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('validateSnapshotFrames requires a nonempty, exactly matching tic sequence', () => {
+  validateSnapshotFrames('s', [10, 20], [10, 20]);
+  assert.throws(() => validateSnapshotFrames('s', [10, 20], []), /stale/);
+  assert.throws(() => validateSnapshotFrames('s', [10, 20, 30], [10, 20]), /stale/);
+  assert.throws(() => validateSnapshotFrames('s', [10, 20], [10, 25]), /stale/);
+  assert.throws(() => validateSnapshotFrames('s', [], []), /stale/);
 });

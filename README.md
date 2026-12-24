@@ -212,11 +212,11 @@ later that was in too.
 <img width="400" src="screenshots/d-09.png">
 <img width="400" src="screenshots/d-10.png">
 
-### Base Version
+### Base Versions
 
-The [WebGPU base version](https://greggman.github.io/WebGPU-DOOM) (`dist/doom.js`) is kept small on purpose. It is vanilla DOOM on the bundled shareware WAD. The extras are only in the other pages: Render Packs, PBR, Christmas effects, touch controls, the web settings UI (Always Run, mouselook, auto-aim, crosshair), the WAD loader and the widescreen HUD side panels.
+The [WebGPU](https://greggman.github.io/WebGPU-DOOM) (`dist/doom.js`) and [WebGL2](https://greggman.github.io/WebGPU-DOOM/index-webgl2.html) (`dist/doom-webgl2.js`) base versions are kept small on purpose. They are vanilla DOOM on the bundled shareware WAD, plus touch controls so they can be played on mobile. The extras are only in the post-processing pages: Render Packs, PBR, Christmas effects, the web settings UI (Always Run, mouselook, auto-aim, crosshair), the WAD loader and the widescreen HUD side panels.
 
-`build.js` compiles the extras out by defining `import.meta.LITE`. When adding a feature that doesn't belong in the base version, guard it with `import.meta.LITE` (see [src/build-flags.d.ts](src/build-flags.d.ts)) and add its modules to `tools/lite-build.test.js`.
+`build.js` compiles the extras out by defining `import.meta.LITE`. When adding a feature that doesn't belong in the base versions, guard it with `import.meta.LITE` (see [src/build-flags.d.ts](src/build-flags.d.ts)) and add its modules to `tools/lite-build.test.js`.
 
 ### Editing Shaders
 
@@ -243,7 +243,7 @@ By default, WebGPU-DOOM ships with the freely redistributable **DOOM Shareware v
 If you own a legal copy of **The Ultimate DOOM** (`DOOM.WAD` from Steam, GOG, or Bethesda), **DOOM Registered**, or the open-source **Freedoom: Phase 1** (`freedoom1.wad`):
 
 1. Click the **WAD** button in the top toolbar and choose **Load WAD (DOOM.WAD)…** — or simply drag and drop your `.wad` file anywhere onto the game viewport.
-2. Your WAD is validated and stored locally in your browser's **IndexedDB** (never uploaded anywhere), so it persists across page refreshes and return visits, on every page except the [base WebGPU version](#base-version), which always runs the bundled shareware WAD.
+2. Your WAD is validated and stored locally in your browser's **IndexedDB** (never uploaded anywhere), so it persists across page refreshes and return visits, on the post-processing pages. The [base versions](#base-versions) always run the bundled shareware WAD.
 3. All four episodes (*Knee-Deep in the Dead*, *The Shores of Hell*, *Inferno*, *Thy Flesh Consumed*), the updated E1M1 courtyard switch, `SKY2`–`SKY4`, Episode 2–4 monsters/weapons/boss triggers (`E2M8`, `E3M8`, `E4M6`, `E4M8`), intermissions, finales, music, and `DEMO4` unlock automatically. Any Episode 2–4 texture not covered by a Shareware-only Render Pack falls back cleanly to original WAD textures / neutral PBR materials.
 4. You can also drop a `.wad` **PWAD** to overlay custom maps on top of your active IWAD, or click **Reset to Shareware** inside the WAD menu (or visit `?wad=shareware`) at any time to return to the bundled `doom1.wad`.
 

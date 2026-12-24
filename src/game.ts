@@ -38,7 +38,6 @@ import {
   clientToVirtualHud,
   findAdjacentWeapon,
   getWeaponSlotStates,
-  type TouchTicOutput,
 } from './touch-input.js';
 import { wireTouchControls, type TouchScreenMode } from './touch-controls.js';
 import { saveWaterPbrPreference } from './water-pbr.js';
@@ -107,7 +106,6 @@ import {
   sanitizeHolidayGreeting,
 } from './christmas-greeting.js';
 
-const NO_TOUCH_DELTA: TouchTicOutput = { forwardMove: 0, sideMove: 0, angleTurn: 0, pitchDelta: 0, fire: false, use: false };
 
 declare let Stats: any;
 const stats = new Stats();
@@ -151,7 +149,7 @@ export async function runGame(
   const wadInfo = opts.wadInfo ?? inspectWad(wad);
   const startMap = `E${wadInfo.episodes[0] ?? 1}M1`;
   const freeCam = createFreeCamera();
-  // Everything optional (Render Packs, touch, web settings UI, WAD loader, ...) is
+  // Everything optional (Render Packs, web settings UI, WAD loader, ...) is
   // null or skipped when `import.meta.LITE` is set; see build-flags.d.ts.
   const renderPacks = import.meta.LITE ? null : createRenderPackController(renderer, renderPackRegistry);
   let customHolidayGreeting: string | null = import.meta.LITE ? null : parseHolidayGreetingFromSearch(location.search).greeting;
@@ -580,14 +578,14 @@ export async function runGame(
     : loadControlsPrefs();
   applyControlsPrefs(controlsPrefs);
 
-  let touchPrefs: TouchPrefs = import.meta.LITE ? DEFAULT_TOUCH_PREFS : loadTouchPrefs();
-  let touchUrlOverride: TouchMode | null = import.meta.LITE ? null : parseTouchModeFromSearch(location.search);
+  let touchPrefs: TouchPrefs = loadTouchPrefs();
+  let touchUrlOverride: TouchMode | null = parseTouchModeFromSearch(location.search);
   const effectiveTouchMode = (): TouchMode => touchUrlOverride ?? touchPrefs.mode;
   function persistTouchPrefs(): void {
-    if (!import.meta.LITE && prefsReady) saveTouchPrefs(touchPrefs);
+    if (prefsReady) saveTouchPrefs(touchPrefs);
   }
-  const touchInput = import.meta.LITE ? null : new TouchInputState();
-  const touchDetector = import.meta.LITE ? null : createTouchDetector({ mode: effectiveTouchMode() });
+  const touchInput = new TouchInputState();
+  const touchDetector = createTouchDetector({ mode: effectiveTouchMode() });
 
   // Automap Follow Mode (F) / Grid (G) are display-only toggles; restore them
   // and persist only when the user flips one.
@@ -763,8 +761,8 @@ export async function runGame(
       menu.syncMouseSens(mouse.sensitivity);
       touchPrefs = { ...DEFAULT_TOUCH_PREFS };
       touchUrlOverride = null;
-      touchDetector!.setMode(touchPrefs.mode);
-      touchControls!.applyPrefs(touchPrefs);
+      touchDetector.setMode(touchPrefs.mode);
+      touchControls.applyPrefs(touchPrefs);
       controlsUi?.sync();
       // Reset is an explicit choice: persist the defaults so a refresh does not
       // resurrect the old settings.
@@ -773,23 +771,23 @@ export async function runGame(
     },
     touch: {
       getState: () => ({ ...touchPrefs }),
-      getStatus: () => ({ active: touchDetector!.isActive(), urlOverride: touchUrlOverride }),
+      getStatus: () => ({ active: touchDetector.isActive(), urlOverride: touchUrlOverride }),
       setMode: (nextMode) => {
         touchUrlOverride = null;
         touchPrefs = { ...touchPrefs, mode: nextMode };
-        touchDetector!.setMode(nextMode);
+        touchDetector.setMode(nextMode);
         controlsUi?.sync();
         persistTouchPrefs();
       },
       setOpacity: (opacity) => {
         touchPrefs = { ...touchPrefs, opacity };
-        touchControls!.applyPrefs(touchPrefs);
+        touchControls.applyPrefs(touchPrefs);
         controlsUi?.sync();
         persistTouchPrefs();
       },
       setLeftHanded: (leftHanded) => {
         touchPrefs = { ...touchPrefs, leftHanded };
-        touchControls!.applyPrefs(touchPrefs);
+        touchControls.applyPrefs(touchPrefs);
         controlsUi?.sync();
         persistTouchPrefs();
       },
@@ -803,7 +801,7 @@ export async function runGame(
 
   const weaponAvailable = (wp: number): boolean => isWeaponAvailableInWad(wad, wp);
 
-  const touchControls = import.meta.LITE || !touchInput || !touchDetector ? null : wireTouchControls(canvas, {
+  const touchControls = wireTouchControls(canvas, {
     touchInput,
     isForcedOn: () => touchDetector.isForcedOn(),
     notifyTouchActivity: () => touchDetector.notifyTouchActivity(),
@@ -875,7 +873,8 @@ export async function runGame(
         deadAdvance = true;
       }
     },
-    toggleSettings: () => {
+    // The lite build has no settings panel to open, so no Settings button either.
+    toggleSettings: import.meta.LITE ? undefined : () => {
       if (mobileConfigUi?.isMobileMode()) {
         mobileConfigUi.toggle();
         return;
@@ -885,14 +884,12 @@ export async function runGame(
       else controlsUi.open();
     },
   });
-  if (!import.meta.LITE && touchControls && touchDetector) {
-    touchControls.applyPrefs(touchPrefs);
-    touchControls.setActive(touchDetector.isActive());
-    touchDetector.onChange((isActive) => {
-      touchControls.setActive(isActive);
-      controlsUi?.sync();
-    });
-  }
+  touchControls.applyPrefs(touchPrefs);
+  touchControls.setActive(touchDetector.isActive());
+  touchDetector.onChange((isActive) => {
+    touchControls.setActive(isActive);
+    controlsUi?.sync();
+  });
   prefsReady = true;
 
   // --- input ---------------------------------------------------------------
@@ -906,8 +903,8 @@ export async function runGame(
   function clearInput(): void {
     input.clearHeld();
     mouse.clearAccumulators();
-    touchControls?.clearHeld();
-    touchInput?.clearHeld();
+    touchControls.clearHeld();
+    touchInput.clearHeld();
     weaponRequest = null;
     freeCam.clearKeys();
     renderer.automap.clearHeldKeys();
@@ -1095,14 +1092,14 @@ export async function runGame(
     clientToVirtualHud(e.clientX, e.clientY, canvas.getBoundingClientRect(), statusBarVisible);
   canvas.addEventListener('mousemove', (e) => {
     if (!menu.active) return;
-    if (touchDetector?.wasRecentTouch() || touchDetector?.isActive()) return;
+    if (touchDetector.wasRecentTouch() || touchDetector.isActive()) return;
     const [vx, vy] = canvasToVirtual(e);
     menu.pointerMove(vx, vy, renderer.patchOf);
   });
   canvas.addEventListener('mousedown', async (e) => {
     // Ignore compatibility mouse events synthesized after touch, and do not
     // request pointer lock while touch controls own canvas input.
-    if (touchDetector?.wasRecentTouch() || touchDetector?.isActive()) return;
+    if (touchDetector.wasRecentTouch() || touchDetector.isActive()) return;
     if (isTextInputTarget(document.activeElement)) (document.activeElement as HTMLElement).blur();
     audio.unlock();
     // Never grab pointer lock or fire behind an open menu; route clicks to menu items/sliders.
@@ -1191,7 +1188,7 @@ export async function runGame(
     // held, vanilla's 1:4 strafe-to-turn ratio), and either original DOOM
     // forward/back movement or vertical mouselook pitch.
     const delta = mouse.drainTic(MAX_PL_MOVE);
-    const touchDelta = import.meta.LITE || !touchInput ? NO_TOUCH_DELTA : touchInput.drainTic({
+    const touchDelta = touchInput.drainTic({
       alwaysRun: input.alwaysRun,
       mouseSens: mouse.sensitivity,
       verticalLook: mouse.verticalLook,
@@ -1257,7 +1254,7 @@ export async function runGame(
   // --- frame ---------------------------------------------------------------
   const onViewportResize = (): void => {
     renderer.resize();
-    touchControls?.clearHeld();
+    touchControls.clearHeld();
   };
   addEventListener('resize', onViewportResize);
   addEventListener('orientationchange', onViewportResize);
@@ -1702,7 +1699,7 @@ export async function runGame(
     renderer.present(wipeDt);
 
     // Sync touch HUD mode & button indicators (skipped entirely on desktop).
-    if (!import.meta.LITE && touchControls && touchInput && touchDetector?.isActive()) {
+    if (touchDetector.isActive()) {
       let touchScreen: TouchScreenMode;
       if (menu.isTyping()) touchScreen = 'save-typing';
       else if (menu.hasMessage()) touchScreen = menu.modalNeedsInput ? 'modal-yn' : 'modal-ok';
@@ -1784,8 +1781,8 @@ export async function runGame(
     });
 
     mobileConfigUi = wireMobileConfigUI(canvas, {
-      isTouchActive: () => touchDetector?.isActive() ?? false,
-      onTouchActiveChange: (cb) => touchDetector?.onChange(cb) ?? (() => {}),
+      isTouchActive: () => touchDetector.isActive(),
+      onTouchActiveChange: (cb) => touchDetector.onChange(cb),
       getStatus: () => {
         let activeFilterCount = 0;
         if (renderer.postProcess) {
@@ -2106,12 +2103,12 @@ export async function runGame(
           // Live preference-driven engine state (headless persistence checks).
           controls: currentControlsPrefs(),
           touch: {
-            active: touchDetector?.isActive() ?? false,
-            mode: touchDetector?.getMode(),
-            source: touchDetector?.getSource(),
+            active: touchDetector.isActive(),
+            mode: touchDetector.getMode(),
+            source: touchDetector.getSource(),
             prefs: { ...touchPrefs },
             urlOverride: touchUrlOverride,
-            running: touchInput?.isRunning(input.alwaysRun),
+            running: touchInput.isRunning(input.alwaysRun),
           },
           options: menu.getOptions(),
           automap: { active: renderer.automap.active, followMode: renderer.automap.followMode, grid: renderer.automap.grid },

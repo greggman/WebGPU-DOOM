@@ -1,4 +1,4 @@
-// The plain WebGPU bundle (dist/doom.js) must not pull the optional extras back in.
+// The plain bundles (dist/doom.js, dist/doom-webgl2.js) must not pull the optional extras back in.
 //
 //   npm run test:lite
 
@@ -8,10 +8,16 @@ import * as esbuild from 'esbuild';
 
 const EXTRAS = [
   'asset-fetch', 'christmas', 'christmas-greeting', 'controls-ui', 'crosshair', 'filter-config',
-  'hud2d-packs', 'mobile-config-ui', 'pbr', 'pbr-lights', 'postprocess-editor', 'postprocess-toolbar',
-  'render-pack-ui', 'render-packs', 'stbar_side', 'texture-bundle', 'touch-controls', 'touch-detect',
-  'upscaled', 'wad-store', 'wad-ui', 'water-pbr', 'webgpu/packs', 'webgpu/postprocess',
+  'mobile-config-ui', 'pbr', 'pbr-lights', 'postprocess-editor', 'postprocess-toolbar',
+  'render-pack-ui', 'render-packs', 'stbar_side', 'texture-bundle',
+  'upscaled', 'wad-store', 'wad-ui', 'water-pbr',
 ].map((m) => `src/${m}.ts`);
+
+/** Each plain entry, its full-featured counterpart, and the extras only that backend has. */
+const PAGES = [
+  { lite: 'src/main.ts', full: 'src/main-postprocess.ts', extras: ['src/hud2d-packs.ts', 'src/webgpu/packs.ts', 'src/webgpu/postprocess.ts'] },
+  { lite: 'src/webgl2/main-webgl2.ts', full: 'src/webgl2/main-postprocess-webgl2.ts', extras: ['src/webgl2/packs.ts', 'src/webgl2/postprocess.ts'] },
+];
 
 /** Source modules that contribute code to the bundle. */
 async function bundledModules(entry, lite) {
@@ -30,12 +36,17 @@ async function bundledModules(entry, lite) {
   return new Set(Object.keys(inputs).filter((k) => inputs[k].bytesInOutput > 0));
 }
 
-test('doom.js contains none of the optional extras', async () => {
-  const mods = await bundledModules('src/main.ts', true);
-  assert.deepEqual(EXTRAS.filter((m) => mods.has(m)), []);
-});
+for (const page of PAGES) {
+  const extras = [...EXTRAS, ...page.extras];
 
-test('doom-postprocess.js contains all of them', async () => {
-  const mods = await bundledModules('src/main-postprocess.ts', false);
-  assert.deepEqual(EXTRAS.filter((m) => !mods.has(m)), []);
-});
+  test(`${page.lite} (lite) contains touch controls but none of the optional extras`, async () => {
+    const mods = await bundledModules(page.lite, true);
+    assert.deepEqual(extras.filter((m) => mods.has(m)), []);
+    assert.ok(mods.has('src/touch-controls.ts'));
+  });
+
+  test(`${page.full} contains all of them`, async () => {
+    const mods = await bundledModules(page.full, false);
+    assert.deepEqual(extras.filter((m) => !mods.has(m)), []);
+  });
+}

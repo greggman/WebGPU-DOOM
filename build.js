@@ -12,12 +12,14 @@ for (const b of generateTextureBundles()) {
   console.log(`  ${b.path.padEnd(44)} ${String(b.files).padStart(5)} tiles ${(b.bytes / 1048576).toFixed(2).padStart(7)} MB${b.written ? '' : '  (unchanged)'}`);
 }
 
-// The plain WebGPU page. `import.meta.LITE` compiles the optional extras (Render
-// Packs, PBR, touch, web settings UI, WAD loader, ...) out to keep this bundle
-// small; every other bundle ships them. See src/build-flags.d.ts.
+// The plain pages (doom.js, doom-webgl2.js). `import.meta.LITE` compiles the optional
+// extras (Render Packs, PBR, web settings UI, WAD loader, ...) out to keep them small;
+// the post-process bundles ship them. See src/build-flags.d.ts.
+const liteDefine = { 'import.meta.LITE': 'true' };
+
 const opts = {
   entryPoints: ['src/main.ts'],
-  define: { 'import.meta.LITE': 'true' },
+  define: liteDefine,
   bundle: true,
   format: 'esm',
   target: 'es2022',
@@ -42,6 +44,7 @@ const workletOpts = {
 // backend-agnostic module; only src/webgl2/* differs from the WebGPU build.
 const webgl2Opts = {
   entryPoints: ['src/webgl2/main-webgl2.ts'],
+  define: liteDefine,
   bundle: true,
   format: 'esm',
   target: 'es2022',

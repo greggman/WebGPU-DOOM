@@ -26,7 +26,7 @@ import { createTouchDetector } from './touch-detect.js';
 import {
   TouchInputState,
   clientToVirtualHud,
-  findAdjacentWeaponSlot,
+  findAdjacentWeapon,
   getWeaponSlotStates,
 } from './touch-input.js';
 import { wireTouchControls, type TouchScreenMode } from './touch-controls.js';
@@ -72,7 +72,7 @@ import { AM_Reveal } from './automap.js';
 import { createFreeCamera } from './d_freecamera.js';
 import { readDemo } from './demo.js';
 import { ps_weapon, ps_flash, isWeaponAvailableInWad, WP_NOCHANGE } from './p_pspr.js';
-import { BT_ATTACK, BT_USE, PST_DEAD, PST_LIVE } from './p_user.js';
+import { BT_ATTACK, BT_USE, PST_DEAD, PST_LIVE, P_SetPendingWeapon } from './p_user.js';
 import { P_KillMobj } from './p_inter.js';
 import { MF, WP } from './info.js';
 import type { PPlayer } from './p_local.js';
@@ -203,7 +203,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   function swap(next: LevelState): void {
     levelGen++;
     cur = next;
-    pendingWeaponSlot = null;
+    weaponRequest = null;
     interAdvance = false;
     deadAdvance = false;
     statusBar.reset(next.level.player);
@@ -728,7 +728,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     },
     sendMenuKey: (code, keyChar) => {
       menu.key(code, keyChar, renderer.patchOf);
-      if (menu.active) pendingWeaponSlot = null;
+      if (menu.active) weaponRequest = null;
     },
     menuPointerDown: (vx, vy) => {
       menu.pointerDown(vx, vy, 0, renderer.patchOf);
@@ -764,14 +764,14 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       if (mode !== 'play' || menu.active || consoleOpen || freeCam.active || cur.level.player.state === PST_DEAD) {
         return;
       }
-      if (slot >= 0 && slot <= 6) pendingWeaponSlot = slot;
+      if (slot >= 0 && slot <= 6) weaponRequest = { slot };
     },
     cycleWeapon: (dir) => {
       if (mode !== 'play' || menu.active || consoleOpen || freeCam.active || cur.level.player.state === PST_DEAD) {
         return;
       }
-      const slot = findAdjacentWeaponSlot(cur.level.player, dir, weaponAvailable, isShareware);
-      if (slot !== null) pendingWeaponSlot = slot;
+      const weapon = findAdjacentWeapon(cur.level.player, dir, weaponAvailable, isShareware);
+      if (weapon !== null) weaponRequest = { weapon };
     },
     advanceScreen: () => {
       if (mode === 'intermission' || mode === 'finale') interAdvance = true;
@@ -799,13 +799,16 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   // Latched weapon-slot request (0..6 from Digit1..Digit7), drained on the next
   // 35Hz buildTicCmd() so quick taps shorter than one tic are never dropped and
   // holding 1 or 3 does not oscillate between fist/chainsaw or shotgun/SSG.
-  let pendingWeaponSlot: number | null = null;
+  // Touch Next/Previous weapon latches an exact weapon instead, since a slot
+  // can't name one of a fist/chainsaw or shotgun/SSG pair (P_SelectWeapon
+  // resolves those relative to the current weapon).
+  let weaponRequest: { slot: number } | { weapon: number } | null = null;
   function clearInput(): void {
     input.clearHeld();
     mouse.clearAccumulators();
     touchControls.clearHeld();
     touchInput.clearHeld();
-    pendingWeaponSlot = null;
+    weaponRequest = null;
     freeCam.clearKeys();
     renderer.automap.clearHeldKeys();
   }
@@ -890,7 +893,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
     if (menu.messageText !== null && e.repeat) { e.preventDefault(); return; }
     // The menu eats keys while open (and Esc / F1-F11 open/trigger it). Gameplay never sees them.
     if (menu.key(e.code, e.key, renderer.patchOf)) {
-      if (menu.active) pendingWeaponSlot = null;
+      if (menu.active) weaponRequest = null;
       e.preventDefault();
       return;
     }
@@ -964,7 +967,7 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
       playerDead: cur.level.player.state === PST_DEAD,
     });
     if (weaponSlot !== null) {
-      pendingWeaponSlot = weaponSlot;
+      weaponRequest = { slot: weaponSlot };
       e.preventDefault();
     }
     input.keyDown(e.code);
@@ -1070,16 +1073,17 @@ export async function runGame(canvas: HTMLCanvasElement, wad: Wad, renderer: Ren
   function buildTicCmd(): void {
     const player = cur.level.player;
     const cmd = player.cmd;
-    if (freeCam.active) { pendingWeaponSlot = null; }
+    if (freeCam.active) { weaponRequest = null; }
     // Keyboard movement/turning, Alt-strafe, fire/use (mouse X is owned by MouseControls below).
     input.buildTicCmd(cmd, freeCam.active, 0);
     if (freeCam.active) {
       mouse.clearAccumulators();
       return;
     }
-    if (pendingWeaponSlot !== null) {
-      cmd.buttons |= encodeWeaponChangeButton(pendingWeaponSlot);
-      pendingWeaponSlot = null;
+    if (weaponRequest !== null) {
+      if ('slot' in weaponRequest) cmd.buttons |= encodeWeaponChangeButton(weaponRequest.slot);
+      else P_SetPendingWeapon(player, weaponRequest.weapon);
+      weaponRequest = null;
     }
 
     // Drain accumulated mouse motion: horizontal turn (or strafe while Alt/Option is

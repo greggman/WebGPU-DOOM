@@ -263,12 +263,17 @@ export interface WeaponPlayerSnapshot {
 }
 
 /**
- * Find the next (`dir = 1`) or previous (`dir = -1`) usable weapon slot (`0`–`6`)
- * for vanilla `BT_CHANGE` encoding, without touching the playsim.
+ * Find the next (`dir = 1`) or previous (`dir = -1`) usable weapon, without
+ * touching the playsim.
  *
- * Returns `null` if the player only has one usable weapon.
+ * Returns the exact weapon (`WP.*`), not a `1`–`7` slot: slots 1 (Fist /
+ * Chainsaw) and 3 (Shotgun / Super Shotgun) are resolved by P_SelectWeapon
+ * relative to the current weapon, so a slot can't reliably name the paired
+ * weapon cycling picked. Apply the result with P_SetPendingWeapon.
+ *
+ * Returns `null` if no other usable weapon exists.
  */
-export function findAdjacentWeaponSlot(
+export function findAdjacentWeapon(
   player: WeaponPlayerSnapshot,
   dir: -1 | 1,
   weaponAvailable: (wp: number) => boolean,
@@ -282,7 +287,7 @@ export function findAdjacentWeaponSlot(
     if (!P_HasWeaponAmmo(player as unknown as PPlayer, wp)) continue;
     usable.push(wp);
   }
-  if (usable.length <= 1) return null;
+  if (usable.length === 0) return null;
 
   const current = player.pendingWeapon !== WP_NOCHANGE ? player.pendingWeapon : player.readyWeapon;
   const idx = usable.indexOf(current);
@@ -291,11 +296,7 @@ export function findAdjacentWeaponSlot(
     : (dir > 0 ? 0 : usable.length - 1);
   const targetWp = usable[targetIdx];
   if (targetWp === current) return null;
-
-  // P_SelectWeapon toggles slot 0 between Chainsaw and Fist (and slot 2 between
-  // SSG and Shotgun in DOOM II), so returning targetWp's slot triggers the exact
-  // vanilla switch through BT_CHANGE.
-  return weaponToSlot(targetWp);
+  return targetWp;
 }
 
 export interface WeaponSlotInfo {

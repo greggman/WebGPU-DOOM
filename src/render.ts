@@ -42,9 +42,11 @@ const COMMON_BINDINGS = /* wgsl */ `
 // animation frame shows this tic (identity for non-animated layers). DOOM's
 // flattranslation[]/texturetranslation[] — animates without a rebuild.
 @group(0) @binding(6) var<storage, read> texTrans : array<u32>;
+${import.meta.LITE ? '' : `
 @group(0) @binding(7) var hdAtlas   : texture_2d_array<f32>;
 @group(0) @binding(8) var hdSampler : sampler;
 @group(0) @binding(9) var<storage, read> hdInfo : array<HdEntry>;
+`}
 `;
 
 const PBR_BINDINGS = /* wgsl */ `
@@ -145,7 +147,7 @@ fn fsDepth() -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
 // Classic + Retro Upscale world shader (zero PBR / liquid register footprint).
 // Opaque variant omits discard so hardware Early-Z and TBDR HSR stay active.
 const classicShader = (gb: boolean, masked: boolean): string => /* wgsl */ `
-${WGSL_DOOM_SHADE_HELPERS}
+${import.meta.LITE ? '' : WGSL_DOOM_SHADE_HELPERS}
 ${GLOBALS_STRUCT}
 ${COMMON_BINDINGS}
 ${makeVsBlock(gb, gb)}
@@ -160,15 +162,16 @@ fn fs(in : VsOut) -> ${gb ? 'FsOut' : '@location(0) vec4f'} {
   ${ROW_COMPUTE}
 
   let tiled = fract(in.uv);
+  var rgb : vec3f;
+  ${import.meta.LITE ? '' : `
   let hd = hdInfo[layer];
   let useHd = g.useUpscaled != 0u && hd.info.x >= 0.0;
-  var rgb : vec3f;
   if (useHd) {
     let sampleUV = hd.rect.xy + tiled * hd.rect.zw;
     let hdTex = textureSampleGrad(hdAtlas, hdSampler, sampleUV, i32(hd.info.x), duvdx * hd.rect.zw, duvdy * hd.rect.zw);
     ${masked ? 'if (hdTex.a < 0.5) { discard; }' : ''}
     rgb = applyDoomShade(hdTex.rgb, row, g.paletteRow);
-  } else {
+  } else `}{
     let size = texInfo[layer].xy;
     let texel = clamp(vec2i(fract(in.uv) * size), vec2i(0), vec2i(size) - vec2i(1));
     let idx = textureLoad(atlas, texel, layer, 0);
@@ -277,17 +280,22 @@ fn fs(in : VsOut) -> @location(0) vec4f {
 
 export const GLOBALS_SIZE = 96;
 
-export interface Pass {
-  pipeline: GPURenderPipeline;
+/** Realtime PBR world pipelines, used while a PBR Render Pack is active. */
+export interface PbrPipelines {
   depthPrepassPipeline: GPURenderPipeline;
-  classicOpaquePipeline: GPURenderPipeline;
   classicOpaqueEqPipeline: GPURenderPipeline | null;
+  opaquePipeline: GPURenderPipeline;
+  opaqueEqPipeline: GPURenderPipeline;
+  liquidPipeline: GPURenderPipeline | null;
+  liquidEqPipeline: GPURenderPipeline | null;
+  maskedPipeline: GPURenderPipeline;
+}
+
+export interface Pass {
+  classicOpaquePipeline: GPURenderPipeline;
   classicMaskedPipeline: GPURenderPipeline;
-  pbrOpaquePipeline: GPURenderPipeline;
-  pbrOpaqueEqPipeline: GPURenderPipeline;
-  pbrLiquidPipeline: GPURenderPipeline | null;
-  pbrLiquidEqPipeline: GPURenderPipeline | null;
-  pbrMaskedPipeline: GPURenderPipeline;
+  /** null in the lite build. */
+  pbr: PbrPipelines | null;
   layout: GPUBindGroupLayout;
   globals: GPUBuffer;
 }
@@ -304,16 +312,18 @@ export function createPass(device: GPUDevice, format: GPUTextureFormat, gbufferF
       { binding: 4, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
       { binding: 5, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
       { binding: 6, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
-      { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
-      { binding: 8, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-      { binding: 9, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
-      { binding: 10, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
-      { binding: 11, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
-      { binding: 12, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
-      { binding: 13, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
-      { binding: 14, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-      { binding: 15, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-      { binding: 16, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      ...(import.meta.LITE ? [] : [
+        { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+        { binding: 8, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 9, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+        { binding: 10, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+        { binding: 11, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+        { binding: 12, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+        { binding: 13, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+        { binding: 14, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 15, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 16, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      ] satisfies GPUBindGroupLayoutEntry[]),
     ],
   });
   const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
@@ -330,17 +340,9 @@ export function createPass(device: GPUDevice, format: GPUTextureFormat, gbufferF
       ...(gb ? [{ shaderLocation: 5, offset: 32, format: 'float32' } as const] : []),
     ],
   }];
-  const posOnlyBuffers: GPUVertexBufferLayout[] = [{
-    arrayStride: stride,
-    attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
-  }];
   const targets: GPUColorTargetState[] = gbufferFormat
     ? [{ format }, { format: gbufferFormat }, { format: 'rgba16uint' }]
     : [{ format }];
-  const depthOnlyTargets: GPUColorTargetState[] = gbufferFormat
-    ? [{ format, writeMask: 0 }, { format: gbufferFormat, writeMask: 0 }, { format: 'rgba16uint', writeMask: 0 }]
-    : [{ format, writeMask: 0 }];
-
   const makePipeline = (
     label: string,
     module: GPUShaderModule,
@@ -356,36 +358,46 @@ export function createPass(device: GPUDevice, format: GPUTextureFormat, gbufferF
     depthStencil: { format: 'depth24plus', depthWriteEnabled, depthCompare },
   });
 
-  const depthMod = device.createShaderModule({ label: 'doom-depth-prepass', code: depthPrepassShader(gb) });
-  const depthPrepassPipeline = device.createRenderPipeline({
-    label: 'doom-depth-prepass',
-    layout: pipelineLayout,
-    vertex: { module: depthMod, entryPoint: 'vsDepth', buffers: posOnlyBuffers },
-    fragment: { module: depthMod, entryPoint: 'fsDepth', targets: depthOnlyTargets },
-    primitive: { topology: 'triangle-list', frontFace: 'ccw', cullMode: 'back' },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2 },
-  });
-
   const classicOpaqueMod = device.createShaderModule({ label: 'doom-classic-opaque', code: classicShader(gb, false) });
   const classicMaskedMod = device.createShaderModule({ label: 'doom-classic-masked', code: classicShader(gb, true) });
-  const pbrOpaqueMod = device.createShaderModule({ label: 'doom-pbr-opaque', code: pbrShader(gb, false) });
-  const pbrMaskedMod = device.createShaderModule({ label: 'doom-pbr-masked', code: pbrShader(gb, true) });
-
   const classicOpaquePipeline = makePipeline('doom-classic-opaque', classicOpaqueMod, 'back');
-  const classicOpaqueEqPipeline = gb
-    ? makePipeline('doom-classic-opaque-eq', classicOpaqueMod, 'back', 'less-equal', false)
-    : null;
   const classicMaskedPipeline = makePipeline('doom-classic-masked', classicMaskedMod, 'none');
-  const pbrOpaquePipeline = makePipeline('doom-pbr-opaque', pbrOpaqueMod, 'back', 'less', true);
-  const pbrOpaqueEqPipeline = makePipeline('doom-pbr-opaque-eq', pbrOpaqueMod, 'back', 'less-equal', false);
-  const pbrMaskedPipeline = makePipeline('doom-pbr-masked', pbrMaskedMod, 'none');
 
-  let pbrLiquidPipeline: GPURenderPipeline | null = null;
-  let pbrLiquidEqPipeline: GPURenderPipeline | null = null;
-  if (!gb) {
-    const pbrLiquidMod = device.createShaderModule({ label: 'doom-pbr-liquid', code: pbrLiquidShader() });
-    pbrLiquidPipeline = makePipeline('doom-pbr-liquid', pbrLiquidMod, 'back', 'less', true);
-    pbrLiquidEqPipeline = makePipeline('doom-pbr-liquid-eq', pbrLiquidMod, 'back', 'less-equal', false);
+  let pbr: PbrPipelines | null = null;
+  if (!import.meta.LITE) {
+    const posOnlyBuffers: GPUVertexBufferLayout[] = [{
+      arrayStride: stride,
+      attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
+    }];
+    const depthOnlyTargets: GPUColorTargetState[] = gbufferFormat
+      ? [{ format, writeMask: 0 }, { format: gbufferFormat, writeMask: 0 }, { format: 'rgba16uint', writeMask: 0 }]
+      : [{ format, writeMask: 0 }];
+
+
+    const depthMod = device.createShaderModule({ label: 'doom-depth-prepass', code: depthPrepassShader(gb) });
+    const depthPrepassPipeline = device.createRenderPipeline({
+      label: 'doom-depth-prepass',
+      layout: pipelineLayout,
+      vertex: { module: depthMod, entryPoint: 'vsDepth', buffers: posOnlyBuffers },
+      fragment: { module: depthMod, entryPoint: 'fsDepth', targets: depthOnlyTargets },
+      primitive: { topology: 'triangle-list', frontFace: 'ccw', cullMode: 'back' },
+      depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2 },
+    });
+
+    const pbrOpaqueMod = device.createShaderModule({ label: 'doom-pbr-opaque', code: pbrShader(gb, false) });
+    const pbrMaskedMod = device.createShaderModule({ label: 'doom-pbr-masked', code: pbrShader(gb, true) });
+    const pbrLiquidMod = gb ? null : device.createShaderModule({ label: 'doom-pbr-liquid', code: pbrLiquidShader() });
+    pbr = {
+      depthPrepassPipeline,
+      classicOpaqueEqPipeline: gb
+        ? makePipeline('doom-classic-opaque-eq', classicOpaqueMod, 'back', 'less-equal', false)
+        : null,
+      opaquePipeline: makePipeline('doom-pbr-opaque', pbrOpaqueMod, 'back', 'less', true),
+      opaqueEqPipeline: makePipeline('doom-pbr-opaque-eq', pbrOpaqueMod, 'back', 'less-equal', false),
+      liquidPipeline: pbrLiquidMod && makePipeline('doom-pbr-liquid', pbrLiquidMod, 'back', 'less', true),
+      liquidEqPipeline: pbrLiquidMod && makePipeline('doom-pbr-liquid-eq', pbrLiquidMod, 'back', 'less-equal', false),
+      maskedPipeline: makePipeline('doom-pbr-masked', pbrMaskedMod, 'none'),
+    };
   }
 
   const globals = device.createBuffer({
@@ -395,16 +407,9 @@ export function createPass(device: GPUDevice, format: GPUTextureFormat, gbufferF
   });
 
   return {
-    pipeline: classicOpaquePipeline,
-    depthPrepassPipeline,
     classicOpaquePipeline,
-    classicOpaqueEqPipeline,
     classicMaskedPipeline,
-    pbrOpaquePipeline,
-    pbrOpaqueEqPipeline,
-    pbrLiquidPipeline,
-    pbrLiquidEqPipeline,
-    pbrMaskedPipeline,
+    pbr,
     layout,
     globals,
   };

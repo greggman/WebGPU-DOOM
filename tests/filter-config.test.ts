@@ -418,17 +418,19 @@ describe('render pass planner (planFilterPasses)', () => {
 });
 
 describe('post-process toolbar UI (no author:/license: elements, ? GitHub button intact)', () => {
-  it('index.html omits author: and license: toolbar elements while keeping #help (?) GitHub button', () => {
-    const html = readFileSync(resolve(process.cwd(), 'index.html'), 'utf8');
-    assert.ok(!/id=["'](?:info-author|info-license|author|license)["']/i.test(html), 'index.html must not contain author/license elements');
-    assert.ok(!/\bauthor:/i.test(html), 'index.html must not render "author:" text');
-    assert.ok(!/\blicense:/i.test(html), 'index.html must not render "license:" text');
-    assert.match(
-      html,
-      /<a\b[^>]*id=["']help["'][^>]*href=["']https:\/\/github\.com\/greggman\/WebGPU-DOOM\/[^"']+["'][^>]*>\?<\/a>/,
-      'index.html must keep the ? GitHub docs link (#help)',
-    );
-  });
+  for (const page of ['index.html', 'index-postprocess-webgl2.html']) {
+    it(`${page} omits author: and license: toolbar elements while keeping #help (?) GitHub button`, () => {
+      const html = readFileSync(resolve(process.cwd(), page), 'utf8');
+      assert.ok(!/id=["'](?:info-author|info-license|author|license)["']/i.test(html), `${page} must not contain author/license elements`);
+      assert.ok(!/\bauthor:/i.test(html), `${page} must not render "author:" text`);
+      assert.ok(!/\blicense:/i.test(html), `${page} must not render "license:" text`);
+      assert.match(
+        html,
+        /<a\b[^>]*id=["']help["'][^>]*href=["']https:\/\/github\.com\/greggman\/WebGPU-DOOM\/[^"']+["'][^>]*>\?<\/a>/,
+        `${page} must keep the ? GitHub docs link (#help)`,
+      );
+    });
+  }
 
   it('wirePostProcessToolbar shows #info-sep/#info-src only when an effect has src, hides sep for author/license-only effects, and leaves ? intact', () => {
     class StubEl {

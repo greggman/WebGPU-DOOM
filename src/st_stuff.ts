@@ -375,8 +375,10 @@ export function buildStatusBar(player: PPlayer, faceOrScale?: string | number, h
   const quads: Quad[] = [];
 
   // Repeatable widescreen side panels flanking STBAR on >4:3 displays.
-  for (const p of computeStatusBarSidePanels(hudScaleX, true, STBAR_SIDE_WIDTH, STBAR_SIDE_HEIGHT)) {
-    quads.push({ name: STBAR_SIDE_NAME, x: p.x, y: p.y });
+  if (!import.meta.LITE) {
+    for (const p of computeStatusBarSidePanels(hudScaleX, true, STBAR_SIDE_WIDTH, STBAR_SIDE_HEIGHT)) {
+      quads.push({ name: STBAR_SIDE_NAME, x: p.x, y: p.y });
+    }
   }
 
   // Background bar.

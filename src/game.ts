@@ -94,7 +94,6 @@ import { P_Ticker, P_LevelTime } from './p_ticker.js';
 import { updateAnimTranslation } from './p_anim.js';
 import { FRACUNIT } from './m_fixed.js';
 import { SPRITE_FLOATS, type Renderer } from './renderer.js';
-import type { RendererController } from './renderer-select.js';
 import { SID_WEAPON } from './spriteid.js';
 import { createRenderPackController, isChristmasRenderPack, renderPackRegistry, type RenderPack } from './render-packs.js';
 import { wireRenderPackSelector } from './render-pack-ui.js';
@@ -107,19 +106,11 @@ import {
   sanitizeHolidayGreeting,
 } from './christmas-greeting.js';
 
-declare const Stats: (new () => {
-  begin(): void;
-  end(): number;
-  showPanel(id: number): void;
-  dom: HTMLElement;
-}) | undefined;
-const stats = typeof Stats === 'function'
-  ? new Stats()
-  : { begin() {}, end() { return 0; }, showPanel() {}, dom: null as HTMLElement | null };
-stats.showPanel(1); // 0: fps, 1: ms, 2: mb, 3+: custom
-if (stats.dom && typeof document !== 'undefined' && document.body) {
-  document.body.appendChild(stats.dom);
-}
+
+declare let Stats: any;
+const stats = new Stats();
+stats.showPanel( 1 ); // 0: fps, 1: ms, 2: mb, 3+: custom
+document.body.appendChild( stats.dom );
 
 const cross = (a: number[], b: number[]): number[] =>
   [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
@@ -132,8 +123,6 @@ export interface RunGameOptions {
   wadInfo?: WadInfo;
   wadStore?: WadStore;
   reloadPage?: () => void;
-  /** Active GPU renderer controller (mode, backend, switch & reset hooks). */
-  renderer?: RendererController;
 }
 
 function scopeSaveStorage(base: SaveStorage, scopeKey: string): SaveStorage {
@@ -148,8 +137,8 @@ function scopeSaveStorage(base: SaveStorage, scopeKey: string): SaveStorage {
 
 /**
  * The backend-agnostic game: sim, input, menus, the whole loop. It renders
- * exclusively through the Renderer, so the WebGPU and WebGL2 dynamic entry
- * chunks differ only in which backend they hand it.
+ * exclusively through the Renderer, so the WebGPU and WebGL2 entry points differ
+ * only in which backend they hand it.
  */
 export async function runGame(
   canvas: HTMLCanvasElement,
@@ -158,41 +147,36 @@ export async function runGame(
   opts: RunGameOptions = {},
 ): Promise<void> {
   const wadInfo = opts.wadInfo ?? inspectWad(wad);
-  const wadStore = opts.wadStore ?? createIndexedDbWadStore();
-  // Every caller reloads because the stored WAD just changed, so drop the
-  // `?wad=shareware` recovery bypass; otherwise startup would ignore the change.
-  const reloadPage = opts.reloadPage ?? (() => {
-    const next = urlWithoutSharewareBypass(location.href);
-    if (next) location.replace(next);
-    else location.reload();
-  });
   const startMap = `E${wadInfo.episodes[0] ?? 1}M1`;
   const freeCam = createFreeCamera();
-  const renderPacks = createRenderPackController(renderer, renderPackRegistry);
-  const parsedGreeting = parseHolidayGreetingFromSearch(location.search);
-  let customHolidayGreeting: string | null = parsedGreeting.greeting;
+  // Everything optional (Render Packs, web settings UI, WAD loader, ...) is
+  // null or skipped when `import.meta.LITE` is set; see build-flags.d.ts.
+  const renderPacks = import.meta.LITE ? null : createRenderPackController(renderer, renderPackRegistry);
+  let customHolidayGreeting: string | null = import.meta.LITE ? null : parseHolidayGreetingFromSearch(location.search).greeting;
   let holidayBannerActive = false;
   let lastBannerKey = '';
   function syncHolidayVisuals(): void {
-    const pack = renderPacks.activePack;
-    const isXmas = isChristmasRenderPack(pack);
-    const retroStyle = Boolean(pack.holiday?.retroStyle ?? (pack.textures?.scale === 1));
-    renderer.setChristmasMode?.(isXmas, retroStyle);
-    const banner = resolveHolidayBannerState(isXmas && (pack.holiday?.menuGreeting ?? true), customHolidayGreeting);
-    holidayBannerActive = banner.visible;
-    const nextKey = banner.visible ? `${banner.text}|${retroStyle ? 'retro' : 'upscaled'}` : '';
-    if (nextKey !== lastBannerKey) {
-      lastBannerKey = nextKey;
-      if (banner.visible && typeof document !== 'undefined') {
-        const bannerCanvas = renderDoomGreetingCanvas(banner.text, retroStyle ? 'retro' : 'upscaled');
-        renderer.setHolidayBanner?.(bannerCanvas, retroStyle);
-      } else {
-        renderer.setHolidayBanner?.(null, false);
+    if (!import.meta.LITE && renderPacks) {
+      const pack = renderPacks.activePack;
+      const isXmas = isChristmasRenderPack(pack);
+      const retroStyle = Boolean(pack.holiday?.retroStyle ?? (pack.textures?.scale === 1));
+      renderer.setChristmasMode?.(isXmas, retroStyle);
+      const banner = resolveHolidayBannerState(isXmas && (pack.holiday?.menuGreeting ?? true), customHolidayGreeting);
+      holidayBannerActive = banner.visible;
+      const nextKey = banner.visible ? `${banner.text}|${retroStyle ? 'retro' : 'upscaled'}` : '';
+      if (nextKey !== lastBannerKey) {
+        lastBannerKey = nextKey;
+        if (banner.visible && typeof document !== 'undefined') {
+          const bannerCanvas = renderDoomGreetingCanvas(banner.text, retroStyle ? 'retro' : 'upscaled');
+          renderer.setHolidayBanner?.(bannerCanvas, retroStyle);
+        } else {
+          renderer.setHolidayBanner?.(null, false);
+        }
       }
     }
   }
-  const pbrLightPosRad = new Float32Array(MAX_PBR_LIGHTS * 4);
-  const pbrLightColInt = new Float32Array(MAX_PBR_LIGHTS * 4);
+  const pbrLightPosRad = new Float32Array(import.meta.LITE ? 0 : MAX_PBR_LIGHTS * 4);
+  const pbrLightColInt = new Float32Array(import.meta.LITE ? 0 : MAX_PBR_LIGHTS * 4);
   const wallTex = loadTextures(wad);
   const spriteDefs = initSpriteDefs(wad);
   const intermission = createIntermission();
@@ -290,7 +274,7 @@ export async function runGame(
   const devParams = new URLSearchParams(location.search);
   const devMagenta = devParams.has('magenta');
   const devPlayerPos = devParams.has('playerpos'); // overlay live X/Y/angle
-  if (devParams.has('dev') && devParams.has('nostats') && stats.dom) {
+  if (devParams.has('dev') && devParams.has('nostats')) {
     stats.dom.style.display = 'none';
   }
   let devFrozen = false; // when a dev warp holds the player still for a screenshot
@@ -407,6 +391,52 @@ export async function runGame(
   let consoleText = '';
   const consoleLog: string[] = ['webgpu-doom console. try: god, noclip, warp E1M3, give, kill'];
 
+  /** Render Pack / greeting console commands. Returns false for anything else. */
+  const runPackCommand = import.meta.LITE || !renderPacks ? null : (verb: string, cmd: string, raw: string): boolean => {
+    switch (verb) {
+      case 'pack':
+      case 'renderpack': {
+        const requested = cmd.slice(verb.length).trim();
+        if (!requested) {
+          const ids = renderPacks.list().map((pk) => pk.id).join(', ');
+          consoleLog.push(`render pack: ${renderPacks.activeId} [${ids}]`);
+          return true;
+        }
+        if (requested === 'next' || requested === 'cycle') {
+          void renderPacks.cycle().then((ok) => {
+            if (ok) persistRenderPackSelection();
+            consoleLog.push(ok ? `render pack: ${renderPacks.activePack.label}` : (renderPacks.error ?? 'render pack failed'));
+            while (consoleLog.length > 6) consoleLog.shift();
+          });
+          consoleLog.push('switching render pack...');
+          return true;
+        }
+        const match = renderPacks.registry.find(requested);
+        if (!match) {
+          const ids = renderPacks.list().map((pk) => pk.id).join(', ');
+          consoleLog.push(`unknown pack: ${requested} [${ids}]`);
+          return true;
+        }
+        void renderPacks.select(match.id).then((ok) => {
+          if (ok) persistRenderPackSelection();
+          consoleLog.push(ok ? `render pack: ${renderPacks.activePack.label}` : (renderPacks.error ?? 'render pack failed'));
+          while (consoleLog.length > 6) consoleLog.shift();
+        });
+        consoleLog.push(`loading render pack ${match.label}...`);
+        return true;
+      }
+      case 'greeting': {
+        const rawGreeting = raw.trim().slice(verb.length).trim();
+        customHolidayGreeting = rawGreeting ? sanitizeHolidayGreeting(rawGreeting) : null;
+        syncHolidayVisuals();
+        consoleLog.push(customHolidayGreeting ? `holiday greeting: ${customHolidayGreeting}` : 'holiday greeting reset to default');
+        return true;
+      }
+      default:
+        return false;
+    }
+  };
+
   function runConsole(raw: string): void {
     const cmd = raw.trim().toLowerCase();
     if (!cmd) return;
@@ -472,46 +502,8 @@ export async function runGame(
         consoleOpen = false; // close the console so WASD reaches the camera immediately
         break;
       }
-      case 'pack':
-      case 'renderpack': {
-        const requested = cmd.slice(verb.length).trim();
-        if (!requested) {
-          const ids = renderPacks.list().map((pk) => pk.id).join(', ');
-          consoleLog.push(`render pack: ${renderPacks.activeId} [${ids}]`);
-          break;
-        }
-        if (requested === 'next' || requested === 'cycle') {
-          void renderPacks.cycle().then((ok) => {
-            if (ok) persistRenderPackSelection();
-            consoleLog.push(ok ? `render pack: ${renderPacks.activePack.label}` : (renderPacks.error ?? 'render pack failed'));
-            while (consoleLog.length > 6) consoleLog.shift();
-          });
-          consoleLog.push('switching render pack...');
-          break;
-        }
-        const match = renderPacks.registry.find(requested);
-        if (!match) {
-          const ids = renderPacks.list().map((pk) => pk.id).join(', ');
-          consoleLog.push(`unknown pack: ${requested} [${ids}]`);
-          break;
-        }
-        void renderPacks.select(match.id).then((ok) => {
-          if (ok) persistRenderPackSelection();
-          consoleLog.push(ok ? `render pack: ${renderPacks.activePack.label}` : (renderPacks.error ?? 'render pack failed'));
-          while (consoleLog.length > 6) consoleLog.shift();
-        });
-        consoleLog.push(`loading render pack ${match.label}...`);
-        break;
-      }
-      case 'greeting': {
-        const rawGreeting = raw.trim().slice(verb.length).trim();
-        customHolidayGreeting = rawGreeting ? sanitizeHolidayGreeting(rawGreeting) : null;
-        syncHolidayVisuals();
-        consoleLog.push(customHolidayGreeting ? `holiday greeting: ${customHolidayGreeting}` : 'holiday greeting reset to default');
-        break;
-      }
       default:
-        consoleLog.push(`unknown: ${verb}`);
+        if (!runPackCommand?.(verb, cmd, raw)) consoleLog.push(`unknown: ${verb}`);
     }
     while (consoleLog.length > 6) consoleLog.shift();
   }
@@ -573,10 +565,17 @@ export async function runGame(
     if (mode !== 'attract') cur.level.player.autoAim = autoAimEnabled;
     cur.level.player.pitch = 0;
   }
+  // The lite build has no Controls panel, so it honours only the sensitivity (the
+  // in-game Options slider) and leaves the other pages' stored choices alone.
   function persistControls(): void {
-    if (prefsReady) saveControlsPrefs(currentControlsPrefs());
+    if (!prefsReady) return;
+    saveControlsPrefs(import.meta.LITE
+      ? { ...loadControlsPrefs(), mouseSens: mouse.sensitivity }
+      : currentControlsPrefs());
   }
-  const controlsPrefs = loadControlsPrefs();
+  const controlsPrefs = import.meta.LITE
+    ? { ...DEFAULT_CONTROLS_PREFS, mouseSens: loadControlsPrefs().mouseSens }
+    : loadControlsPrefs();
   applyControlsPrefs(controlsPrefs);
 
   let touchPrefs: TouchPrefs = loadTouchPrefs();
@@ -604,8 +603,10 @@ export async function runGame(
   // the Water/Liquid PBR state it resulted in, so a refresh restores exactly what
   // the user last saw (including a manual Water PBR OFF inside a PBR pack).
   function persistRenderPackSelection(): void {
-    saveRenderPackPref(renderPacks.activeId);
-    if (renderer.postProcess) saveWaterPbrPreference(renderer.postProcess.isWaterPbrEnabled());
+    if (!import.meta.LITE && renderPacks) {
+      saveRenderPackPref(renderPacks.activeId);
+      if (renderer.postProcess) saveWaterPbrPreference(renderer.postProcess.isWaterPbrEnabled());
+    }
   }
 
   function saveCurrentGame(slot: number, description: string): boolean {
@@ -714,7 +715,7 @@ export async function runGame(
     useHolidayBanner: () => holidayBannerActive,
   }, { ...loadOptions(), mouseSens: controlsPrefs.mouseSens });
 
-  controlsUi = wireControlsUI(canvas, {
+  controlsUi = import.meta.LITE ? null : wireControlsUI(canvas, {
     getState: currentControlsPrefs,
     setAlwaysRun: (on) => {
       input.setAlwaysRun(on);
@@ -767,9 +768,6 @@ export async function runGame(
       // resurrect the old settings.
       persistControls();
       persistTouchPrefs();
-      if (opts.renderer && (opts.renderer.getMode() !== 'auto' || opts.renderer.isFromUrl())) {
-        void opts.renderer.resetToAuto().then(() => controlsUi?.sync());
-      }
     },
     touch: {
       getState: () => ({ ...touchPrefs }),
@@ -794,7 +792,6 @@ export async function runGame(
         persistTouchPrefs();
       },
     },
-    renderer: opts.renderer,
   }, {
     onSync: (custom) => {
       controlsCustomized = custom;
@@ -876,7 +873,8 @@ export async function runGame(
         deadAdvance = true;
       }
     },
-    toggleSettings: () => {
+    // The lite build has no settings panel to open, so no Settings button either.
+    toggleSettings: import.meta.LITE ? undefined : () => {
       if (mobileConfigUi?.isMobileMode()) {
         mobileConfigUi.toggle();
         return;
@@ -1483,52 +1481,54 @@ export async function runGame(
 
     const right = norm(cross(fwd, [0, 1, 0]));
     const up = cross(right, fwd);
-    const frustum = buildCameraFrustum(eye, fwd, right, up, layout.tanHalfX, layout.tanHalfY);
-    // Feed the camera + viewport Y slice to the post-process pass so effects
-    // reconstruct exact world positions from depth (iWorldPos), and tell it
-    // whether any liquid surface intersects the view frustum.
-    renderer.postProcess?.setCamera(
-      eye, right, up, fwd, layout.tanHalfX, layout.tanHalfY, layout.viewOffsetY, layout.viewScaleY,
-    );
-    const viewerSector = freeCam.active ? -1 : (mo.sector?.index ?? -1);
-    const liquidVisible = (mode === 'play' || mode === 'attract')
-      && !renderer.automap.active
-      && isAnyLiquidVisible(frustum, cur.geo.liquidBounds, sim.source.reject, sim.sectors.length, viewerSector);
-    renderer.postProcess?.setLiquidVisible?.(liquidVisible);
-    // Realtime PBR Render Packs: gather frustum- and REJECT-culled dynamic point lights (muzzle
-    // flashes, projectiles, glowing props, sector light, and holiday wall strands).
-    if (renderer.pbr?.enabled && renderer.setPbrLighting && (mode === 'play' || mode === 'attract')) {
-      const christmasPbr = isChristmasRenderPack(renderPacks.activePack)
-        ? {
-            strandLights: (renderPacks.activePack.holiday?.wallLights ?? true)
-              ? cur.geo.christmas.wallLights.strandLights
-              : undefined,
-            holidayMonsters: true,
-          }
-        : undefined;
-      const lightCount = collectPbrLights(
-        sim,
-        player,
-        cur.geo.staticLights,
-        eye,
-        norm(fwd),
-        now * 0.001,
-        pbrLightPosRad,
-        pbrLightColInt,
-        frustum,
-        viewerSector,
-        christmasPbr,
+    if (!import.meta.LITE) {
+      const frustum = buildCameraFrustum(eye, fwd, right, up, layout.tanHalfX, layout.tanHalfY);
+      // Feed the camera + viewport Y slice to the post-process pass so effects
+      // reconstruct exact world positions from depth (iWorldPos), and tell it
+      // whether any liquid surface intersects the view frustum.
+      renderer.postProcess?.setCamera(
+        eye, right, up, fwd, layout.tanHalfX, layout.tanHalfY, layout.viewOffsetY, layout.viewScaleY,
       );
-      renderer.setPbrLighting(
-        eye,
-        pbrLightPosRad,
-        pbrLightColInt,
-        lightCount,
-        now * 0.001,
-        yaw,
-        (mo.sector?.lightLevel ?? 200) / 255,
-        player.extraLight,
-      );
+      const viewerSector = freeCam.active ? -1 : (mo.sector?.index ?? -1);
+      const liquidVisible = (mode === 'play' || mode === 'attract')
+        && !renderer.automap.active
+        && isAnyLiquidVisible(frustum, cur.geo.liquidBounds, sim.source.reject, sim.sectors.length, viewerSector);
+      renderer.postProcess?.setLiquidVisible?.(liquidVisible);
+      // Realtime PBR Render Packs: gather frustum- and REJECT-culled dynamic point lights (muzzle
+      // flashes, projectiles, glowing props, sector light, and holiday wall strands).
+      if (renderer.pbr?.enabled && renderer.setPbrLighting && (mode === 'play' || mode === 'attract')) {
+        const christmasPbr = renderPacks && isChristmasRenderPack(renderPacks.activePack)
+          ? {
+              strandLights: (renderPacks.activePack.holiday?.wallLights ?? true)
+                ? cur.geo.christmas.wallLights.strandLights
+                : undefined,
+              holidayMonsters: true,
+            }
+          : undefined;
+        const lightCount = collectPbrLights(
+          sim,
+          player,
+          cur.geo.staticLights,
+          eye,
+          norm(fwd),
+          now * 0.001,
+          pbrLightPosRad,
+          pbrLightColInt,
+          frustum,
+          viewerSector,
+          christmasPbr,
+        );
+        renderer.setPbrLighting(
+          eye,
+          pbrLightPosRad,
+          pbrLightColInt,
+          lightCount,
+          now * 0.001,
+          yaw,
+          (mo.sector?.lightLevel ?? 200) / 255,
+          player.extraLight,
+        );
+      }
     }
     const { opaqueCount, fuzzCount } = buildSprites(mo.x, mo.y);
 
@@ -1597,7 +1597,7 @@ export async function runGame(
         // Christmas Render Packs: 3D hanging wall light strands + outdoor F_SKY1 snowfall.
         // The opaque garlands go before sprites so Spectres refract (and occlude) them;
         // translucent halos and snow go after.
-        const holiday = isChristmasRenderPack(renderPacks.activePack) && renderer.drawChristmasEffects
+        const holiday = !import.meta.LITE && renderPacks && isChristmasRenderPack(renderPacks.activePack) && renderer.drawChristmasEffects
           ? {
               wallLights: renderPacks.activePack.holiday?.wallLights ?? true,
               outdoorSnow: renderPacks.activePack.holiday?.outdoorSnow ?? true,
@@ -1632,7 +1632,7 @@ export async function runGame(
 
         // Visual crosshair centered on the live 3D view (the bordered view rect, or
         // rows 0..168 / 0..200 of the 4:3 HUD space), aspect-corrected to stay square.
-        if (shouldDrawCrosshair({
+        if (!import.meta.LITE && shouldDrawCrosshair({
           enabled: crosshairEnabled,
           mode,
           menuActive: menu.active,
@@ -1734,114 +1734,118 @@ export async function runGame(
   advanceDemo(); // start on the title screen, then cycle demos (DOOM's attract loop)
   requestAnimationFrame(frame);
 
-  // Pause, WAD loader & Render Pack controls. Always exposed (not ?dev-gated),
-  // since pausing, loading Ultimate DOOM (DOOM.WAD), or switching Render Packs
-  // is a normal user action.
-  renderPacks.onChange(() => {
-    syncHolidayVisuals();
-    mobileConfigUi?.syncStatus();
-  });
-  wireRenderPackSelector(canvas, renderPacks, (msg) => {
-    if (messagesEnabled && mode === 'play') { hudMsg = msg; hudMsgTimer = HUD_MSG_MS; }
-  }, { onUserSelect: () => persistRenderPackSelection() });
-  syncHolidayVisuals();
-
-  const applyWadBuffer = async (buffer: ArrayBuffer, fileName: string, autoReload = true): Promise<WadApplyResult> => {
-    const res = await storeUserWadBuffer(buffer, fileName, { store: wadStore });
-    if (res.ok && autoReload) reloadPage();
-    return res;
-  };
-  wireWadUI(canvas, {
-    getInfo: () => wadInfo,
-    loadFile: async (file: File) => applyWadBuffer(await file.arrayBuffer(), file.name, true),
-    clearPwads: async () => {
-      await clearStoredPwads(wadStore);
-      reloadPage();
-    },
-    resetToShareware: async () => {
-      await resetToSharewareWad(wadStore);
-      reloadPage();
-    },
-  });
-
-  mobileConfigUi = wireMobileConfigUI(canvas, {
-    isTouchActive: () => touchDetector.isActive(),
-    onTouchActiveChange: (cb) => touchDetector.onChange(cb),
-    getStatus: () => {
-      let activeFilterCount = 0;
-      if (renderer.postProcess) {
-        const cfg = renderer.postProcess.getFilterConfig();
-        const waterPbr = renderer.postProcess.isWaterPbrEnabled();
-        activeFilterCount = countActiveFilters(cfg)
-          + (waterPbr && cfg.objects.liquids === NONE_EFFECT ? 1 : 0);
-      }
-      return {
-        controlsCustomized,
-        activeFilterCount,
-        nonDefaultPack: renderPacks.activeId !== RETRO_PACK_ID,
-        packStatus: renderPacks.status,
-        packStatusText: renderPacks.status === 'loading'
-          ? 'Loading pack...'
-          : renderPacks.status === 'error'
-            ? 'Pack unavailable'
-            : undefined,
-      };
-    },
-    syncControls: () => controlsUi?.sync(),
-    onOpenChange: (open) => {
-      const fx = pause.setWebConfigOpen(open, performance.now());
-      if (fx.shouldClearInput) clearInput();
-      if (fx.shouldExitPointerLock) releasePointerLock();
-    },
-    onModeChange: () => {
-      requestAnimationFrame(() => renderer.resize());
-    },
-  });
-
+  // Always exposed (not ?dev-gated), since pausing is a normal user action.
   (globalThis as Record<string, unknown>).__game = {
     togglePause(): boolean { return pause.toggleToolbarPause(performance.now()); },
     setPaused(v: boolean): void { pause.setToolbarPause(v, performance.now()); },
     isPaused(): boolean { return pause.isPaused(mode, menu.active); },
     getWadInfo(): WadInfo { return wadInfo; },
-    loadWadBuffer(buffer: ArrayBuffer, fileName: string, autoReload = true): Promise<WadApplyResult> {
-      return applyWadBuffer(buffer, fileName, autoReload);
-    },
-    async resetWad(autoReload = true): Promise<boolean> {
-      const ok = await resetToSharewareWad(wadStore);
-      if (ok && autoReload) reloadPage();
-      return ok;
-    },
-    getRenderPack(): string { return renderPacks.activeId; },
-    setRenderPack(id: string): Promise<boolean> { return renderPacks.select(id); },
-    listRenderPacks(): Array<{ id: string; label: string; description: string }> {
-      return renderPacks.list().map(({ id, label, description }) => ({ id, label, description }));
-    },
-    renderPackStatus(): string { return renderPacks.status; },
-    isChristmasPackActive(): boolean { return isChristmasRenderPack(renderPacks.activePack); },
-    getHolidayGreeting(): string | null { return customHolidayGreeting; },
-    setHolidayGreeting(raw: string | null): string | null {
-      customHolidayGreeting = raw ? sanitizeHolidayGreeting(raw) : null;
-      syncHolidayVisuals();
-      return customHolidayGreeting;
-    },
-    isHolidayBannerActive(): boolean { return holidayBannerActive; },
-    isPbrEnabled(): boolean { return Boolean(renderer.pbr?.enabled); },
-    isWaterPbrEnabled(): boolean {
-      return renderer.postProcess
-        ? renderer.postProcess.isWaterPbrEnabled()
-        : (renderPacks.activePack.materials?.liquidPbr ?? false);
-    },
-    registerRenderPack(pack: RenderPack): void { renderPackRegistry.register(pack); },
-    getRendererBackend(): 'webgpu' | 'webgl' {
-      return opts.renderer?.getActiveBackend() ?? (renderer.clipZeroToOne ? 'webgpu' : 'webgl');
-    },
-    getRendererMode(): 'auto' | 'webgpu' | 'webgl' {
-      return opts.renderer?.getMode() ?? 'auto';
-    },
-    isRendererFromUrl(): boolean {
-      return opts.renderer?.isFromUrl() ?? false;
-    },
   };
+
+  // WAD loader, Render Pack selector and mobile settings sheet. Always exposed (not
+  // ?dev-gated): loading DOOM.WAD or switching Render Packs is a normal user action.
+  if (!import.meta.LITE && renderPacks) {
+    renderPacks.onChange(() => {
+      syncHolidayVisuals();
+      mobileConfigUi?.syncStatus();
+    });
+    wireRenderPackSelector(canvas, renderPacks, (msg) => {
+      if (messagesEnabled && mode === 'play') { hudMsg = msg; hudMsgTimer = HUD_MSG_MS; }
+    }, { onUserSelect: () => persistRenderPackSelection() });
+    syncHolidayVisuals();
+
+    // Every caller reloads because the stored WAD just changed, so drop the
+    // `?wad=shareware` recovery bypass; otherwise startup would ignore the change.
+    const reloadPage = opts.reloadPage ?? (() => {
+      const next = urlWithoutSharewareBypass(location.href);
+      if (next) location.replace(next);
+      else location.reload();
+    });
+    const wadStore = opts.wadStore ?? createIndexedDbWadStore();
+    const applyWadBuffer = async (buffer: ArrayBuffer, fileName: string, autoReload = true): Promise<WadApplyResult> => {
+      const res = await storeUserWadBuffer(buffer, fileName, { store: wadStore });
+      if (res.ok && autoReload) reloadPage();
+      return res;
+    };
+    wireWadUI(canvas, {
+      getInfo: () => wadInfo,
+      loadFile: async (file: File) => applyWadBuffer(await file.arrayBuffer(), file.name, true),
+      clearPwads: async () => {
+        await clearStoredPwads(wadStore);
+        reloadPage();
+      },
+      resetToShareware: async () => {
+        await resetToSharewareWad(wadStore);
+        reloadPage();
+      },
+    });
+
+    mobileConfigUi = wireMobileConfigUI(canvas, {
+      isTouchActive: () => touchDetector.isActive(),
+      onTouchActiveChange: (cb) => touchDetector.onChange(cb),
+      getStatus: () => {
+        let activeFilterCount = 0;
+        if (renderer.postProcess) {
+          const cfg = renderer.postProcess.getFilterConfig();
+          const waterPbr = renderer.postProcess.isWaterPbrEnabled();
+          activeFilterCount = countActiveFilters(cfg)
+            + (waterPbr && cfg.objects.liquids === NONE_EFFECT ? 1 : 0);
+        }
+        return {
+          controlsCustomized,
+          activeFilterCount,
+          nonDefaultPack: renderPacks.activeId !== RETRO_PACK_ID,
+          packStatus: renderPacks.status,
+          packStatusText: renderPacks.status === 'loading'
+            ? 'Loading pack...'
+            : renderPacks.status === 'error'
+              ? 'Pack unavailable'
+              : undefined,
+        };
+      },
+      syncControls: () => controlsUi?.sync(),
+      onOpenChange: (open) => {
+        const fx = pause.setWebConfigOpen(open, performance.now());
+        if (fx.shouldClearInput) clearInput();
+        if (fx.shouldExitPointerLock) releasePointerLock();
+      },
+      onModeChange: () => {
+        requestAnimationFrame(() => renderer.resize());
+      },
+    });
+
+    Object.assign((globalThis as Record<string, unknown>).__game as object, {
+      loadWadBuffer(buffer: ArrayBuffer, fileName: string, autoReload = true): Promise<WadApplyResult> {
+        return applyWadBuffer(buffer, fileName, autoReload);
+      },
+      async resetWad(autoReload = true): Promise<boolean> {
+        const ok = await resetToSharewareWad(wadStore);
+        if (ok && autoReload) reloadPage();
+        return ok;
+      },
+      getRenderPack(): string { return renderPacks.activeId; },
+      setRenderPack(id: string): Promise<boolean> { return renderPacks.select(id); },
+      listRenderPacks(): Array<{ id: string; label: string; description: string }> {
+        return renderPacks.list().map(({ id, label, description }) => ({ id, label, description }));
+      },
+      renderPackStatus(): string { return renderPacks.status; },
+      isChristmasPackActive(): boolean { return isChristmasRenderPack(renderPacks.activePack); },
+      getHolidayGreeting(): string | null { return customHolidayGreeting; },
+      setHolidayGreeting(raw: string | null): string | null {
+        customHolidayGreeting = raw ? sanitizeHolidayGreeting(raw) : null;
+        syncHolidayVisuals();
+        return customHolidayGreeting;
+      },
+      isHolidayBannerActive(): boolean { return holidayBannerActive; },
+      isPbrEnabled(): boolean { return Boolean(renderer.pbr?.enabled); },
+      isWaterPbrEnabled(): boolean {
+        return renderer.postProcess
+          ? renderer.postProcess.isWaterPbrEnabled()
+          : (renderPacks.activePack.materials?.liquidPbr ?? false);
+      },
+      registerRenderPack(pack: RenderPack): void { renderPackRegistry.register(pack); },
+    });
+  }
 
   if (devParams.has('dev')) {
     // Headless test hook: load a map and place the player at an exact pose, or
@@ -2108,8 +2112,8 @@ export async function runGame(
           },
           options: menu.getOptions(),
           automap: { active: renderer.automap.active, followMode: renderer.automap.followMode, grid: renderer.automap.grid },
-          renderPack: renderPacks.activeId,
-          renderPackStatus: renderPacks.status,
+          renderPack: renderPacks?.activeId ?? 'retro',
+          renderPackStatus: renderPacks?.status,
           wad: wadInfo,
           webConfig: {
             mobileMode: mobileConfigUi?.isMobileMode() ?? false,
@@ -2118,12 +2122,7 @@ export async function runGame(
             paused: pause.isPaused(mode, menu.active),
             webConfigPaused: pause.isWebConfigOpen(),
           },
-          renderer: {
-            mode: opts.renderer?.getMode() ?? 'auto',
-            backend: opts.renderer?.getActiveBackend() ?? (renderer.clipZeroToOne ? 'webgpu' : 'webgl'),
-            fromUrl: opts.renderer?.isFromUrl() ?? false,
-          },
-          crosshairDrawn: shouldDrawCrosshair({
+          crosshairDrawn: !import.meta.LITE && shouldDrawCrosshair({
             enabled: crosshairEnabled,
             mode,
             menuActive: menu.active,

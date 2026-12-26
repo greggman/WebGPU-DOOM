@@ -1201,7 +1201,7 @@ export class Menu {
     const quads: Quad[] = [];
     if (m.titles) {
       for (const t of m.titles) {
-        if (t.lump === 'M_DOOM' && this.hooks.useHolidayBanner?.()) {
+        if (!import.meta.LITE && t.lump === 'M_DOOM' && this.hooks.useHolidayBanner?.()) {
           quads.push({
             name: HOLIDAY_BANNER_PATCH_NAME,
             x: HOLIDAY_BANNER_VIRT_X,

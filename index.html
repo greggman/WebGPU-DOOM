@@ -15,14 +15,9 @@
   <span class="c-info sep" id="info-sep" hidden>|</span>
   <span class="c-info" id="info-src" hidden><a id="src" href="" target="_blank" rel="noopener">src</a></span>
   <span class="c-help spacer"></span>
-  <span class="c-renderer">renderer: <select id="renderer-select" aria-label="Renderer">
-    <option value="auto">Auto</option>
-    <option value="webgpu">WebGPU</option>
-    <option value="webgl">WebGL</option>
-  </select></span>
   <button type="button" class="c-controls" id="controls-btn" aria-expanded="false" aria-controls="controls-panel">Controls <span class="ctrl-caret" aria-hidden="true">▾</span></button>
   <a class="c-help" id="help" href="https://github.com/greggman/WebGPU-DOOM/blob/main/docs/post-process-wgsl.md" target="_blank" rel="noopener" title="Shader inputs &amp; docs">?</a>
-  <button type="button" class="c-edit" id="editbtn">edit</button>
+  <button class="c-edit" id="editbtn">edit</button>
 </div>
 <div id="stage">
   <div id="filter-panel" class="fx-panel" hidden role="region" aria-label="Graphical filters"></div>
@@ -30,8 +25,8 @@
   <div id="splitter"></div>
   <div id="editor">
     <div id="editor-bar">
-      <button type="button" id="pausebtn">pause</button>
-      <button type="button" id="savebtn">save &amp; copy URL</button>
+      <button id="pausebtn">pause</button>
+      <button id="savebtn">save &amp; copy URL</button>
       <span id="editor-status"></span>
     </div>
     <div id="editor-host"></div>
@@ -39,9 +34,14 @@
   </div>
 </div>
 <script type="module">
-import Stats from './stats.module.js';
-window.Stats = Stats;
+// Stub out Stats for the postprocess page
+window.Stats = class Stats {
+  constructor() { this.dom = document.createElement('div'); }
+  begin() {}
+  end() { return 0; }
+  showPanel() {}
+};
 </script>
-<script type="module" src="./dist/main.js"></script>
+<script type="module" src="./dist/doom-auto.js"></script>
 </body>
 </html>

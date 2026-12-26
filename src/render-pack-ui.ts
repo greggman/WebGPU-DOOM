@@ -1,11 +1,12 @@
-// Shared UI wiring for the extensible Render Pack selector on the unified
-// index.html page (with graceful fallbacks for minimal/headless harnesses).
+// Shared UI wiring for the extensible Render Pack selector on the
+// post-process pages (index.html, index-postprocess-webgl2.html).
 //
-// - If a #render-pack <select> already exists in the page toolbar, binds to it
-//   directly.
-// - Otherwise, if the page has a #toolbar, inserts the same `.c-pack` toolbar
-//   markup to the left of the Controls ▾ button so it takes part in the
-//   toolbar's flex layout and never covers other toolbar controls.
+// - If a #render-pack <select> already exists in the page toolbar (post-process
+//   pages), binds to it directly.
+// - Otherwise, if the page has a #toolbar without one,
+//   inserts the same `.c-pack` toolbar markup the post-process pages ship, to
+//   the left of the Controls ▾ button, so it takes part in the toolbar's flex
+//   layout and never covers other toolbar controls.
 // - Only when there is no #toolbar at all does it fall back to a compact,
 //   self-styled floating HUD box (like controls-ui.ts' `.ctrl-floating`).
 // - Dynamically updates options whenever new Render Packs are registered in
@@ -72,9 +73,10 @@ export function wireRenderPackSelector(
 
     const toolbar = doc.querySelector<HTMLElement>('#toolbar');
     if (toolbar) {
-      // Same markup as the unified toolbar, inserted just before the Controls ▾
-      // button (or at the end if the page has none). A fixed-position box here
-      // used to sit exactly on top of Controls, making it unclickable.
+      // Same markup as the static post-process toolbars, inserted just before
+      // the Controls ▾ button (or at the end if the page has none). A fixed-
+      // position box here used to sit exactly on top of Controls, making it
+      // unclickable.
       const wrap = doc.createElement('span');
       wrap.className = 'c-pack';
       wrap.appendChild(doc.createTextNode('render pack: '));

@@ -1056,8 +1056,8 @@ test('shader & post-process perf invariants: zero-copy WGSL uniforms, pow-free P
   const renderSrc = readFileSync('src/render.ts', 'utf8');
   assert.ok(renderSrc.includes('pbrAttrSampler'), 'WebGPU world shader must bind dedicated trilinear pbrAttrSampler');
   assert.ok(renderSrc.includes('depthPrepassPipeline'), 'WebGPU pass must provide opaque depth pre-pass pipeline');
-  const glSrc = readFileSync('src/webgl2/backend.ts', 'utf8');
+  const glSrc = readFileSync('src/webgl2/packs.ts', 'utf8');
   assert.ok(glSrc.includes('worldDepthProg = makeCachedProg(WORLD_VS(gb, true), WORLD_DEPTH_FS(gb))'),
     'WebGL2 depth pre-pass must reuse the colour passes\' vertex shader so depths match exactly');
-  assert.ok(glSrc.includes('makeCachedProg'), 'WebGL2 backend must pre-cache all uniform locations');
+  assert.ok(readFileSync('src/webgl2/backend.ts', 'utf8').includes('makeCachedProg'), 'WebGL2 backend must pre-cache all uniform locations');
 });

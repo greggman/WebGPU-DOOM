@@ -81,7 +81,8 @@ export interface TouchControlsBindings {
   cycleWeapon(dir: -1 | 1): void;
   advanceScreen(): void;
   respawnPlayer(): void;
-  toggleSettings(): void;
+  /** Opens the settings panel; omit it to leave the Settings button out. */
+  toggleSettings?(): void;
 }
 
 export interface TouchControlsHandle {
@@ -210,7 +211,7 @@ export function wireTouchControls(
   topRight.className = 'th-top-group';
   const settingsBtn = makeButton(doc, 'th-pill th-util-btn', 'Controls settings', ICON_SETTINGS);
   settingsBtn.dataset.action = 'settings';
-  topRight.append(settingsBtn);
+  if (bindings.toggleSettings) topRight.append(settingsBtn);
 
   topBar.append(topLeft, topRight);
   root.appendChild(topBar);
@@ -892,7 +893,7 @@ export function wireTouchControls(
     bindHoldZoomBtn(amZoomOutBtn, 'Minus'),
     bindTapBtn(menuBtn, () => { closeWeaponDrawer(); bindings.toggleMenu(); }),
     bindTapBtn(mapBtn, () => { closeWeaponDrawer(); bindings.toggleAutomap(); }),
-    bindTapBtn(settingsBtn, () => { closeWeaponDrawer(); clearHeld(); bindings.toggleSettings(); }),
+    bindTapBtn(settingsBtn, () => { closeWeaponDrawer(); clearHeld(); bindings.toggleSettings?.(); }),
     bindTapBtn(runBtn, () => { bindings.touchInput.toggleRun(); }),
     bindTapBtn(weapPrevBtn, () => { closeWeaponDrawer(); bindings.cycleWeapon(-1); }),
     bindTapBtn(weapNextBtn, () => { closeWeaponDrawer(); bindings.cycleWeapon(1); }),
